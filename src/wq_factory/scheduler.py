@@ -321,7 +321,12 @@ class Scheduler:
             if not budget.can_run(self.config, len(expressions)):
                 alert(self.config, "WARNING", "daily_budget_reached", budget.status(self.config))
                 break
-            is_exploration = any(item.get("source") == "template" for item in valid_items)
+            is_exploration = any(
+                str(item.get("source") or "") in {"template", "field_fallback"}
+                or str(item.get("source") or "").startswith("repair:")
+                or str(item.get("hypothesis") or "").upper().startswith("EXPLORATION")
+                for item in valid_items
+            )
             job_id, alphas = submit_batch(
                 self.config,
                 expressions,
