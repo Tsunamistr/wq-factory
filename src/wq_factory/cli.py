@@ -44,6 +44,13 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.papers import ingest_pdf, list_papers, promote_papers_to_ideas, search_papers
+from .research.superalpha import (
+    build_payload as build_superalpha_payload,
+    list_components as list_superalpha_components,
+    list_superalphas,
+    simulate_superalpha,
+    sync_platform_alphas,
+)
 from .research.docs import get_document, search_documents
 from .research.brief import run_brief
 from .research.diagnosis import diagnose_alpha
@@ -862,6 +869,47 @@ def cmd_research_papers_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_superalpha_sync(args: argparse.Namespace) -> int:
+    config = _config()
+    synced = sync_platform_alphas(config, status=args.status)
+    components = list_superalpha_components(
+        config, region=args.region, delay=args.delay, universe=args.universe
+    )
+    print(dumps({"synced": synced, "components": len(components)}))
+    return 0
+
+
+def cmd_superalpha_list(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(list_superalphas(config, limit=args.limit)))
+    return 0
+
+
+def cmd_superalpha_run(args: argparse.Namespace) -> int:
+    config = _config()
+    payload = build_superalpha_payload(
+        args.selection,
+        args.combo,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        neutralization=args.neutralization,
+        decay=args.decay,
+        truncation=args.truncation,
+        selection_limit=args.limit,
+        component_activation=args.component_activation,
+        test_period=args.test_period,
+    )
+    details = simulate_superalpha(
+        config, payload, poll_seconds=args.poll_seconds, max_wait=args.max_wait
+    )
+    if not details:
+        print(dumps({"error": "SuperAlpha simulation failed or timed out"}))
+        return 1
+    print(dumps({"id": details.get("id"), "status": details.get("status"), "is": details.get("is")}))
+    return 0
+
+
 def cmd_agent_run(args: argparse.Namespace) -> int:
     config = _config()
     if args.payload_file:
@@ -1197,6 +1245,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_papers_promote.add_argument("--universe", default="TOP3000")
     p_papers_promote.add_argument("--limit", type=int, default=3)
     p_papers_promote.set_defaults(func=cmd_research_papers_promote)
+
+    p_superalpha = sub.add_parser("superalpha", help="SuperAlpha commands")
+    superalpha_sub = p_superalpha.add_subparsers(dest="superalpha_command", required=True)
+    p_sa_sync = superalpha_sub.add_parser("sync", help="Sync submitted ACTIVE alphas")
+    p_sa_sync.add_argument("--status", default="ACTIVE")
+    p_sa_sync.add_argument("--region", default="USA")
+    p_sa_sync.add_argument("--delay", type=int, default=1)
+    p_sa_sync.add_argument("--universe", default="TOP3000")
+    p_sa_sync.set_defaults(func=cmd_superalpha_sync)
+    p_sa_list = superalpha_sub.add_parser("list", help="List local SuperAlphas")
+    p_sa_list.add_argument("--limit", type=int, default=20)
+    p_sa_list.set_defaults(func=cmd_superalpha_list)
+    p_sa_run = superalpha_sub.add_parser("run", help="Run a SuperAlpha simulation")
+    p_sa_run.add_argument("--selection", default="own && (turnover < 0.3) && (operator_count < 10)")
+    p_sa_run.add_argument("--combo", default="combo_a(alpha)")
+    p_sa_run.add_argument("--region", default="USA")
+    p_sa_run.add_argument("--delay", type=int, default=1)
+    p_sa_run.add_argument("--universe", default="TOP3000")
+    p_sa_run.add_argument("--neutralization", default="SECTOR")
+    p_sa_run.add_argument("--decay", type=int, default=6)
+    p_sa_run.add_argument("--truncation", type=float, default=0.01)
+    p_sa_run.add_argument("--limit", type=int, default=20)
+    p_sa_run.add_argument("--component-activation", choices=["IS", "OS"], default="IS")
+    p_sa_run.add_argument("--test-period", default="P2Y")
+    p_sa_run.add_argument("--poll-seconds", type=int, default=10)
+    p_sa_run.add_argument("--max-wait", type=int, default=900)
+    p_sa_run.set_defaults(func=cmd_superalpha_run)
 
     p_agent = sub.add_parser("agent", help="Agent team commands")
     agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)

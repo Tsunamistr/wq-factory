@@ -282,6 +282,49 @@ CREATE TABLE IF NOT EXISTS papers (
 CREATE INDEX IF NOT EXISTS idx_papers_source ON papers(source);
 CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year);
 
+
+CREATE TABLE IF NOT EXISTS platform_alphas (
+  id              TEXT PRIMARY KEY,
+  type            TEXT,
+  status          TEXT,
+  region          TEXT,
+  delay           INTEGER,
+  universe        TEXT,
+  neutralization  TEXT,
+  expression      TEXT,
+  tags_json       TEXT,
+  categories_json TEXT,
+  sharpe          REAL,
+  fitness         REAL,
+  turnover        REAL,
+  returns         REAL,
+  drawdown        REAL,
+  margin          REAL,
+  os_start_date   TEXT,
+  submitted_at    TEXT,
+  raw_json        TEXT,
+  updated_at      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS superalphas (
+  id                TEXT PRIMARY KEY,
+  platform_alpha_id TEXT,
+  selection         TEXT,
+  combo             TEXT,
+  settings_json     TEXT,
+  status            TEXT,
+  sharpe            REAL,
+  fitness           REAL,
+  turnover          REAL,
+  returns           REAL,
+  drawdown          REAL,
+  margin            REAL,
+  checks_json       TEXT,
+  raw_json          TEXT,
+  created_at        TEXT,
+  updated_at        TEXT
+);
+
 CREATE TABLE IF NOT EXISTS budget_ledger (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   scope         TEXT NOT NULL,
