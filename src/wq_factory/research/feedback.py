@@ -111,3 +111,59 @@ def dataset_feedback(config: Config, dataset_id: str, limit: int = 50) -> dict[s
         ],
         "suggestions": _suggestions(dict(failure_counts), metrics),
     }
+
+
+def exploration_feedback(config: Config, limit: int = 20) -> dict[str, Any]:
+    """Summarize how earlier Explorer proposals actually performed."""
+    from ..utils.json import loads
+
+    with connection(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT c.dataset_ids, c.hypothesis, e.tier, e.sharpe, e.fitness,
+                   e.turnover, e.reason
+            FROM expression_candidates c
+            JOIN alphas a ON a.id = c.alpha_id
+            JOIN evaluations e ON e.alpha_id = a.id
+            WHERE c.hypothesis LIKE 'EXPLORATION%'
+              AND e.id = (
+                  SELECT e2.id FROM evaluations e2
+                  WHERE e2.alpha_id = a.id ORDER BY e2.rowid DESC LIMIT 1
+              )
+            ORDER BY e.created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    recent: list[dict[str, Any]] = []
+    by_dataset: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = row_to_dict(row) or {}
+        datasets = [str(value) for value in (loads(item.get("dataset_ids"), []) or []) if value]
+        recent.append(
+            {
+                "thesis": str(item.get("hypothesis") or "")[:220],
+                "datasets": datasets,
+                "tier": item.get("tier"),
+                "sharpe": item.get("sharpe"),
+                "fitness": item.get("fitness"),
+                "turnover": item.get("turnover"),
+                "reason": str(item.get("reason") or "")[:160],
+            }
+        )
+        for dataset in datasets:
+            stats = by_dataset.setdefault(
+                dataset, {"count": 0, "best_sharpe": None, "best_fitness": None}
+            )
+            stats["count"] += 1
+            for key, value in (
+                ("best_sharpe", item.get("sharpe")),
+                ("best_fitness", item.get("fitness")),
+            ):
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if stats[key] is None or number > stats[key]:
+                    stats[key] = number
+    return {"recent": recent, "by_dataset": by_dataset}

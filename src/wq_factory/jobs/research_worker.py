@@ -30,14 +30,24 @@ class ResearchWorker:
         self.high_watermark = int(config.get("research.candidate_high_watermark", 160))
         self.interval = int(config.get("research.producer_interval_seconds", 300))
         self._last_explorer_at = 0.0
+        self._explorer_state = config.data_dir / "last_explorer_at"
 
     def _explorer_due(self) -> bool:
         if not bool(self.config.get("research.explorer_enabled", True)):
             return False
         interval = float(self.config.get("research.explorer_interval_seconds", 21600))
         now = time.time()
-        if now - self._last_explorer_at >= interval:
+        last = self._last_explorer_at
+        try:
+            last = max(last, float(self._explorer_state.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+        if now - last >= interval:
             self._last_explorer_at = now
+            try:
+                self._explorer_state.write_text(str(now))
+            except OSError:
+                pass
             return True
         return False
 

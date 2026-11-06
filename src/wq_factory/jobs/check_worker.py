@@ -15,7 +15,7 @@ from ..evaluation.correlation import summarize
 from ..evaluation.scoring import score_alpha
 from ..evaluation.tiers import classify
 from ..logging import get_logger
-from ..platform.checks import extract_checks, hard_failures
+from ..platform.checks import by_name, extract_checks, hard_failures
 from ..platform.checks import summarize as summarize_checks
 from ..platform.client import PlatformClient
 from ..policies.direction import record_submittable
@@ -55,6 +55,12 @@ def _definitive_failures(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if name not in exempt:
             definitive.append(check)
     return definitive
+
+
+def _theme_matches(checks: list[dict[str, Any]]) -> bool:
+    """Pure Power Pool submissions need an active theme match."""
+    check = by_name(checks, "MATCHES_THEMES")
+    return str((check or {}).get("result") or "").upper() == "PASS"
 
 
 class CheckWorker:
@@ -184,7 +190,11 @@ class CheckWorker:
                 expression=expression,
                 operator_names=operator_names,
             )
-        if definitive or prelim_pp:
+        theme_ok = _theme_matches(checks)
+        # A pure Power Pool Alpha needs an active theme. If the theme is not
+        # matched we must still learn whether the Alpha is [PP + Regular],
+        # because that combination is exempt from the pure-PP theme quota.
+        if definitive or (prelim_pp and theme_ok):
             # A single non-blocking attempt at the platform check. For Power
             # Pool alphas the correlation checks are exempt, so a missing
             # /check response must not block classification.
@@ -204,6 +214,7 @@ class CheckWorker:
                         expression=expression,
                         operator_names=operator_names,
                     )
+                    theme_ok = _theme_matches(checks)
             save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
             logger.info(
                 "Check job %s skipping correlation wait (%s)",
@@ -251,10 +262,10 @@ class CheckWorker:
         if definitive:
             pp_eligible, pp_reasons = False, ["skipped: definitive hard failure"]
             pool = REGULAR
-        elif prelim_pp:
-            pp_eligible, pp_reasons = True, prelim_reasons
-            pool = POWER_POOL
         else:
+            # Always recompute with the freshest checks. The preliminary value
+            # only decides whether we can skip the correlation wait; it must
+            # not bypass the final Power Pool correlation and theme gates.
             pp_eligible, pp_reasons = power_pool_eligibility(
                 alpha_details=alpha_details,
                 is_metrics=is_metrics,
@@ -264,6 +275,28 @@ class CheckWorker:
                 operator_names=operator_names,
             )
             pool = POWER_POOL if pp_eligible else REGULAR
+            if pp_eligible and bool(
+                self.config.get("submission.power_pool_require_theme", True)
+            ):
+                # After the first six weeks, a pure Power Pool Alpha must match
+                # an active theme. [PP + Regular] is exempt, so only apply the
+                # gate when the Alpha would not pass as a Regular Alpha.
+                regular_tier, _ = classify(
+                    self.config,
+                    checks,
+                    correlations,
+                    quality,
+                    is_metrics,
+                    exempt_checks=set(),
+                    pool=REGULAR,
+                )
+                if regular_tier not in {"A", "B"} and not _theme_matches(checks):
+                    pp_eligible = False
+                    pp_reasons.append(
+                        "pure Power Pool requires an active theme "
+                        "(MATCHES_THEMES != PASS)"
+                    )
+                    pool = REGULAR
         tier, reasons = classify(
             self.config,
             checks,

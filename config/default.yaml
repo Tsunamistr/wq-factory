@@ -60,6 +60,7 @@ submission:
   tier_b_max_per_day: 1
   family_dedup: true
   correlation_threshold: 0.7
+  power_pool_require_theme: true
 
 checks:
   pending_timeout_seconds: 3600

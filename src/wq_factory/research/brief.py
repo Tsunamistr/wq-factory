@@ -22,7 +22,7 @@ from ..policies.direction import get_active_direction
 from ..utils.json import dumps
 from .papers import promote_papers_to_ideas, search_papers
 from .docs import search_documents
-from .feedback import dataset_feedback
+from .feedback import dataset_feedback, exploration_feedback
 from .fields import scan_fields
 from .forum import search_forum
 from .history import factor_history, saturated_families
@@ -129,6 +129,7 @@ def build_context(
         "all_field_ids": [field["id"] for field in all_fields],
         "recent_failures": _recent_failures(config, region, dataset_id),
         "feedback": dataset_feedback(config, dataset_id),
+        "exploration_feedback": exploration_feedback(config),
         "factor_history": history,
         "saturated_families": saturated,
         "construction_patterns": [
