@@ -118,6 +118,14 @@ research:
   candidate_low_watermark: 20
   candidate_high_watermark: 80
   candidate_requeue_minutes: 60
+  gating_min_best_sharpe: 1.0
+  gating_min_best_fitness: 0.8
+  gating_min_evaluated: 10
+  repair_enabled: true
+  repair_min_sharpe: 1.0
+  repair_min_fitness: 0.4
+  repair_limit: 5
+  repair_variants_per_alpha: 3
   # Manual focus list. When non-empty, only these datasets are considered by
   # the research producer. Used to steer away from families that overlap with
   # historical Power Pool alphas.

@@ -75,6 +75,9 @@ def dataset_feedback(config: Config, dataset_id: str, limit: int = 50) -> dict[s
         "avg_sharpe": round(sum(float(row.get("sharpe") or 0) for row in evaluated) / len(evaluated), 3) if evaluated else 0.0,
         "avg_fitness": round(sum(float(row.get("fitness") or 0) for row in evaluated) / len(evaluated), 3) if evaluated else 0.0,
         "avg_turnover": round(sum(float(row.get("turnover") or 0) for row in evaluated) / len(evaluated), 3) if evaluated else 0.0,
+        "max_sharpe": round(max(float(row.get("sharpe") or 0) for row in evaluated), 3) if evaluated else 0.0,
+        "max_fitness": round(max(float(row.get("fitness") or 0) for row in evaluated), 3) if evaluated else 0.0,
+        "max_turnover": round(max(float(row.get("turnover") or 0) for row in evaluated), 3) if evaluated else 0.0,
     }
     best = sorted(
         [row for row in evaluated if row.get("quality_score") is not None],

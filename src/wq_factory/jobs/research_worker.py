@@ -15,6 +15,7 @@ from ..platform.settings import merge_settings
 from ..research.brief import run_brief
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
+from ..research.repair import run_repair
 from ..utils.time import utc_now_iso
 
 logger = get_logger("jobs.research_worker")
@@ -172,6 +173,14 @@ class ResearchWorker:
             if seeded:
                 logger.info("Seeded %s template candidates", seeded)
             current = count_new(self.config)
+        if current < self.low_watermark:
+            repaired = run_repair(
+                self.config,
+                limit=int(self.config.get("research.repair_limit", 5)),
+            )
+            if repaired:
+                logger.info("Repair producer added %s candidates", repaired)
+                current = count_new(self.config)
         if current >= self.high_watermark:
             return {"skipped": "buffer_full", "new": current, "added": 0}
 
@@ -193,17 +202,25 @@ class ResearchWorker:
             evaluated = int(metrics.get("evaluated") or 0)
             avg_sharpe = float(metrics.get("avg_sharpe") or 0.0)
             avg_turnover = float(metrics.get("avg_turnover") or 0.0)
+            max_sharpe = float(metrics.get("max_sharpe") or 0.0)
+            max_fitness = float(metrics.get("max_fitness") or 0.0)
+            min_best_sharpe = float(self.config.get("research.gating_min_best_sharpe", 1.0))
+            min_best_fitness = float(self.config.get("research.gating_min_best_fitness", 0.8))
+            min_evaluated = int(self.config.get("research.gating_min_evaluated", 10))
+            promising = max_sharpe >= min_best_sharpe or max_fitness >= min_best_fitness
             if (
                 str(row["dataset_id"]) not in allowlist
-                and evaluated >= 5
+                and evaluated >= min_evaluated
+                and not promising
                 and (avg_sharpe < 0.2 or avg_turnover > 0.8)
             ):
                 logger.info(
-                    "Skipping dataset %s: evaluated=%s avg_sharpe=%.2f avg_turnover=%.2f",
+                    "Skipping dataset %s: evaluated=%s avg_sharpe=%.2f max_sharpe=%.2f max_fitness=%.2f",
                     row["dataset_id"],
                     evaluated,
                     avg_sharpe,
-                    avg_turnover,
+                    max_sharpe,
+                    max_fitness,
                 )
                 continue
             row = dict(row)

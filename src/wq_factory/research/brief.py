@@ -131,6 +131,15 @@ def build_context(
         "feedback": dataset_feedback(config, dataset_id),
         "factor_history": history,
         "saturated_families": saturated,
+        "construction_patterns": [
+            {"name": "conditional/regime", "operators": ["trade_when", "if_else"]},
+            {"name": "group neutralization", "operators": ["group_rank", "group_zscore", "group_neutralize"]},
+            {"name": "residualization", "operators": ["ts_regression", "vector_neut"]},
+            {"name": "event driven", "operators": ["ts_delta", "ts_av_diff", "days_from_last_change"]},
+            {"name": "term structure", "operators": ["ts_delta", "ts_zscore"]},
+            {"name": "dispersion/agreement", "operators": ["ts_std_dev", "divide", "subtract"]},
+            {"name": "nonlinear shaping", "operators": ["hump", "winsorize", "rank", "power"]},
+        ],
         "novelty_guidance": [
             "Do not repeat expressions whose structural family is in saturated_families.",
             "Prefer mutating factor_history entries that are closest to passing.",
