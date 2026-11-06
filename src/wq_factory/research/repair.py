@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..config import Config
@@ -14,13 +15,22 @@ from ..utils.json import loads
 logger = get_logger("research.repair")
 
 NEUTRALIZATIONS = (
-    "SECTOR",
+    "STATISTICAL",
     "INDUSTRY",
     "SUBINDUSTRY",
-    "STATISTICAL",
+    "SECTOR",
     "CROWDING",
     "SLOW_AND_FAST",
 )
+
+# Smaller universes to try when the alpha fails on a sub-universe.
+SUB_UNIVERSE_CHAIN: dict[str, tuple[str, ...]] = {
+    "TOP3000": ("TOP1000", "TOP500"),
+    "TOP2000": ("TOP1000", "TOP500"),
+    "TOP1000": ("TOP500",),
+}
+
+_GROUP_IN_EXPRESSION = re.compile(r",\s*(sector|industry|subindustry|market|country)\s*\)")
 
 
 def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
@@ -44,6 +54,10 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
                   SELECT 1 FROM expression_candidates c
                   WHERE c.source = 'repair:' || a.id
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM expression_candidates c2
+                  WHERE c2.alpha_id = a.id AND c2.source LIKE 'repair:%'
+              )
             ORDER BY e.fitness DESC, e.sharpe DESC
             LIMIT ?
             """,
@@ -56,11 +70,20 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
     expression = str(alpha.get("expression") or "")
     reason = str(alpha.get("reason") or "")
     base = merge_settings(config, loads(alpha.get("settings_json"), {}) or {})
+    original_neutralization = str(base.get("neutralization") or "")
+    universe = str(base.get("universe") or "")
+    groups_in_expression = {match.lower() for match in _GROUP_IN_EXPRESSION.findall(expression)}
+
     items: list[dict[str, Any]] = []
+    seen: set[tuple[str, tuple[tuple[str, Any], ...]]] = set()
 
     def add(expression_value: str, settings: dict[str, Any], note: str) -> None:
         if len(items) >= max_variants:
             return
+        signature = (expression_value, tuple(sorted(settings.items())))
+        if signature in seen:
+            return
+        seen.add(signature)
         items.append(
             {
                 "expression": expression_value,
@@ -69,44 +92,55 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
             }
         )
 
-    original_neutralization = str(base.get("neutralization") or "")
+    def add_settings(note: str, **changes: Any) -> None:
+        settings = dict(base)
+        settings.update(changes)
+        add(expression, settings, note)
+
+    sub_universe_failure = "LOW_SUB_UNIVERSE_SHARPE" in reason
+    weight_failure = "CONCENTRATED_WEIGHT" in reason
+
+    # Ordered by expected impact: the first mutations are the strongest levers.
+    if sub_universe_failure:
+        for target in SUB_UNIVERSE_CHAIN.get(universe, ()):
+            add_settings(f"universe {universe} -> {target}", universe=target)
+
+    if sub_universe_failure or weight_failure:
+        for group in ("industry", "sector", "subindustry"):
+            if group in groups_in_expression:
+                continue
+            add(
+                f"group_neutralize({expression}, {group})",
+                dict(base),
+                f"group_neutralize {group}",
+            )
+
     for neutralization in NEUTRALIZATIONS:
         if neutralization == original_neutralization:
             continue
-        settings = dict(base)
-        settings["neutralization"] = neutralization
-        add(expression, settings, f"neutralization -> {neutralization}")
-        if len(items) >= max_variants:
-            break
+        if neutralization.lower() in groups_in_expression:
+            continue
+        add_settings(f"neutralization -> {neutralization}", neutralization=neutralization)
 
-    if len(items) < max_variants:
-        for truncation in (0.01, 0.05):
-            if truncation == base.get("truncation"):
+    for truncation in (0.05, 0.01):
+        if truncation == base.get("truncation"):
+            continue
+        add_settings(f"truncation -> {truncation}", truncation=truncation)
+
+    for decay in (6, 12):
+        if decay == base.get("decay"):
+            continue
+        add_settings(f"decay -> {decay}", decay=decay)
+
+    if not sub_universe_failure and not weight_failure:
+        for group in ("industry", "sector"):
+            if group in groups_in_expression:
                 continue
-            settings = dict(base)
-            settings["truncation"] = truncation
-            add(expression, settings, f"truncation -> {truncation}")
-            if len(items) >= max_variants:
-                break
-
-    if len(items) < max_variants:
-        for decay in (0, 6, 12):
-            if decay == base.get("decay"):
-                continue
-            settings = dict(base)
-            settings["decay"] = decay
-            add(expression, settings, f"decay -> {decay}")
-            if len(items) >= max_variants:
-                break
-
-    if len(items) < max_variants and any(
-        name in reason for name in ("LOW_SUB_UNIVERSE_SHARPE", "CONCENTRATED_WEIGHT")
-    ):
-        for group in ("sector", "industry"):
-            settings = dict(base)
-            add(f"group_neutralize({expression}, {group})", settings, f"group_neutralize {group}")
-            if len(items) >= max_variants:
-                break
+            add(
+                f"group_neutralize({expression}, {group})",
+                dict(base),
+                f"group_neutralize {group}",
+            )
 
     return items
 
@@ -123,13 +157,14 @@ def run_repair(config: Config, limit: int = 5) -> int:
         items = _mutations(config, alpha, max_variants=max_variants)
         if not items:
             continue
+        settings = loads(alpha.get("settings_json"), {}) or {}
         added += add_candidates(
             config,
             items,
             source=f"repair:{alpha['id']}",
-            region=(loads(alpha.get("settings_json"), {}) or {}).get("region"),
-            delay=(loads(alpha.get("settings_json"), {}) or {}).get("delay"),
-            universe=(loads(alpha.get("settings_json"), {}) or {}).get("universe"),
+            region=settings.get("region"),
+            delay=settings.get("delay"),
+            universe=settings.get("universe"),
             priority=20,
         )
         logger.info(
