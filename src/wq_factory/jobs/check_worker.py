@@ -192,6 +192,18 @@ class CheckWorker:
             if platform_check is not None:
                 checks = extract_checks(alpha_details, platform_check, region=region)
                 definitive = _definitive_failures(checks)
+                if not definitive and prelim_pp:
+                    # Re-check eligibility with the fresher platform view:
+                    # POWER_POOL_CORRELATION may only appear here, and it is
+                    # fatal for Power Pool submission above 0.5.
+                    prelim_pp, prelim_reasons = power_pool_eligibility(
+                        alpha_details=alpha_details,
+                        is_metrics=is_metrics,
+                        checks=checks,
+                        correlations={},
+                        expression=expression,
+                        operator_names=operator_names,
+                    )
             save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
             logger.info(
                 "Check job %s skipping correlation wait (%s)",

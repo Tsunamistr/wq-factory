@@ -10,7 +10,7 @@ from typing import Any
 
 from ..config import Config
 from ..db.alphas import get_alpha, get_latest_simulation_result, set_alpha_status
-from ..db.checks import get_latest_evaluation
+from ..db.checks import get_checks, get_latest_evaluation
 from ..db.connection import connection
 from ..db.submissions import create_submission, has_submitted, update_submission
 from ..logging import get_logger
@@ -18,6 +18,8 @@ from ..policies.direction import record_submitted
 from ..db.candidates import get_candidate_for_alpha
 from ..policies.pools import (
     POWER_POOL,
+    POWER_POOL_CORRELATION_MAX,
+    check_value,
     description_template,
     expression_fields,
     validate_power_pool_description,
@@ -131,6 +133,20 @@ class SubmitWorker:
 
         pool = alpha.get("pool")
         if pool == POWER_POOL:
+            pp_checks: dict[str, dict[str, Any]] = {}
+            for row in get_checks(self.config, alpha_id):
+                pp_checks[str(row.get("name"))] = row
+            pp_correlation = check_value(
+                list(pp_checks.values()), "POWER_POOL_CORRELATION"
+            )
+            if (
+                pp_correlation is not None
+                and pp_correlation > POWER_POOL_CORRELATION_MAX
+            ):
+                raise ValueError(
+                    "Power Pool correlation "
+                    f"{pp_correlation:.4f} > {POWER_POOL_CORRELATION_MAX}"
+                )
             raw = get_latest_simulation_result(self.config, alpha_id) or {}
             candidate = get_candidate_for_alpha(self.config, alpha_id) or {}
             settings = loads(alpha.get("settings_json"), {}) or {}

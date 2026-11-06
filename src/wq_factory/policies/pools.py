@@ -71,10 +71,30 @@ PARAMETER_NAMES = {
 }
 
 
+# Power Pool submission is rejected by the platform above this correlation.
+POWER_POOL_CORRELATION_MAX = 0.5
+
+
 def _check_result(checks: list[dict[str, Any]], name: str) -> str | None:
     for check in checks:
         if check.get("name") == name:
             return str(check.get("result") or "").upper()
+    return None
+
+
+def check_value(checks: list[dict[str, Any]], name: str) -> float | None:
+    """Read a numeric check value from either live or stored check rows."""
+    for check in checks:
+        if check.get("name") != name:
+            continue
+        for key in ("value", "actual_value"):
+            raw = check.get(key)
+            if raw is None:
+                continue
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                continue
     return None
 
 
@@ -140,6 +160,11 @@ def power_pool_eligibility(
         reasons.append(f"neutralization {neutralization or 'missing'} is not risk-handled")
     if self_max is not None and self_max > 0.5:
         reasons.append(f"self correlation {self_max:.3f} > 0.5")
+    pp_correlation = check_value(checks, "POWER_POOL_CORRELATION")
+    if pp_correlation is not None and pp_correlation > POWER_POOL_CORRELATION_MAX:
+        reasons.append(
+            f"power pool correlation {pp_correlation:.4f} > {POWER_POOL_CORRELATION_MAX}"
+        )
     # The description is intentionally NOT an eligibility blocker here.
     # submit_worker generates the Idea/Rationale template and tags
     # PowerPoolSelected before submitting.
