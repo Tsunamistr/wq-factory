@@ -327,11 +327,14 @@ class Scheduler:
                 or str(item.get("hypothesis") or "").upper().startswith("EXPLORATION")
                 for item in valid_items
             )
+            batch_direction_id = valid_items[0].get("direction_id")
+            if batch_direction_id is None and not is_exploration:
+                batch_direction_id = direction["id"]
             job_id, alphas = submit_batch(
                 self.config,
                 expressions,
                 settings,
-                direction_id=direction["id"],
+                direction_id=batch_direction_id,
                 is_exploration=is_exploration,
             )
             if job_id:
@@ -343,7 +346,7 @@ class Scheduler:
                 budget.record_simulation(
                     self.config,
                     len(expressions),
-                    direction_id=direction["id"],
+                    direction_id=batch_direction_id,
                     is_exploration=is_exploration,
                 )
                 enqueued += 1

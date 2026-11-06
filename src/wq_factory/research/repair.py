@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 
 from ..config import Config
@@ -76,6 +77,30 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
             """,
             (min_sharpe, min_fitness, max_children, max(limit * 4, limit)),
         ).fetchall()
+        max_sub_universe = int(
+            config.get("research.repair_sub_universe_max_failures", 3)
+        )
+        sub_universe_failures: Counter[str] = Counter()
+        if max_sub_universe > 0:
+            failure_rows = conn.execute(
+                """
+                SELECT parent.expression AS parent_expression
+                FROM expression_candidates c
+                JOIN alphas parent ON parent.id = substr(c.source, 8)
+                JOIN evaluations e ON e.alpha_id = c.alpha_id
+                WHERE c.source LIKE 'repair:%'
+                  AND e.reason LIKE '%LOW_SUB_UNIVERSE_SHARPE%'
+                  AND e.id = (
+                      SELECT e2.id FROM evaluations e2
+                      WHERE e2.alpha_id = c.alpha_id
+                      ORDER BY e2.rowid DESC LIMIT 1
+                  )
+                """
+            ).fetchall()
+            for failure in failure_rows:
+                sub_universe_failures[
+                    _family(str(failure["parent_expression"] or ""))
+                ] += 1
         max_depth = int(config.get("research.repair_max_depth", 2))
         depth_cache: dict[str, int] = {}
 
@@ -130,6 +155,12 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         if depth_by_id.get(alpha_id, 0) >= max_depth:
             continue
         family = _family(str(item.get("expression") or ""))
+        if (
+            max_sub_universe > 0
+            and "LOW_SUB_UNIVERSE_SHARPE" in str(item.get("reason") or "")
+            and sub_universe_failures.get(family, 0) >= max_sub_universe
+        ):
+            continue
         if counts.get(family, 0) >= max_per_family:
             continue
         counts[family] = counts.get(family, 0) + 1

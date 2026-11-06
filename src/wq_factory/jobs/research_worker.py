@@ -31,6 +31,15 @@ class ResearchWorker:
         self.interval = int(config.get("research.producer_interval_seconds", 300))
         self._last_explorer_at = 0.0
         self._explorer_state = config.data_dir / "last_explorer_at"
+        self._cycles = 0
+        self._exploration_index = 0
+        self._exploration_regions = [
+            str(item).upper()
+            for item in (config.get("research.exploration_regions") or ["EUR", "GLB", "ASI"])
+        ]
+        self._exploration_every = int(
+            config.get("research.exploration_every_n_cycles", 5)
+        )
 
     def _explorer_due(self) -> bool:
         if not bool(self.config.get("research.explorer_enabled", True)):
@@ -205,7 +214,23 @@ class ResearchWorker:
         if current >= self.high_watermark:
             return {"skipped": "buffer_full", "new": current, "added": 0}
 
-        regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
+        self._cycles += 1
+        forced_region: str | None = None
+        if (
+            self._exploration_regions
+            and self._exploration_every > 0
+            and self._cycles % self._exploration_every == 0
+        ):
+            forced_region = self._exploration_regions[
+                self._exploration_index % len(self._exploration_regions)
+            ]
+            self._exploration_index += 1
+            logger.info("Exploration cycle: forcing region %s", forced_region)
+
+        if forced_region:
+            regions = [forced_region]
+        else:
+            regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
         rows = scan_matrix(
             self.config,
@@ -216,6 +241,19 @@ class ResearchWorker:
         )
         if allowlist:
             rows = [row for row in rows if str(row.get("dataset_id")) in allowlist]
+        if forced_region:
+            region_rows = [
+                row for row in rows
+                if str(row.get("region") or "").upper() == forced_region
+            ]
+            if region_rows:
+                rows = region_rows
+            else:
+                logger.info(
+                    "No %s datasets available; falling back to the normal region mix",
+                    forced_region,
+                )
+                forced_region = None
         scored_rows = []
         for row in rows:
             feedback = dataset_feedback(self.config, row["dataset_id"])
@@ -308,11 +346,14 @@ class ResearchWorker:
                     **overrides,
                 },
             )
+            hypothesis = variant.get("rationale")
+            if forced_region:
+                hypothesis = f"EXPLORATION REGION {forced_region}: {hypothesis or ''}"
             items.append(
                 {
                     "expression": expression,
                     "settings": settings,
-                    "hypothesis": variant.get("rationale"),
+                    "hypothesis": hypothesis,
                     "priority": variant.get("priority", 50),
                 }
             )
@@ -322,11 +363,15 @@ class ResearchWorker:
             for item in (result.get("context") or {}).get("exploration_dataset_ids") or []
         ]
         candidate_dataset_ids = list(dict.fromkeys(list(dataset_ids) + exploration_ids))
+        candidate_direction_id = (direction or {}).get("id")
+        if forced_region:
+            # Exploration cycles are not attributed to the active direction.
+            candidate_direction_id = None
         added = add_candidates(
             self.config,
             items,
             source="brief",
-            direction_id=(direction or {}).get("id"),
+            direction_id=candidate_direction_id,
             dataset_id=row["dataset_id"],
             dataset_ids=candidate_dataset_ids,
             region=row["region"],

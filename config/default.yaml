@@ -106,6 +106,8 @@ research:
   daily_batch_limit: 0
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   explorer_enabled: true
+  exploration_regions: [EUR, GLB, ASI]
+  exploration_every_n_cycles: 5
   explorer_interval_seconds: 21600
   brief_enabled: false
   brief_interval_seconds: 3600
@@ -132,6 +134,7 @@ research:
   repair_max_per_family: 2
   repair_max_children: 6
   repair_max_depth: 2
+  repair_sub_universe_max_failures: 3
   # Manual focus list. When non-empty, only these datasets are considered by
   # the research producer. Used to steer away from families that overlap with
   # historical Power Pool alphas.
