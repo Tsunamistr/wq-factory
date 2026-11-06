@@ -104,11 +104,30 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         row_depths = [repair_depth(str(row["id"])) for row in rows]
 
     max_per_family = int(config.get("research.repair_max_per_family", 2))
+    depth_by_id = {str(row["id"]): depth for row, depth in zip(rows, row_depths)}
     counts: dict[str, int] = {}
     selected: list[dict[str, Any]] = []
-    for row, depth in zip(rows, row_depths):
-        item = row_to_dict(row)
-        if depth >= max_depth:
+
+    def projected_fitness(item: dict[str, Any]) -> float:
+        """Fitness after reducing turnover to the 12.5% Fitness floor.
+
+        Fitness = Sharpe * sqrt(returns / max(turnover, 0.125)), so a candidate
+        above 12.5% turnover can cross the line just by trading less.
+        """
+        fitness = float(item.get("fitness") or 0.0)
+        turnover = float(item.get("turnover") or 0.0)
+        if turnover > 0.125:
+            return fitness * (turnover / 0.125) ** 0.5
+        return fitness
+
+    ordered = sorted(
+        (row_to_dict(row) for row in rows),
+        key=projected_fitness,
+        reverse=True,
+    )
+    for item in ordered:
+        alpha_id = str(item.get("id"))
+        if depth_by_id.get(alpha_id, 0) >= max_depth:
             continue
         family = _family(str(item.get("expression") or ""))
         if counts.get(family, 0) >= max_per_family:
@@ -174,7 +193,7 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
     turnover = float(alpha.get("turnover") or 0.0)
     fitness_failure = "LOW_FITNESS" in reason
     turnover_failure = "HIGH_TURNOVER" in reason
-    if (fitness_failure or turnover_failure) and turnover > 0.12:
+    if (fitness_failure or turnover_failure or turnover > 0.20) and turnover > 0.12:
         for decay in (12, 20, 30):
             if decay == base.get("decay"):
                 continue

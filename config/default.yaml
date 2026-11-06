@@ -127,7 +127,7 @@ research:
   repair_enabled: true
   repair_min_sharpe: 1.0
   repair_min_fitness: 0.4
-  repair_limit: 5
+  repair_limit: 8
   repair_variants_per_alpha: 3
   repair_max_per_family: 2
   repair_max_children: 6
