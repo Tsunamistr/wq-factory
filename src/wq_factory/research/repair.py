@@ -51,6 +51,8 @@ def _family(expression: str) -> str:
 def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
     min_sharpe = float(config.get("research.repair_min_sharpe", 1.0))
     min_fitness = float(config.get("research.repair_min_fitness", 0.4))
+    max_variants = int(config.get("research.repair_variants_per_alpha", 3))
+    max_children = int(config.get("research.repair_max_children", 0)) or max_variants * 2
     with connection(config) as conn:
         rows = conn.execute(
             """
@@ -65,10 +67,10 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
                   SELECT e2.id FROM evaluations e2
                   WHERE e2.alpha_id = a.id ORDER BY e2.rowid DESC LIMIT 1
               )
-              AND NOT EXISTS (
-                  SELECT 1 FROM expression_candidates c
+              AND (
+                  SELECT COUNT(*) FROM expression_candidates c
                   WHERE c.source = 'repair:' || a.id
-              )
+              ) < ?
               AND NOT EXISTS (
                   SELECT 1 FROM expression_candidates c2
                   WHERE c2.alpha_id = a.id AND c2.source LIKE 'repair:%'
@@ -76,7 +78,7 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
             ORDER BY e.fitness DESC, e.sharpe DESC
             LIMIT ?
             """,
-            (min_sharpe, min_fitness, max(limit * 4, limit)),
+            (min_sharpe, min_fitness, max_children, max(limit * 4, limit)),
         ).fetchall()
     max_per_family = int(config.get("research.repair_max_per_family", 2))
     counts: dict[str, int] = {}
