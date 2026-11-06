@@ -71,20 +71,45 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
                   SELECT COUNT(*) FROM expression_candidates c
                   WHERE c.source = 'repair:' || a.id
               ) < ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM expression_candidates c2
-                  WHERE c2.alpha_id = a.id AND c2.source LIKE 'repair:%'
-              )
             ORDER BY e.fitness DESC, e.sharpe DESC
             LIMIT ?
             """,
             (min_sharpe, min_fitness, max_children, max(limit * 4, limit)),
         ).fetchall()
+        max_depth = int(config.get("research.repair_max_depth", 2))
+        depth_cache: dict[str, int] = {}
+
+        def repair_depth(alpha_id: str) -> int:
+            if alpha_id in depth_cache:
+                return depth_cache[alpha_id]
+            depth = 0
+            current = alpha_id
+            visited: set[str] = set()
+            while depth <= max_depth and current not in visited:
+                visited.add(current)
+                row = conn.execute(
+                    "SELECT source FROM expression_candidates WHERE alpha_id = ? LIMIT 1",
+                    (current,),
+                ).fetchone()
+                if not row:
+                    break
+                source = str(row["source"] or "")
+                if not source.startswith("repair:"):
+                    break
+                current = source.split(":", 1)[1]
+                depth += 1
+            depth_cache[alpha_id] = depth
+            return depth
+
+        row_depths = [repair_depth(str(row["id"])) for row in rows]
+
     max_per_family = int(config.get("research.repair_max_per_family", 2))
     counts: dict[str, int] = {}
     selected: list[dict[str, Any]] = []
-    for row in rows:
+    for row, depth in zip(rows, row_depths):
         item = row_to_dict(row)
+        if depth >= max_depth:
+            continue
         family = _family(str(item.get("expression") or ""))
         if counts.get(family, 0) >= max_per_family:
             continue
@@ -143,6 +168,25 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
                 dict(base),
                 f"group_neutralize {group}",
             )
+
+    # Fitness is Sharpe * sqrt(returns / max(turnover, 0.125)). When turnover
+    # is high, reducing it is the most direct way to cross the Fitness line.
+    turnover = float(alpha.get("turnover") or 0.0)
+    fitness_failure = "LOW_FITNESS" in reason
+    turnover_failure = "HIGH_TURNOVER" in reason
+    if (fitness_failure or turnover_failure) and turnover > 0.12:
+        for decay in (12, 20, 30):
+            if decay == base.get("decay"):
+                continue
+            add_settings(
+                f"decay -> {decay} (reduce turnover for Fitness)",
+                decay=decay,
+            )
+        add(
+            f"ts_mean({expression}, 5)",
+            dict(base),
+            "ts_mean smoothing for Fitness",
+        )
 
     for neutralization in NEUTRALIZATIONS:
         if neutralization == original_neutralization:
