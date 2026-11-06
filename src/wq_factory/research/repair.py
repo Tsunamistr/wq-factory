@@ -175,6 +175,25 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
 
     # Ordered by expected impact: the first mutations are the strongest levers.
     if sub_universe_failure:
+        # The sub-universe test usually fails because the signal leans on
+        # small/illiquid names. Try removing that exposure before changing the
+        # universe, which often destroys the signal entirely.
+        add(
+            f"trade_when(rank(ts_mean(volume, 20)) > 0.2, {expression}, -1)",
+            dict(base),
+            "liquidity filter for sub-universe",
+        )
+        add(
+            f"vector_neut({expression}, rank(cap))",
+            dict(base),
+            "size orthogonalization for sub-universe",
+        )
+        if "market" not in groups_in_expression:
+            add(
+                f"group_neutralize({expression}, market)",
+                dict(base),
+                "market neutralization for sub-universe",
+            )
         for target in SUB_UNIVERSE_CHAIN.get(universe, ()):
             add_settings(f"universe {universe} -> {target}", universe=target)
 
