@@ -31,6 +31,21 @@ SUB_UNIVERSE_CHAIN: dict[str, tuple[str, ...]] = {
 }
 
 _GROUP_IN_EXPRESSION = re.compile(r",\s*(sector|industry|subindustry|market|country)\s*\)")
+_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
+_CALL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_GROUP_FIELDS = {"sector", "industry", "subindustry", "market", "country"}
+
+
+def _family(expression: str) -> str:
+    """Cheap structural family: operators kept, fields and numbers abstracted."""
+    calls = set(_CALL.findall(expression))
+    text = _NUMBER.sub("N", expression or "")
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
+    for token in sorted(tokens, key=len, reverse=True):
+        if token in calls or token in _GROUP_FIELDS:
+            continue
+        text = re.sub(rf"\b{re.escape(token)}\b", "F", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
@@ -61,9 +76,21 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
             ORDER BY e.fitness DESC, e.sharpe DESC
             LIMIT ?
             """,
-            (min_sharpe, min_fitness, limit),
+            (min_sharpe, min_fitness, max(limit * 4, limit)),
         ).fetchall()
-    return [row_to_dict(row) for row in rows]
+    max_per_family = int(config.get("research.repair_max_per_family", 2))
+    counts: dict[str, int] = {}
+    selected: list[dict[str, Any]] = []
+    for row in rows:
+        item = row_to_dict(row)
+        family = _family(str(item.get("expression") or ""))
+        if counts.get(family, 0) >= max_per_family:
+            continue
+        counts[family] = counts.get(family, 0) + 1
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> list[dict[str, Any]]:

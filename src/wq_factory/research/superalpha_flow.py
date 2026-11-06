@@ -245,10 +245,15 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
         for check in checks
         if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
     ]
+    # SuperAlpha correlation checks stay PENDING until the platform computes
+    # them, which in practice only happens around submission. They are not a
+    # quality FAIL, so do not block READY on them; the submit call is the final
+    # validation and a rejection is recorded without re-checking.
     pending = [
         check
         for check in checks
         if str(check.get("result") or "").upper() == "PENDING"
+        and str(check.get("name")) not in {"SELF_CORRELATION", "PROD_CORRELATION"}
     ]
     if pending:
         return {
@@ -380,7 +385,10 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
                 return {"status": "skipped", "reason": "platform SuperAlpha daily quota not available"}
             if result in {"FAIL", "ERROR"}:
                 return {"status": "skipped", "reason": f"check {name} is {result}"}
-            if result == "PENDING":
+            if result == "PENDING" and name not in {
+                "SELF_CORRELATION",
+                "PROD_CORRELATION",
+            }:
                 return {"status": "skipped", "reason": f"check {name} is pending"}
     response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
     if not (200 <= response.status_code < 300):
