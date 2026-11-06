@@ -14,11 +14,12 @@ from ..expressions.arity import (
     normalize_named_params,
     validate_arity,
 )
-from ..expressions.validate import validate_fields
+from ..expressions.validate import identifiers, validate_fields
 from ..jobs.service import submit_batch
 from ..logging import get_logger
 from ..platform.client import PlatformClient
 from ..policies.direction import get_active_direction
+from ..policies.pools import expression_fields
 from ..utils.json import dumps
 from .papers import promote_papers_to_ideas, search_papers
 from .docs import search_documents
@@ -272,6 +273,15 @@ def run_brief(
                     variant["arity_errors"] = arity_errors
                     invalid_variants.append(variant)
                 else:
+                    operator_count = len(identifiers(expression) & allowed_operators)
+                    field_count = len(expression_fields(expression, allowed_operators))
+                    variant["operator_count"] = operator_count
+                    variant["field_count"] = field_count
+                    # Simpler variants are simulated first: they are cheaper,
+                    # more robust, and more likely to fit Power Pool limits.
+                    variant["priority"] = (
+                        40 if operator_count <= 6 and field_count <= 3 else 60
+                    )
                     valid_variants.append(variant)
             engineer["variants"] = valid_variants
             engineer["invalid_variants"] = invalid_variants

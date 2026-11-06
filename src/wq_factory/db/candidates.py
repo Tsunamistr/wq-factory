@@ -67,7 +67,7 @@ def add_candidates(
                     dumps(settings),
                     key,
                     item.get("hypothesis"),
-                    priority,
+                    item.get("priority", priority),
                     now,
                     now,
                 ),

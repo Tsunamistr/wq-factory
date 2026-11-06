@@ -313,6 +313,7 @@ class ResearchWorker:
                     "expression": expression,
                     "settings": settings,
                     "hypothesis": variant.get("rationale"),
+                    "priority": variant.get("priority", 50),
                 }
             )
 
