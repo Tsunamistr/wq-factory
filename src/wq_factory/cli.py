@@ -44,6 +44,7 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.papers import ingest_pdf, list_papers, promote_papers_to_ideas, search_papers
+from .research.superalpha_flow import daily_submission_count, enqueue_variants, generate_variants
 from .research.superalpha import (
     build_payload as build_superalpha_payload,
     list_components as list_superalpha_components,
@@ -885,6 +886,31 @@ def cmd_superalpha_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_superalpha_plan(args: argparse.Namespace) -> int:
+    config = _config()
+    variants = generate_variants(config)
+    enqueued = enqueue_variants(config, variants, limit=args.limit)
+    print(dumps({"variants": len(variants), "enqueued": enqueued}))
+    return 0
+
+
+def cmd_superalpha_status(args: argparse.Namespace) -> int:
+    config = _config()
+    with connection(config) as conn:
+        variants = [dict(row) for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM superalpha_variants GROUP BY status"
+        )]
+        supers = [dict(row) for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM superalphas GROUP BY status"
+        )]
+    print(dumps({
+        "variants": variants,
+        "superalphas": supers,
+        "submitted_today": daily_submission_count(config),
+    }))
+    return 0
+
+
 def cmd_superalpha_run(args: argparse.Namespace) -> int:
     config = _config()
     payload = build_superalpha_payload(
@@ -1257,6 +1283,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sa_list = superalpha_sub.add_parser("list", help="List local SuperAlphas")
     p_sa_list.add_argument("--limit", type=int, default=20)
     p_sa_list.set_defaults(func=cmd_superalpha_list)
+    p_sa_plan = superalpha_sub.add_parser("plan", help="Generate and enqueue SuperAlpha variants")
+    p_sa_plan.add_argument("--limit", type=int, default=6)
+    p_sa_plan.set_defaults(func=cmd_superalpha_plan)
+    p_sa_status = superalpha_sub.add_parser("status", help="Show SuperAlpha workflow status")
+    p_sa_status.set_defaults(func=cmd_superalpha_status)
     p_sa_run = superalpha_sub.add_parser("run", help="Run a SuperAlpha simulation")
     p_sa_run.add_argument("--selection", default="own && (turnover < 0.3) && (operator_count < 10)")
     p_sa_run.add_argument("--combo", default="combo_a(alpha)")

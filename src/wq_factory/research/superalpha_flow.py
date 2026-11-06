@@ -1,0 +1,387 @@
+"""SuperAlpha variant planning, evaluation, submission, and OS monitoring."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from datetime import datetime
+from typing import Any
+
+from ..config import Config
+from ..db.connection import connection, transaction
+from ..jobs.queue import JOB_SUPER_SIMULATE, JOB_SUPER_SUBMIT, JobQueue
+from ..logging import get_logger
+from ..platform.client import PlatformClient
+from ..utils.json import dumps, loads
+from ..utils.time import date_local, parse_iso, utc_now_iso
+
+logger = get_logger("research.superalpha_flow")
+
+SELECTIONS = (
+    "own && (turnover < 0.3) && (operator_count < 10)",
+    "own && (turnover < 0.5) && (operator_count < 20) && (self_correlation <= 0.3)",
+    "own && (turnover < 0.5) && (prod_correlation < 0.7)",
+    "own && (self_correlation <= 0.4) && (operator_count < 20)",
+    "own && (neutralization != 'CROWDING')",
+)
+COMBOS = ("1", "combo_a(alpha)", "combo_a(alpha,mode='algo2')")
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    return max(low, min(high, value))
+
+
+def _region_specs(config: Config) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+    for item in config.get("superalpha.regions") or []:
+        if isinstance(item, dict):
+            specs.append(
+                {
+                    "region": str(item.get("region") or "USA"),
+                    "delay": int(item.get("delay") or 1),
+                    "universe": str(item.get("universe") or "TOP3000"),
+                }
+            )
+        elif isinstance(item, str):
+            parts = item.split("/")
+            if len(parts) >= 3:
+                specs.append(
+                    {
+                        "region": parts[0],
+                        "delay": int(parts[1].lstrip("D") or 1),
+                        "universe": parts[2],
+                    }
+                )
+    return specs
+
+
+def variant_hash(
+    region: str,
+    delay: int,
+    universe: str,
+    selection: str,
+    combo: str,
+    settings: dict[str, Any],
+) -> str:
+    payload = dumps(
+        {
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+            "selection": selection,
+            "combo": combo,
+            "settings": settings,
+        }
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def generate_variants(config: Config) -> list[dict[str, Any]]:
+    from .superalpha import list_components
+
+    variants: list[dict[str, Any]] = []
+    for spec in _region_specs(config):
+        components = list_components(
+            config,
+            region=spec["region"],
+            delay=spec["delay"],
+            universe=spec["universe"],
+        )
+        if len(components) < 10:
+            logger.info(
+                "SuperAlpha skip %s/D%s/%s: only %s components",
+                spec["region"],
+                spec["delay"],
+                spec["universe"],
+                len(components),
+            )
+            continue
+        for selection in SELECTIONS[:3]:
+            for combo in COMBOS[:2]:
+                settings = {
+                    "instrumentType": "EQUITY",
+                    "region": spec["region"],
+                    "universe": spec["universe"],
+                    "delay": spec["delay"],
+                    "decay": 6,
+                    "neutralization": "SECTOR",
+                    "truncation": 0.01,
+                    "pasteurization": "ON",
+                    "unitHandling": "VERIFY",
+                    "nanHandling": "OFF",
+                    "selectionHandling": "POSITIVE",
+                    "selectionLimit": 12,
+                    "maxTrade": "OFF",
+                    "maxPosition": "OFF",
+                    "language": "FASTEXPR",
+                    "visualization": False,
+                    "testPeriod": "P2Y",
+                    "componentActivation": "IS",
+                    "simulationMode": "FULL",
+                }
+                digest = variant_hash(
+                    spec["region"], spec["delay"], spec["universe"], selection, combo, settings
+                )
+                variants.append(
+                    {
+                        "id": f"SAV-{digest[:12]}",
+                        "hash": digest,
+                        "region": spec["region"],
+                        "delay": spec["delay"],
+                        "universe": spec["universe"],
+                        "selection": selection,
+                        "combo": combo,
+                        "settings": settings,
+                        "components": len(components),
+                    }
+                )
+    return variants
+
+
+def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int = 6) -> int:
+    max_pending = int(config.get("superalpha.max_pending", 9))
+    queue = JobQueue(config)
+    enqueued = 0
+    now = utc_now_iso()
+    jobs: list[dict[str, Any]] = []
+    with transaction(config) as conn:
+        pending = conn.execute(
+            "SELECT COUNT(*) AS n FROM superalpha_variants WHERE status IN ('QUEUED','RUNNING')"
+        ).fetchone()["n"]
+        for variant in variants:
+            if enqueued >= limit or int(pending) >= max_pending:
+                break
+            existing = conn.execute(
+                "SELECT 1 FROM superalpha_variants WHERE hash = ?", (variant["hash"],)
+            ).fetchone()
+            if existing:
+                continue
+            conn.execute(
+                """
+                INSERT INTO superalpha_variants(
+                    id, hash, region, delay, universe, selection, combo,
+                    settings_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)
+                """,
+                (
+                    variant["id"],
+                    variant["hash"],
+                    variant["region"],
+                    variant["delay"],
+                    variant["universe"],
+                    variant["selection"],
+                    variant["combo"],
+                    dumps(variant["settings"]),
+                    now,
+                    now,
+                ),
+            )
+            jobs.append(
+                {
+                    "variant_id": variant["id"],
+                    "selection": variant["selection"],
+                    "combo": variant["combo"],
+                    "settings": variant["settings"],
+                }
+            )
+            pending = int(pending) + 1
+            enqueued += 1
+    for job_payload in jobs:
+        queue.enqueue(JOB_SUPER_SIMULATE, job_payload, priority=50)
+    return enqueued
+
+
+def score_superalpha(details: dict[str, Any]) -> float:
+    metrics = details.get("is") or {}
+    checks = metrics.get("checks") or []
+
+    def value(name: str) -> float | None:
+        for check in checks:
+            if check.get("name") == name:
+                try:
+                    return float(check.get("value"))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    sharpe = float(metrics.get("sharpe") or 0.0)
+    fitness = float(metrics.get("fitness") or 0.0)
+    self_corr = value("SELF_CORRELATION") or 0.0
+    prod_corr = value("PROD_CORRELATION") or 0.0
+    return (
+        0.30 * _clamp(sharpe / 3.0)
+        + 0.25 * _clamp(fitness / 2.0)
+        + 0.20 * _clamp(1.0 - self_corr / 0.7)
+        + 0.15 * _clamp(1.0 - prod_corr / 0.7)
+    )
+
+
+def _set_variant_status(config: Config, alpha_id: str, status: str, score: float | None = None, reason: str | None = None) -> None:
+    with transaction(config) as conn:
+        conn.execute(
+            "UPDATE superalpha_variants SET status = ?, score = COALESCE(?, score), "
+            "reason = COALESCE(?, reason), updated_at = ? WHERE alpha_id = ? OR id = ?",
+            (status, score, reason, utc_now_iso(), alpha_id, alpha_id),
+        )
+
+
+def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
+    from .superalpha import record_superalpha
+
+    client = PlatformClient.from_config(config)
+    client.ensure_authenticated()
+    response = client.auth.session.get(client._url(f"/alphas/{alpha_id}/check"), timeout=30)
+    if response.status_code != 200 or not response.text.strip() or response.headers.get("Retry-After"):
+        return {"status": "pending", "alpha_id": alpha_id}
+    checks = (response.json().get("is") or {}).get("checks") or []
+    hard = [
+        check
+        for check in checks
+        if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
+    ]
+    if hard:
+        reason = "hard check failure: " + ", ".join(str(check.get("name")) for check in hard)
+        _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+        return {"status": "rejected", "alpha_id": alpha_id, "reason": reason}
+    pending = [
+        check
+        for check in checks
+        if str(check.get("result") or "").upper() == "PENDING"
+    ]
+    if pending:
+        return {
+            "status": "pending",
+            "alpha_id": alpha_id,
+            "pending": [str(check.get("name")) for check in pending],
+        }
+
+    details = client.get_alpha(alpha_id)
+    record_superalpha(config, details)
+    score = score_superalpha(details)
+    _set_variant_status(config, alpha_id, "READY", score=score)
+    if bool(config.get("superalpha.auto_submit", False)):
+        JobQueue(config).enqueue(
+            JOB_SUPER_SUBMIT,
+            {"alpha_id": alpha_id, "score": score},
+            idempotency_key=f"super-submit:{alpha_id}",
+        )
+    return {"status": "ready", "alpha_id": alpha_id, "score": score}
+
+
+def daily_submission_count(config: Config) -> int:
+    today = date_local()
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT submitted_at FROM superalphas WHERE submitted_at IS NOT NULL"
+        ).fetchall()
+    count = 0
+    for row in rows:
+        parsed = parse_iso(row["submitted_at"])
+        if parsed is not None and parsed.astimezone().strftime("%Y-%m-%d") == today:
+            count += 1
+    return count
+
+
+def _ensure_descriptions(client: PlatformClient, alpha_id: str, details: dict[str, Any]) -> None:
+    selection = details.get("selection") or {}
+    combo = details.get("combo") or {}
+    sel_desc = str(selection.get("description") or "")
+    combo_desc = str(combo.get("description") or "")
+    if len(sel_desc) >= 100 and len(combo_desc) >= 100:
+        return
+    sel_text = (
+        "Idea: Select submitted alphas that are low-turnover, simple and sufficiently "
+        "differentiated from each other so the SuperAlpha stays robust and avoids crowded "
+        "signals. Rationale for data used: selection uses alpha properties such as turnover, "
+        "operator_count, self_correlation and prod_correlation. Rationale for operators used: "
+        "Boolean AND and numeric comparisons rank and filter the eligible components."
+    )
+    combo_text = (
+        "Idea: Combine the selected components with the platform combo operator, which weights "
+        "them using historical risk-adjusted performance and correlation structure to improve "
+        "robustness over equal weighting. Rationale for data used: the combo uses the components' "
+        "historical PnL and risk statistics. Rationale for operators used: combo_a implements "
+        "the platform's algorithmic weighting and keeps the final portfolio diversified."
+    )
+    client.auth.session.patch(
+        client._url(f"/alphas/{alpha_id}"),
+        json={
+            "selection": {
+                "code": selection.get("code"),
+                "description": sel_text,
+                "operatorCount": None,
+            },
+            "combo": {
+                "code": combo.get("code"),
+                "description": combo_text,
+                "operatorCount": None,
+            },
+        },
+        timeout=30,
+    )
+
+
+def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
+    from .superalpha import record_superalpha
+
+    daily_max = int(config.get("superalpha.daily_max", 1))
+    if daily_submission_count(config) >= daily_max:
+        return {"status": "skipped", "reason": "daily superalpha submission limit reached"}
+    client = PlatformClient.from_config(config)
+    client.ensure_authenticated()
+    details = client.get_alpha(alpha_id)
+    if str(details.get("status") or "").upper() != "UNSUBMITTED":
+        return {"status": "skipped", "reason": f"status is {details.get('status')}"}
+    _ensure_descriptions(client, alpha_id, details)
+    response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
+    if not (200 <= response.status_code < 300):
+        return {"status": "rejected", "http": response.status_code, "body": response.text[:500]}
+    deadline = time.time() + 60
+    final = details
+    while time.time() < deadline:
+        time.sleep(5)
+        final = client.get_alpha(alpha_id)
+        if final.get("dateSubmitted") or str(final.get("status")).upper() in {
+            "SUBMITTED",
+            "ACTIVE",
+            "OS",
+        }:
+            break
+    record_superalpha(config, final)
+    submitted = bool(final.get("dateSubmitted")) or str(final.get("status")).upper() in {
+        "SUBMITTED",
+        "ACTIVE",
+        "OS",
+    }
+    if not submitted:
+        return {"status": "rejected", "reason": "platform did not enter OS"}
+    with transaction(config) as conn:
+        conn.execute(
+            "UPDATE superalphas SET submitted_at = ?, updated_at = ? WHERE id = ?",
+            (utc_now_iso(), utc_now_iso(), alpha_id),
+        )
+        conn.execute(
+            "UPDATE superalpha_variants SET status = 'SUBMITTED', updated_at = ? WHERE alpha_id = ?",
+            (utc_now_iso(), alpha_id),
+        )
+    return {"status": "submitted", "alpha_id": alpha_id, "dateSubmitted": final.get("dateSubmitted")}
+
+
+def monitor_superalphas(config: Config) -> int:
+    from .superalpha import record_superalpha
+
+    client = PlatformClient.from_config(config)
+    client.ensure_authenticated()
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT id FROM superalphas WHERE status IN ('SUBMITTED','ACTIVE')"
+        ).fetchall()
+    updated = 0
+    for row in rows:
+        try:
+            details = client.get_alpha(row["id"])
+            record_superalpha(config, details)
+            updated += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SuperAlpha OS refresh failed for %s: %s", row["id"], exc)
+    return updated

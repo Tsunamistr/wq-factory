@@ -35,6 +35,7 @@ from .jobs.service import submit_batch
 from .jobs.research_worker import ResearchWorker
 from .jobs.sim_worker import SimWorker
 from .jobs.submit_worker import SubmitWorker
+from .jobs.superalpha_worker import SuperAlphaWorker
 from .logging import get_logger
 from .notifications import alert
 from .platform.client import PlatformClient
@@ -832,6 +833,8 @@ class Scheduler:
                 ("check", CheckWorker(self.config, concurrency=int(self.config.get("checks.concurrency", 3)))),
                 ("submit", SubmitWorker(self.config)),
             ]
+            if bool(self.config.get("superalpha.enabled", True)):
+                workers.append(("superalpha", SuperAlphaWorker(self.config)))
             for name, worker in workers:
                 thread = threading.Thread(target=worker.run_forever, name=f"wq-{name}", daemon=True)
                 thread.start()

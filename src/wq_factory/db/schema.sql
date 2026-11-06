@@ -321,8 +321,27 @@ CREATE TABLE IF NOT EXISTS superalphas (
   margin            REAL,
   checks_json       TEXT,
   raw_json          TEXT,
+  submitted_at      TEXT,
   created_at        TEXT,
   updated_at        TEXT
+);
+
+
+CREATE TABLE IF NOT EXISTS superalpha_variants (
+  id              TEXT PRIMARY KEY,
+  hash            TEXT UNIQUE,
+  region          TEXT,
+  delay           INTEGER,
+  universe        TEXT,
+  selection       TEXT,
+  combo           TEXT,
+  settings_json   TEXT,
+  status          TEXT,
+  alpha_id        TEXT,
+  score           REAL,
+  reason          TEXT,
+  created_at      TEXT,
+  updated_at      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS budget_ledger (

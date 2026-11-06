@@ -128,6 +128,28 @@ research:
     - model264
     - chart_return_model
 
+superalpha:
+  enabled: true
+  auto_submit: true
+  daily_max: 1
+  max_concurrent: 3
+  combined_max_concurrent: 8
+  sync_interval_hours: 6
+  monitor_interval_hours: 6
+  plan_interval_hours: 6
+  max_variants_per_plan: 6
+  max_pending: 9
+  simulation_timeout_seconds: 900
+  min_is_sharpe: 1.8
+  min_is_fitness: 1.0
+  max_self_correlation: 0.7
+  max_prod_correlation: 0.7
+  regions:
+    - {region: USA, delay: 1, universe: TOP3000}
+    - {region: EUR, delay: 1, universe: TOP2500}
+    - {region: ASI, delay: 1, universe: MINVOL1M}
+    - {region: GLB, delay: 1, universe: TOP3000}
+
 reporting:
   daily_time: "13:05"
   weekly_day: Sunday
