@@ -29,6 +29,17 @@ class ResearchWorker:
         self.low_watermark = int(config.get("research.candidate_low_watermark", 40))
         self.high_watermark = int(config.get("research.candidate_high_watermark", 160))
         self.interval = int(config.get("research.producer_interval_seconds", 300))
+        self._last_explorer_at = 0.0
+
+    def _explorer_due(self) -> bool:
+        if not bool(self.config.get("research.explorer_enabled", True)):
+            return False
+        interval = float(self.config.get("research.explorer_interval_seconds", 21600))
+        now = time.time()
+        if now - self._last_explorer_at >= interval:
+            self._last_explorer_at = now
+            return True
+        return False
 
     def paused(self) -> bool:
         return (self.config.data_dir / "PAUSED").exists()
@@ -257,6 +268,7 @@ class ResearchWorker:
                 max_fields=int(self.config.get("research.brief_max_fields", 20)),
                 max_papers=int(self.config.get("research.brief_max_papers", 3)),
                 agents=True,
+                explore=self._explorer_due(),
                 save=True,
                 submit=False,
             )
@@ -294,13 +306,18 @@ class ResearchWorker:
                 }
             )
 
+        exploration_ids = [
+            str(item)
+            for item in (result.get("context") or {}).get("exploration_dataset_ids") or []
+        ]
+        candidate_dataset_ids = list(dict.fromkeys(list(dataset_ids) + exploration_ids))
         added = add_candidates(
             self.config,
             items,
             source="brief",
             direction_id=(direction or {}).get("id"),
             dataset_id=row["dataset_id"],
-            dataset_ids=dataset_ids,
+            dataset_ids=candidate_dataset_ids,
             region=row["region"],
             delay=row["delay"],
             universe=row["universe"],

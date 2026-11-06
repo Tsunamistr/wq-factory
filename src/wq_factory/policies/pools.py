@@ -73,6 +73,9 @@ PARAMETER_NAMES = {
 
 # Power Pool submission is rejected by the platform above this correlation.
 POWER_POOL_CORRELATION_MAX = 0.5
+# Documented exception: above 0.5 the Alpha is still eligible when its Sharpe
+# is at least 10% higher than the most correlated Power Pool Alpha.
+POWER_POOL_SHARPE_RATIO = 1.1
 
 
 def _check_result(checks: list[dict[str, Any]], name: str) -> str | None:
@@ -110,6 +113,36 @@ def expression_fields(expression: str, operator_names: set[str]) -> set[str]:
     }
 
 
+def power_pool_correlation_ok(
+    checks: list[dict[str, Any]],
+    sharpe: float,
+    most_correlated_sharpe: float | None = None,
+) -> tuple[bool, str | None]:
+    """Apply the documented Power Pool correlation rule.
+
+    Power Pool Alphas require correlation < 0.5. The platform documentation
+    adds one exception: if correlation is above 0.5, the Alpha is still
+    eligible when its Sharpe is at least 10% higher than the most correlated
+    Alpha. The most correlated Alpha is not exposed by the check API, so when
+    that Sharpe is unknown we only accept an explicit platform PASS.
+    """
+    value = check_value(checks, "POWER_POOL_CORRELATION")
+    if value is None or value <= POWER_POOL_CORRELATION_MAX:
+        return True, None
+    if _check_result(checks, "POWER_POOL_CORRELATION") == "PASS":
+        # The platform already applied the 10% Sharpe exception.
+        return True, None
+    if (
+        most_correlated_sharpe is not None
+        and sharpe >= POWER_POOL_SHARPE_RATIO * most_correlated_sharpe
+    ):
+        return True, None
+    return False, (
+        f"power pool correlation {value:.4f} > {POWER_POOL_CORRELATION_MAX}"
+        " and the 10% Sharpe exception is not confirmed"
+    )
+
+
 def power_pool_eligibility(
     *,
     alpha_details: dict[str, Any],
@@ -119,6 +152,7 @@ def power_pool_eligibility(
     expression: str,
     operator_names: set[str],
     power_pool_self_max: float | None = None,
+    power_pool_most_correlated_sharpe: float | None = None,
 ) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     sharpe = float(is_metrics.get("sharpe") or 0.0)
@@ -160,11 +194,11 @@ def power_pool_eligibility(
         reasons.append(f"neutralization {neutralization or 'missing'} is not risk-handled")
     if self_max is not None and self_max > 0.5:
         reasons.append(f"self correlation {self_max:.3f} > 0.5")
-    pp_correlation = check_value(checks, "POWER_POOL_CORRELATION")
-    if pp_correlation is not None and pp_correlation > POWER_POOL_CORRELATION_MAX:
-        reasons.append(
-            f"power pool correlation {pp_correlation:.4f} > {POWER_POOL_CORRELATION_MAX}"
-        )
+    correlation_ok, correlation_reason = power_pool_correlation_ok(
+        checks, sharpe, power_pool_most_correlated_sharpe
+    )
+    if not correlation_ok and correlation_reason:
+        reasons.append(correlation_reason)
     # The description is intentionally NOT an eligibility blocker here.
     # submit_worker generates the Idea/Rationale template and tags
     # PowerPoolSelected before submitting.

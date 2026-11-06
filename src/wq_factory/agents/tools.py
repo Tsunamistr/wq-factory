@@ -97,6 +97,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
 
 ALLOWED_TOOLS: dict[str, list[str]] = {
     "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history"],
+    "wq-explorer": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "get_feedback"],
     "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers"],
     "wq-engineer": ["get_operators", "get_datafields", "validate_expression", "get_factor_history"],
     "wq-evaluator": [],

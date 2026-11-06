@@ -16,6 +16,10 @@ def run_scout(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
     return AgentRunner(config).run("wq-scout", context)
 
 
+def run_explorer(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
+    return AgentRunner(config).run("wq-explorer", context)
+
+
 def run_hypothesis(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
     return AgentRunner(config).run("wq-hypothesis", context)
 

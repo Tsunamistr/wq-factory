@@ -18,10 +18,9 @@ from ..policies.direction import record_submitted
 from ..db.candidates import get_candidate_for_alpha
 from ..policies.pools import (
     POWER_POOL,
-    POWER_POOL_CORRELATION_MAX,
-    check_value,
     description_template,
     expression_fields,
+    power_pool_correlation_ok,
     validate_power_pool_description,
 )
 from ..platform.client import PlatformClient
@@ -136,17 +135,12 @@ class SubmitWorker:
             pp_checks: dict[str, dict[str, Any]] = {}
             for row in get_checks(self.config, alpha_id):
                 pp_checks[str(row.get("name"))] = row
-            pp_correlation = check_value(
-                list(pp_checks.values()), "POWER_POOL_CORRELATION"
+            correlation_ok, correlation_reason = power_pool_correlation_ok(
+                list(pp_checks.values()),
+                float((evaluation or {}).get("sharpe") or 0.0),
             )
-            if (
-                pp_correlation is not None
-                and pp_correlation > POWER_POOL_CORRELATION_MAX
-            ):
-                raise ValueError(
-                    "Power Pool correlation "
-                    f"{pp_correlation:.4f} > {POWER_POOL_CORRELATION_MAX}"
-                )
+            if not correlation_ok:
+                raise ValueError(correlation_reason or "Power Pool correlation is too high")
             raw = get_latest_simulation_result(self.config, alpha_id) or {}
             candidate = get_candidate_for_alpha(self.config, alpha_id) or {}
             settings = loads(alpha.get("settings_json"), {}) or {}

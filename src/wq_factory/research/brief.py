@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..agents.service import run_engineer, run_hypothesis, run_scout
+from ..agents.service import run_engineer, run_explorer, run_hypothesis, run_scout
 from ..config import Config
 from ..db.connection import connection, row_to_dict
 from ..db.knowledge import add_idea
@@ -175,11 +175,13 @@ def run_brief(
     max_fields: int = 30,
     max_papers: int = 5,
     agents: bool = False,
+    explore: bool = True,
     save: bool = False,
     submit: bool = False,
     max_submit: int = 8,
     neutralization: str = "NONE",
 ) -> dict[str, Any]:
+    dataset_ids = dataset_ids or [dataset_id]
     context = build_context(
         config,
         dataset_id=dataset_id,
@@ -195,9 +197,53 @@ def run_brief(
     if agents:
         scout = run_scout(config, context)
         result["scout"] = scout
-        hypothesis = run_hypothesis(config, {**context, "scout": scout})
+        explorations: list[dict[str, Any]] = []
+        if explore:
+            explorer = run_explorer(config, {**context, "scout": scout})
+            result["explorer"] = explorer
+            explorations = [
+                item for item in (explorer or {}).get("explorations") or [] if isinstance(item, dict)
+            ]
+            if explorations:
+                extra_dataset_ids: list[str] = []
+                for item in explorations:
+                    for dataset in item.get("dataset_ids") or []:
+                        value = str(dataset)
+                        if value and value not in dataset_ids and value not in extra_dataset_ids:
+                            extra_dataset_ids.append(value)
+                extra_fields: list[dict[str, Any]] = []
+                for extra_id in extra_dataset_ids[:2]:
+                    try:
+                        extra_fields.extend(
+                            scan_fields(
+                                config,
+                                dataset_id=extra_id,
+                                region=region,
+                                delay=delay,
+                                universe=universe,
+                                limit=max_fields,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Exploration field scan failed for %s: %s", extra_id, exc)
+                if extra_fields:
+                    context["exploration_fields"] = extra_fields
+                    context["exploration_dataset_ids"] = extra_dataset_ids[:2]
+                    known = list(context.get("all_field_ids") or [])
+                    for field in extra_fields:
+                        field_id = field.get("id")
+                        if field_id and field_id not in known:
+                            known.append(field_id)
+                    context["all_field_ids"] = known
+        hypothesis = run_hypothesis(
+            config,
+            {**context, "scout": scout, "explorations": explorations},
+        )
         result["hypotheses"] = hypothesis
-        engineer = run_engineer(config, {**context, "hypotheses": hypothesis})
+        engineer = run_engineer(
+            config,
+            {**context, "hypotheses": hypothesis, "explorations": explorations},
+        )
         if engineer:
             allowed_fields = set(context.get("all_field_ids") or [])
             allowed_operators = set(context.get("known_operators") or [])
@@ -290,6 +336,28 @@ def _save_brief(
         "evaluated": ((context.get("feedback") or {}).get("metrics") or {}).get("evaluated"),
     }
     scout = result.get("scout") or {}
+    explorer = result.get("explorer") or {}
+    for exploration in explorer.get("explorations") or []:
+        title = str(exploration.get("thesis") or "exploration")[:200]
+        idea_ids.append(
+            add_idea(
+                config,
+                title=title,
+                description=dumps(exploration)[:2000],
+                scope="exploration",
+                scope_id=f"{region}:{dataset_id}",
+                rationale="Explorer direction aimed at a mechanism missing from the portfolio.",
+                priority=int(exploration.get("priority") or 10),
+                evidence={
+                    "dataset_id": dataset_id,
+                    "dataset_ids": exploration.get("dataset_ids"),
+                    "region": region,
+                    "delay": delay,
+                    "universe": universe,
+                },
+                sources=sources,
+            )
+        )
     for direction in scout.get("directions") or []:
         title = str(direction.get("thesis") or direction.get("dataset_family") or "direction")[:200]
         idea_ids.append(

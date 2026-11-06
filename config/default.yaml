@@ -104,6 +104,8 @@ research:
   # 0 means unlimited (the 5000 budget is the real cap).
   daily_batch_limit: 0
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
+  explorer_enabled: true
+  explorer_interval_seconds: 21600
   brief_enabled: false
   brief_interval_seconds: 3600
   brief_regions: [USA, EUR, GLB]
