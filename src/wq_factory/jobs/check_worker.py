@@ -1,0 +1,310 @@
+"""Check worker: fetches platform checks, correlations, and classifies tier."""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from typing import Any
+
+from ..config import Config
+from ..db.alphas import get_alpha, get_latest_simulation_result, set_alpha_status
+from ..db.checks import save_checks, save_correlation, save_evaluation
+from ..evaluation.correlation import summarize
+from ..evaluation.scoring import score_alpha
+from ..evaluation.tiers import classify
+from ..logging import get_logger
+from ..platform.checks import extract_checks, hard_failures
+from ..platform.checks import summarize as summarize_checks
+from ..platform.client import PlatformClient
+from ..policies.direction import record_submittable
+from ..policies.pools import (
+    POWER_POOL,
+    REGULAR,
+    exempted_checks,
+    power_pool_eligibility,
+)
+from ..utils.json import loads
+from ..utils.time import parse_iso, utc_now, utc_now_iso
+from .queue import JOB_CHECK, JobQueue
+
+logger = get_logger("jobs.check_worker")
+
+
+def _definitive_failures(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Hard failures that Power Pool cannot exempt.
+
+    If one of these exists the alpha is Tier C regardless of correlations, so
+    there is no reason to wait up to 30 minutes for correlation endpoints.
+    """
+    exempt = exempted_checks(POWER_POOL)
+    definitive: list[dict[str, Any]] = []
+    for check in hard_failures(checks):
+        name = str(check.get("name"))
+        if name == "LOW_SHARPE":
+            # Power Pool tolerates a LOW_SHARPE failure when the Sharpe is
+            # still at least 1.0, so only a lower value is definitive.
+            try:
+                sharpe = float(check.get("value") or 0.0)
+            except (TypeError, ValueError):
+                sharpe = 0.0
+            if sharpe < 1.0:
+                definitive.append(check)
+            continue
+        if name not in exempt:
+            definitive.append(check)
+    return definitive
+
+
+class CheckWorker:
+    def __init__(self, config: Config, *, concurrency: int = 2, once: bool = False):
+        self.config = config
+        self.queue = JobQueue(config)
+        self.concurrency = concurrency
+        self.once = once
+        self._stop = threading.Event()
+        self._local = threading.local()
+        self._operator_names: set[str] | None = None
+        self.pending_timeout = int(config.get("checks.pending_timeout_seconds", 1800))
+        self.min_interval = float(config.get("checks.min_interval_seconds", 10))
+
+    def client(self) -> PlatformClient:
+        client = getattr(self._local, "client", None)
+        if client is None:
+            client = PlatformClient.from_config(self.config)
+            self._local.client = client
+        return client
+
+    def _payload(self, job: dict[str, Any]) -> dict[str, Any]:
+        return loads(job.get("payload_json"), {}) or {}
+
+    def operator_names(self, client: PlatformClient) -> set[str]:
+        if self._operator_names is None:
+            try:
+                self._operator_names = {
+                    str(item.get("name"))
+                    for item in client.get_operators()
+                    if item.get("name")
+                }
+            except Exception:  # noqa: BLE001
+                self._operator_names = set()
+        return self._operator_names
+
+    def process(self, job: dict[str, Any]) -> None:
+        try:
+            self._process(job)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Check job %s failed", job["id"])
+            self.queue.mark_failed(job["id"], str(exc), retry=True, retry_delay_seconds=30)
+
+    def _process(self, job: dict[str, Any]) -> None:
+        payload = self._payload(job)
+        alpha_id = payload.get("alpha_id")
+        if not alpha_id:
+            raise ValueError("Check job missing alpha_id")
+        alpha = get_alpha(self.config, alpha_id)
+        if not alpha:
+            raise ValueError(f"Alpha not found: {alpha_id}")
+        platform_alpha_id = payload.get("platform_alpha_id") or alpha.get("platform_alpha_id")
+        if not platform_alpha_id:
+            raise ValueError(f"Alpha {alpha_id} has no platform_alpha_id")
+
+        created = parse_iso(job.get("created_at"))
+        if created and (utc_now() - created).total_seconds() > self.pending_timeout:
+            raw = get_latest_simulation_result(self.config, alpha_id) or {}
+            is_metrics = raw.get("is") or {}
+            quality = score_alpha(self.config, is_metrics)
+            save_evaluation(
+                self.config,
+                {
+                    "id": f"EV-TIMEOUT-{alpha_id}",
+                    "alpha_id": alpha_id,
+                    "hard_gate": "FAIL",
+                    "tier": "C",
+                    "quality_score": quality,
+                    "sharpe": is_metrics.get("sharpe"),
+                    "fitness": is_metrics.get("fitness"),
+                    "returns": is_metrics.get("returns"),
+                    "turnover": is_metrics.get("turnover"),
+                    "drawdown": is_metrics.get("drawdown"),
+                    "margin": is_metrics.get("margin"),
+                    "checks_summary": {"timeout": True},
+                    "reason": "platform check unavailable before timeout",
+                    "decision": "kill",
+                },
+            )
+            set_alpha_status(
+                self.config,
+                alpha_id,
+                "CHECK_FAILED",
+                tier="C",
+                quality_score=quality,
+                decision="kill",
+                decision_reason="platform check unavailable before timeout",
+            )
+            self.queue.mark_failed(job["id"], "Check did not complete before timeout", retry=False)
+            return
+
+        client = self.client()
+        alpha_details = client.get_alpha_once(platform_alpha_id)
+        platform_check = client.get_alpha_check_once(platform_alpha_id)
+        if alpha_details is None or platform_check is None:
+            next_poll = (utc_now() + timedelta(seconds=30)).isoformat(timespec="seconds")
+            self.queue.mark_waiting(
+                job["id"],
+                next_poll,
+                detail={"alpha_details": alpha_details is not None, "check": platform_check is not None},
+            )
+            logger.info("Check job %s waiting for alpha/check data", job["id"])
+            return
+
+        region = (alpha_details.get("settings") or {}).get("region")
+        checks = extract_checks(alpha_details, platform_check, region=region)
+        save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
+
+        threshold = float(self.config.get("submission.correlation_threshold", 0.7))
+        correlations: dict[str, Any] = {}
+        not_ready: list[str] = []
+        definitive = _definitive_failures(checks)
+        if definitive:
+            logger.info(
+                "Check job %s has definitive hard failures (%s); skipping correlation wait",
+                job["id"],
+                ", ".join(str(item.get("name")) for item in definitive),
+            )
+        else:
+            for kind in ("self", "prod"):
+                try:
+                    data = client.get_correlation_once(platform_alpha_id, kind)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Correlation %s for %s failed: %s", kind, platform_alpha_id, exc)
+                    data = None
+                if data is None:
+                    not_ready.append(kind)
+                    continue
+                summary = summarize(data)
+                correlations[kind] = summary
+                save_correlation(self.config, alpha_id, kind, summary, threshold)
+
+        if not_ready:
+            next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
+            self.queue.mark_waiting(
+                job["id"],
+                next_poll,
+                detail={"correlation_not_ready": not_ready},
+            )
+            logger.info("Check job %s waiting for correlation: %s", job["id"], not_ready)
+            return
+
+        is_metrics = (alpha_details.get("is") or {})
+        quality = score_alpha(self.config, is_metrics)
+        expression = (alpha_details.get("regular") or {}).get("code") or alpha.get("expression") or ""
+        if definitive:
+            pp_eligible, pp_reasons = False, ["skipped: definitive hard failure"]
+            pool = REGULAR
+        else:
+            pp_eligible, pp_reasons = power_pool_eligibility(
+                alpha_details=alpha_details,
+                is_metrics=is_metrics,
+                checks=checks,
+                correlations=correlations,
+                expression=expression,
+                operator_names=self.operator_names(client),
+            )
+            pool = POWER_POOL if pp_eligible else REGULAR
+        tier, reasons = classify(
+            self.config,
+            checks,
+            correlations,
+            quality,
+            is_metrics,
+            exempt_checks=exempted_checks(pool),
+            pool=pool,
+        )
+        checks_summary = summarize_checks(checks)
+
+        evaluation = {
+            "id": f"EV-{job['id']}",
+            "alpha_id": alpha_id,
+            "hard_gate": "PASS" if tier in {"A", "B"} else ("PENDING" if tier == "PENDING" else "FAIL"),
+            "tier": tier,
+            "pool": pool,
+            "pool_reasons": pp_reasons,
+            "quality_score": quality,
+            "sharpe": is_metrics.get("sharpe"),
+            "fitness": is_metrics.get("fitness"),
+            "returns": is_metrics.get("returns"),
+            "turnover": is_metrics.get("turnover"),
+            "drawdown": is_metrics.get("drawdown"),
+            "margin": is_metrics.get("margin"),
+            "checks_summary": checks_summary,
+            "correlations": {kind: {"max": value.get("max"), "min": value.get("min")} for kind, value in correlations.items()},
+            "reason": "; ".join(reasons + ([f"power_pool: {', '.join(pp_reasons)}"] if not pp_eligible else ["power_pool eligible"])),
+            "decision": "candidate" if tier in {"A", "B"} else ("wait" if tier == "PENDING" else "kill"),
+        }
+        save_evaluation(self.config, evaluation)
+        previous_tier = alpha.get("tier")
+        set_alpha_status(
+            self.config,
+            alpha_id,
+            "EVALUATED",
+            tier=tier,
+            pool=pool,
+            quality_score=quality,
+            decision=evaluation["decision"],
+            decision_reason=evaluation["reason"],
+        )
+        if tier in {"A", "B"} and previous_tier not in {"A", "B"}:
+            record_submittable(self.config, alpha.get("direction_id"))
+
+        if tier == "PENDING":
+            created = parse_iso(job.get("created_at"))
+            elapsed = (utc_now() - created).total_seconds() if created else 0
+            if elapsed > self.pending_timeout:
+                self.queue.mark_failed(job["id"], "Checks still pending after timeout", retry=False)
+                return
+            next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
+            self.queue.mark_waiting(job["id"], next_poll, detail={"reason": evaluation["reason"]})
+            logger.info("Check job %s pending: %s", job["id"], evaluation["reason"])
+            return
+
+        self.queue.mark_succeeded(job["id"], evaluation)
+        logger.info("Check job %s completed: tier=%s score=%.3f", job["id"], tier, quality)
+
+    def run_once(self, max_jobs: int | None = None) -> int:
+        processed = 0
+        while max_jobs is None or processed < max_jobs:
+            job = self.queue.claim_next([JOB_CHECK]) or self.queue.claim_next_waiting([JOB_CHECK])
+            if job is None:
+                break
+            self.process(job)
+            processed += 1
+            if self.min_interval > 0:
+                time.sleep(self.min_interval)
+        return processed
+
+    def _thread_loop(self) -> None:
+        while not self._stop.is_set():
+            job = self.queue.claim_next([JOB_CHECK]) or self.queue.claim_next_waiting([JOB_CHECK])
+            if job is None:
+                time.sleep(2.0)
+                continue
+            self.process(job)
+            if self.min_interval > 0:
+                time.sleep(self.min_interval)
+
+    def run_forever(self) -> None:
+        logger.info("Starting check worker with concurrency=%s", self.concurrency)
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            for _ in range(self.concurrency):
+                pool.submit(self._thread_loop)
+            try:
+                while not self._stop.is_set():
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                self.stop()
+        logger.info("Check worker stopped")
+
+    def stop(self) -> None:
+        self._stop.set()

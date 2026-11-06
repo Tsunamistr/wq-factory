@@ -1,0 +1,1093 @@
+"""Command-line interface for WQ Alpha Factory."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from typing import Any
+
+from .agents.runner import AgentRunner
+from .config import Config, load_config
+from .db.alphas import get_alpha_by_platform_id, list_alphas
+from .db.checks import get_latest_evaluation
+from .db.connection import connection, init_db
+from .db.knowledge import add_highlight, add_idea, add_lesson, list_highlights, list_ideas, list_lessons
+from .db.quota import latest_quota, quota_history
+from .health import health_check
+from .jobs.check_worker import CheckWorker
+from .jobs.queue import JOB_CHECK, JOB_SUBMIT, JobQueue
+from .jobs.service import submit_batch, submit_expression
+from .jobs.sim_worker import SimWorker
+from .jobs.submit_worker import SubmitWorker
+from .notifications import list_alerts
+from .policies import budget, quota, submission
+from .reporting.generate import (
+    generate_cycle_report,
+    generate_daily_report,
+    generate_direction_report,
+    generate_monthly_report,
+    generate_weekly_report,
+    list_reports,
+)
+from .reporting.curator import curate_daily
+from .reporting.search import search_reports
+from .research.arxiv import save_papers_as_ideas, search_arxiv
+from .research.docs import get_document, search_documents
+from .research.brief import run_brief
+from .research.diagnosis import diagnose_alpha
+from .research.feedback import dataset_feedback
+from .research.fields import scan_fields
+from .research.forum import search_forum
+from .research.history import factor_history, saturated_families
+from .research.matrix import save_as_ideas as save_matrix_ideas, scan as scan_matrix
+from .policies.direction import (
+    activate_direction,
+    create_direction,
+    evaluate_switch,
+    get_direction,
+    list_directions,
+    switch_to,
+)
+from .scheduler import Scheduler
+from .logging import setup_logging
+from .platform.client import PlatformClient, PlatformError
+from .utils.json import dumps
+from .utils.redact import redact
+
+
+def _config() -> Config:
+    config = load_config()
+    config.ensure_dirs()
+    init_db(config)
+    setup_logging(config)
+    return config
+
+
+def _parse_json(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit("--settings-json must be a JSON object")
+    return parsed
+
+
+def _settings_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    settings = _parse_json(args.settings_json)
+    for key in ("region", "universe", "neutralization"):
+        value = getattr(args, key, None)
+        if value is not None:
+            settings[key] = value
+    for key in ("delay", "decay", "truncation"):
+        value = getattr(args, key, None)
+        if value is not None:
+            settings[key] = value
+    return settings
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    config = _config()
+    print(f"Initialized: {config.db_path}")
+    print(f"Data dir: {config.data_dir}")
+    print(f"Reports dir: {config.reports_dir}")
+    return 0
+
+
+def cmd_auth_check(args: argparse.Namespace) -> int:
+    config = _config()
+    try:
+        client = PlatformClient.from_config(config)
+        user = client.get_self()
+        summary = {
+            "id": user.get("id"),
+            "email": user.get("email"),
+            "fullName": user.get("fullName") or f"{user.get('firstName', '')} {user.get('lastName', '')}".strip(),
+            "level": user.get("level"),
+            "onboarding": (user.get("onboarding") or {}).get("status"),
+        }
+        print(dumps(summary))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"Auth check failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_simulate(args: argparse.Namespace) -> int:
+    config = _config()
+    expressions = list(args.expression or [])
+    if args.expressions_file:
+        with open(args.expressions_file, "r", encoding="utf-8") as handle:
+            expressions.extend(line.strip() for line in handle if line.strip())
+    if not expressions:
+        print("No expression provided", file=sys.stderr)
+        return 2
+
+    settings = _settings_from_args(args)
+    if len(expressions) == 1:
+        job_id, alpha = submit_expression(
+            config,
+            expressions[0],
+            settings,
+            direction_id=args.direction_id,
+            hypothesis_id=args.hypothesis_id,
+            is_exploration=args.exploration,
+        )
+        print(dumps({"job_id": job_id, "alpha_id": alpha.get("id"), "status": alpha.get("status")}))
+        return 0
+
+    job_id, alphas = submit_batch(
+        config,
+        expressions,
+        settings,
+        direction_id=args.direction_id,
+        hypothesis_id=args.hypothesis_id,
+        is_exploration=args.exploration,
+    )
+    print(
+        dumps(
+            {
+                "job_id": job_id,
+                "alpha_ids": [alpha.get("id") for alpha in alphas],
+                "count": len(alphas),
+            }
+        )
+    )
+    return 0
+
+
+def _resolve_alpha(config: Config, identifier: str):
+    from .db.alphas import get_alpha
+
+    alpha = get_alpha(config, identifier)
+    if alpha:
+        return alpha
+    return get_alpha_by_platform_id(config, identifier)
+
+
+def cmd_worker_sim(args: argparse.Namespace) -> int:
+    config = _config()
+    worker = SimWorker(config, concurrency=args.concurrency)
+    if args.once:
+        processed = worker.run_once(max_jobs=args.max_jobs)
+        print(dumps({"processed": processed}))
+        return 0
+    worker.run_forever()
+    return 0
+
+
+def cmd_worker_check(args: argparse.Namespace) -> int:
+    config = _config()
+    worker = CheckWorker(config, concurrency=args.concurrency)
+    if args.once:
+        processed = worker.run_once(max_jobs=args.max_jobs)
+        print(dumps({"processed": processed}))
+        return 0
+    worker.run_forever()
+    return 0
+
+
+def cmd_worker_submit(args: argparse.Namespace) -> int:
+    config = _config()
+    worker = SubmitWorker(config)
+    if args.once:
+        processed = worker.run_once(max_jobs=args.max_jobs)
+        print(dumps({"processed": processed}))
+        return 0
+    worker.run_forever()
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    config = _config()
+    alpha = _resolve_alpha(config, args.alpha_id)
+    if not alpha:
+        print(f"Alpha not found: {args.alpha_id}", file=sys.stderr)
+        return 1
+    if not alpha.get("platform_alpha_id"):
+        print(f"Alpha has no platform id yet: {alpha['id']}", file=sys.stderr)
+        return 1
+    queue = JobQueue(config)
+    job_id = queue.enqueue(
+        JOB_CHECK,
+        {
+            "alpha_id": alpha["id"],
+            "platform_alpha_id": alpha["platform_alpha_id"],
+        },
+        idempotency_key=f"check:{alpha['id']}:{args.tag}" if args.tag else None,
+    )
+    print(dumps({"job_id": job_id, "alpha_id": alpha["id"], "platform_alpha_id": alpha["platform_alpha_id"]}))
+    return 0
+
+
+def cmd_evaluation_show(args: argparse.Namespace) -> int:
+    config = _config()
+    alpha = _resolve_alpha(config, args.alpha_id)
+    if not alpha:
+        print(f"Alpha not found: {args.alpha_id}", file=sys.stderr)
+        return 1
+    evaluation = get_latest_evaluation(config, alpha["id"])
+    if not evaluation:
+        print(f"No evaluation for {alpha['id']}", file=sys.stderr)
+        return 1
+    print(dumps({"alpha": alpha, "evaluation": evaluation}))
+    return 0
+
+
+def cmd_evaluation_diagnose(args: argparse.Namespace) -> int:
+    config = _config()
+    alpha = _resolve_alpha(config, args.alpha_id)
+    if not alpha:
+        print(f"Alpha not found: {args.alpha_id}", file=sys.stderr)
+        return 1
+    result = diagnose_alpha(config, alpha["id"], save=args.save)
+    if result is None:
+        print("Evaluator did not return parseable JSON", file=sys.stderr)
+        return 1
+    print(dumps(result))
+    return 0
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    config = _config()
+    alpha = _resolve_alpha(config, args.alpha_id)
+    if not alpha:
+        print(f"Alpha not found: {args.alpha_id}", file=sys.stderr)
+        return 1
+    if not alpha.get("platform_alpha_id"):
+        print(f"Alpha has no platform id yet: {alpha['id']}", file=sys.stderr)
+        return 1
+    evaluation = get_latest_evaluation(config, alpha["id"])
+    if not evaluation:
+        print(f"Alpha {alpha['id']} has no evaluation; run `wq check` first", file=sys.stderr)
+        return 1
+    queue = JobQueue(config)
+    job_id = queue.enqueue(
+        JOB_SUBMIT,
+        {
+            "alpha_id": alpha["id"],
+            "platform_alpha_id": alpha["platform_alpha_id"],
+            "tier": evaluation.get("tier"),
+            "dry_run": not args.confirm,
+        },
+        idempotency_key=(None if args.confirm else f"dry-run:{alpha['id']}"),
+    )
+    print(
+        dumps(
+            {
+                "job_id": job_id,
+                "alpha_id": alpha["id"],
+                "platform_alpha_id": alpha["platform_alpha_id"],
+                "tier": evaluation.get("tier"),
+                "dry_run": not args.confirm,
+            }
+        )
+    )
+    return 0
+
+
+def cmd_job_list(args: argparse.Namespace) -> int:
+    config = _config()
+    queue = JobQueue(config)
+    jobs = queue.list(status=args.status, limit=args.limit)
+    print(dumps(jobs))
+    return 0
+
+
+def cmd_job_status(args: argparse.Namespace) -> int:
+    config = _config()
+    queue = JobQueue(config)
+    job = queue.get(args.job_id)
+    if not job:
+        print(f"Job not found: {args.job_id}", file=sys.stderr)
+        return 1
+    events = queue.events(args.job_id)
+    print(dumps({"job": job, "events": events}))
+    return 0
+
+
+def cmd_job_wait(args: argparse.Namespace) -> int:
+    config = _config()
+    queue = JobQueue(config)
+    deadline = time.time() + args.timeout
+    terminal = {"SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED"}
+    while time.time() < deadline:
+        job = queue.get(args.job_id)
+        if not job:
+            print(f"Job not found: {args.job_id}", file=sys.stderr)
+            return 1
+        if job["status"] in terminal:
+            print(dumps(job))
+            return 0 if job["status"] == "SUCCEEDED" else 1
+        time.sleep(args.interval)
+    print(f"Timed out waiting for {args.job_id}", file=sys.stderr)
+    return 1
+
+
+def cmd_alpha_list(args: argparse.Namespace) -> int:
+    config = _config()
+    alphas = list_alphas(config, limit=args.limit, status=args.status)
+    print(dumps(alphas))
+    return 0
+
+
+def cmd_alpha_import(args: argparse.Namespace) -> int:
+    config = _config()
+    from .db.alphas import create_alpha, mark_simulated
+    from .platform.client import PlatformClient
+
+    client = PlatformClient.from_config(config)
+    details = client.get_alpha(args.platform_alpha_id)
+    expression = (details.get("regular") or {}).get("code")
+    settings = details.get("settings") or {}
+    if not expression:
+        print(f"Alpha {args.platform_alpha_id} has no regular expression", file=sys.stderr)
+        return 1
+    alpha = create_alpha(config, expression, settings)
+    mark_simulated(config, alpha["id"], args.platform_alpha_id, details)
+    print(
+        dumps(
+            {
+                "alpha_id": alpha["id"],
+                "platform_alpha_id": args.platform_alpha_id,
+                "expression": expression,
+            }
+        )
+    )
+    return 0
+
+
+def cmd_alpha_show(args: argparse.Namespace) -> int:
+    config = _config()
+    alpha = _resolve_alpha(config, args.alpha_id)
+    if not alpha:
+        print(f"Alpha not found: {args.alpha_id}", file=sys.stderr)
+        return 1
+    print(dumps(alpha))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    config = _config()
+    queue = JobQueue(config)
+    with connection(config) as conn:
+        alpha_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM alphas GROUP BY status ORDER BY status"
+        ).fetchall()
+        alpha_counts = {row["status"]: int(row["n"]) for row in alpha_rows}
+        direction_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM directions GROUP BY status ORDER BY status"
+        ).fetchall()
+        direction_counts = {row["status"]: int(row["n"]) for row in direction_rows}
+        candidate_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM expression_candidates GROUP BY status ORDER BY status"
+        ).fetchall()
+        candidate_counts = {row["status"]: int(row["n"]) for row in candidate_rows}
+    print(
+        dumps(
+            {
+                "jobs": queue.stats(),
+                "alphas": alpha_counts,
+                "directions": direction_counts,
+                "candidates": candidate_counts,
+                "db": str(config.db_path),
+            }
+        )
+    )
+    return 0
+
+
+def cmd_config_show(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(redact(config.data)))
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    config = _config()
+    scheduler = Scheduler(config, dry_run=args.dry_run)
+    if args.once:
+        print(dumps(scheduler.tick()))
+        return 0
+    scheduler.run_forever(with_workers=not args.no_workers)
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    config = _config()
+    Scheduler(config).pause()
+    print("paused")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    config = _config()
+    Scheduler(config).resume()
+    print("resumed")
+    return 0
+
+
+def cmd_direction_list(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(list_directions(config, status=args.status)))
+    return 0
+
+
+def cmd_direction_create(args: argparse.Namespace) -> int:
+    config = _config()
+    direction = create_direction(
+        config,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        dataset_family=args.dataset_family,
+        target_pyramids=args.target_pyramid or [],
+        target_themes=args.target_theme or [],
+        hypothesis_family=args.hypothesis_family,
+        thesis=args.thesis,
+        is_exploration=args.exploration,
+    )
+    if args.activate:
+        direction = activate_direction(config, direction["id"])
+    print(dumps(direction))
+    return 0
+
+
+def cmd_direction_show(args: argparse.Namespace) -> int:
+    config = _config()
+    direction = get_direction(config, args.direction_id)
+    if not direction:
+        print(f"Direction not found: {args.direction_id}", file=sys.stderr)
+        return 1
+    print(dumps({"direction": direction, "switch_evaluation": evaluate_switch(config, direction)}))
+    return 0
+
+
+def cmd_direction_switch(args: argparse.Namespace) -> int:
+    config = _config()
+    scheduler = Scheduler(config)
+    if args.direction_id:
+        target = get_direction(config, args.direction_id)
+        if not target:
+            print(f"Direction not found: {args.direction_id}", file=sys.stderr)
+            return 1
+    else:
+        target = scheduler.next_direction()
+    result = switch_to(config, target["id"], args.reason)
+    print(dumps(result))
+    return 0
+
+
+def cmd_scheduler_status(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(Scheduler(config, dry_run=args.dry_run).status()))
+    return 0
+
+
+def cmd_prefilter(args: argparse.Namespace) -> int:
+    config = _config()
+    scheduler = Scheduler(config)
+    print(dumps(scheduler.enqueue_checks(limit=args.limit)))
+    return 0
+
+
+def cmd_budget(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(budget.status(config)))
+    return 0
+
+
+def cmd_submission_status(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(submission.status(config)))
+    return 0
+
+
+def cmd_alerts(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(list_alerts(config, limit=args.limit)))
+    return 0
+
+
+def cmd_health_check(args: argparse.Namespace) -> int:
+    config = _config()
+    result = health_check(config, use_agent=args.agent, fix=args.fix)
+    print(dumps(result))
+    return 0
+
+
+def cmd_quota(args: argparse.Namespace) -> int:
+    config = _config()
+    if args.history:
+        print(dumps(quota_history(config, limit=args.limit)))
+    else:
+        print(dumps({"latest": latest_quota(config), "cycle": quota.status(config)}))
+    return 0
+
+
+def cmd_report_daily(args: argparse.Namespace) -> int:
+    config = _config()
+    path = generate_daily_report(config, date_str=args.date)
+    print(path)
+    return 0
+
+
+def cmd_report_cycle(args: argparse.Namespace) -> int:
+    config = _config()
+    path = generate_cycle_report(config)
+    print(path)
+    return 0
+
+
+def cmd_report_direction(args: argparse.Namespace) -> int:
+    config = _config()
+    path = generate_direction_report(config, args.direction_id)
+    print(path)
+    return 0
+
+
+def cmd_report_weekly(args: argparse.Namespace) -> int:
+    config = _config()
+    path = generate_weekly_report(config, end_date=args.end_date)
+    print(path)
+    return 0
+
+
+def cmd_report_monthly(args: argparse.Namespace) -> int:
+    config = _config()
+    path = generate_monthly_report(config, year_month=args.year_month)
+    print(path)
+    return 0
+
+
+def cmd_report_list(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(list_reports(config, limit=args.limit)))
+    return 0
+
+
+def cmd_report_search(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(search_reports(config, args.query, limit=args.limit)))
+    return 0
+
+
+def cmd_report_curate(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(curate_daily(config, date_str=args.date)))
+    return 0
+
+
+def cmd_note_lesson(args: argparse.Namespace) -> int:
+    config = _config()
+    lesson_id = add_lesson(
+        config,
+        title=args.title,
+        description=args.description,
+        category=args.category,
+        scope=args.scope,
+        scope_id=args.scope_id,
+        remediation=args.remediation,
+        tags=args.tag or [],
+    )
+    print(dumps({"lesson_id": lesson_id}))
+    return 0
+
+
+def cmd_note_highlight(args: argparse.Namespace) -> int:
+    config = _config()
+    highlight_id = add_highlight(
+        config,
+        title=args.title,
+        description=args.description,
+        category=args.category,
+        scope=args.scope,
+        scope_id=args.scope_id,
+        replication_steps=args.replication,
+        tags=args.tag or [],
+    )
+    print(dumps({"highlight_id": highlight_id}))
+    return 0
+
+
+def cmd_note_idea(args: argparse.Namespace) -> int:
+    config = _config()
+    idea_id = add_idea(
+        config,
+        title=args.title,
+        description=args.description,
+        scope=args.scope,
+        scope_id=args.scope_id,
+        rationale=args.rationale,
+        priority=args.priority,
+    )
+    print(dumps({"idea_id": idea_id}))
+    return 0
+
+
+def cmd_knowledge_list(args: argparse.Namespace) -> int:
+    config = _config()
+    if args.type == "lesson":
+        data = list_lessons(config, limit=args.limit)
+    elif args.type == "highlight":
+        data = list_highlights(config, limit=args.limit)
+    else:
+        data = list_ideas(config, limit=args.limit)
+    print(dumps(data))
+    return 0
+
+
+def cmd_research_docs(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(search_documents(config, args.query, limit=args.limit)))
+    return 0
+
+
+def cmd_research_doc(args: argparse.Namespace) -> int:
+    config = _config()
+    document = get_document(config, args.document_id)
+    if not document:
+        print(f"Document not found: {args.document_id}", file=sys.stderr)
+        return 1
+    print(dumps(document))
+    return 0
+
+
+def cmd_research_matrix(args: argparse.Namespace) -> int:
+    config = _config()
+    regions = [part.strip().upper() for part in args.regions.split(",")] if args.regions else None
+    rows = scan_matrix(
+        config,
+        regions=regions,
+        max_pairs=args.max_pairs,
+        min_coverage=args.min_coverage,
+        max_alpha_count=args.max_alpha_count,
+        limit=args.limit,
+    )
+    idea_ids = save_matrix_ideas(config, rows) if args.save else []
+    print(dumps({"rows": rows, "idea_ids": idea_ids}))
+    return 0
+
+
+def cmd_research_brief(args: argparse.Namespace) -> int:
+    config = _config()
+    result = run_brief(
+        config,
+        dataset_id=args.dataset_id,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        query=args.query,
+        max_fields=args.max_fields,
+        max_papers=args.max_papers,
+        agents=args.agents,
+        save=args.save,
+        submit=args.submit,
+        max_submit=args.max_submit,
+        neutralization=args.neutralization,
+    )
+    print(dumps(result))
+    return 0
+
+
+def cmd_research_forum(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(search_forum(config, args.query, max_results=args.max_results)))
+    return 0
+
+
+def cmd_research_history(args: argparse.Namespace) -> int:
+    config = _config()
+    from .platform.client import PlatformClient
+
+    operators = {
+        str(item.get("name"))
+        for item in PlatformClient.from_config(config).get_operators()
+        if item.get("name")
+    }
+    history = factor_history(config, operators, limit=args.limit, dataset_id=args.dataset_id)
+    print(dumps({"history": history, "saturated_families": saturated_families(history)}))
+    return 0
+
+
+def cmd_research_feedback(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(dataset_feedback(config, args.dataset_id, limit=args.limit)))
+    return 0
+
+
+def cmd_research_fields(args: argparse.Namespace) -> int:
+    config = _config()
+    rows = scan_fields(
+        config,
+        dataset_id=args.dataset_id,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        data_type=args.data_type,
+        limit=args.limit,
+    )
+    print(dumps(rows))
+    return 0
+
+
+def cmd_research_arxiv(args: argparse.Namespace) -> int:
+    config = _config()
+    papers = search_arxiv(args.query, max_results=args.max_results, category=args.category)
+    idea_ids: list[str] = []
+    if args.save:
+        idea_ids = save_papers_as_ideas(config, papers, priority=args.priority)
+    print(dumps({"papers": papers, "idea_ids": idea_ids}))
+    return 0
+
+
+def cmd_agent_run(args: argparse.Namespace) -> int:
+    config = _config()
+    if args.payload_file:
+        with open(args.payload_file, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    else:
+        payload = _parse_json(args.payload_json)
+    result = AgentRunner(config).run(args.name, payload, timeout=args.timeout)
+    if result is None:
+        print("Agent did not return parseable JSON", file=sys.stderr)
+        return 1
+    print(dumps(result))
+    return 0
+
+
+def cmd_agent_list(args: argparse.Namespace) -> int:
+    config = _config()
+    agents_dir = config.root / ".opencode" / "agents"
+    names = sorted(path.stem for path in agents_dir.glob("*.md")) if agents_dir.exists() else []
+    print(dumps({"agents": names, "enabled": bool(config.get("agents.enabled", False))}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="wq", description="WQ Alpha Factory")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize database and directories")
+    p_init.set_defaults(func=cmd_init)
+
+    p_auth = sub.add_parser("auth", help="Authentication helpers")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+    p_auth_check = auth_sub.add_parser("check", help="Check login and print account summary")
+    p_auth_check.set_defaults(func=cmd_auth_check)
+
+    p_sim = sub.add_parser("simulate", help="Enqueue one or more simulations")
+    p_sim.add_argument("--expression", action="append", help="Expression (repeat for batch)")
+    p_sim.add_argument("--expressions-file", help="File with one expression per line")
+    p_sim.add_argument("--settings-json", help="JSON object with settings overrides")
+    p_sim.add_argument("--region")
+    p_sim.add_argument("--universe")
+    p_sim.add_argument("--delay", type=int)
+    p_sim.add_argument("--neutralization")
+    p_sim.add_argument("--decay", type=float)
+    p_sim.add_argument("--truncation", type=float)
+    p_sim.add_argument("--direction-id")
+    p_sim.add_argument("--hypothesis-id")
+    p_sim.add_argument("--exploration", action="store_true")
+    p_sim.set_defaults(func=cmd_simulate)
+
+    p_worker = sub.add_parser("worker", help="Run workers")
+    worker_sub = p_worker.add_subparsers(dest="worker_command", required=True)
+    p_worker_sim = worker_sub.add_parser("sim", help="Run simulation worker")
+    p_worker_sim.add_argument("--concurrency", type=int, default=None)
+    p_worker_sim.add_argument("--once", action="store_true", help="Process available jobs and exit")
+    p_worker_sim.add_argument("--max-jobs", type=int, default=None)
+    p_worker_sim.set_defaults(func=cmd_worker_sim)
+
+    p_worker_check = worker_sub.add_parser("check", help="Run check worker")
+    p_worker_check.add_argument("--concurrency", type=int, default=2)
+    p_worker_check.add_argument("--once", action="store_true")
+    p_worker_check.add_argument("--max-jobs", type=int, default=None)
+    p_worker_check.set_defaults(func=cmd_worker_check)
+
+    p_worker_submit = worker_sub.add_parser("submit", help="Run submit worker")
+    p_worker_submit.add_argument("--once", action="store_true")
+    p_worker_submit.add_argument("--max-jobs", type=int, default=None)
+    p_worker_submit.set_defaults(func=cmd_worker_submit)
+
+    p_check = sub.add_parser("check", help="Enqueue a platform check for an alpha")
+    p_check.add_argument("alpha_id", help="Local alpha id or platform alpha id")
+    p_check.add_argument("--tag", help="Optional idempotency tag to force a fresh check")
+    p_check.set_defaults(func=cmd_check)
+
+    p_submit = sub.add_parser("submit", help="Enqueue a submission (dry-run by default)")
+    p_submit.add_argument("alpha_id", help="Local alpha id or platform alpha id")
+    p_submit.add_argument("--confirm", action="store_true", help="Actually submit (irreversible)")
+    p_submit.set_defaults(func=cmd_submit)
+
+    p_eval = sub.add_parser("evaluation", help="Evaluation commands")
+    eval_sub = p_eval.add_subparsers(dest="eval_command", required=True)
+    p_eval_show = eval_sub.add_parser("show", help="Show the latest evaluation")
+    p_eval_show.add_argument("alpha_id", help="Local alpha id or platform alpha id")
+    p_eval_show.set_defaults(func=cmd_evaluation_show)
+    p_eval_diagnose = eval_sub.add_parser("diagnose", help="Ask the Evaluator agent to diagnose an alpha")
+    p_eval_diagnose.add_argument("alpha_id", help="Local alpha id or platform alpha id")
+    p_eval_diagnose.add_argument("--save", action="store_true", help="Save the diagnosis as a lesson")
+    p_eval_diagnose.set_defaults(func=cmd_evaluation_diagnose)
+
+    p_job = sub.add_parser("job", help="Job queue commands")
+    job_sub = p_job.add_subparsers(dest="job_command", required=True)
+    p_job_list = job_sub.add_parser("list", help="List jobs")
+    p_job_list.add_argument("--status")
+    p_job_list.add_argument("--limit", type=int, default=50)
+    p_job_list.set_defaults(func=cmd_job_list)
+    p_job_status = job_sub.add_parser("status", help="Show a job and its events")
+    p_job_status.add_argument("job_id")
+    p_job_status.set_defaults(func=cmd_job_status)
+    p_job_wait = job_sub.add_parser("wait", help="Wait for a job to finish (human/script use)")
+    p_job_wait.add_argument("job_id")
+    p_job_wait.add_argument("--timeout", type=float, default=7200)
+    p_job_wait.add_argument("--interval", type=float, default=5)
+    p_job_wait.set_defaults(func=cmd_job_wait)
+
+    p_alpha = sub.add_parser("alpha", help="Alpha commands")
+    alpha_sub = p_alpha.add_subparsers(dest="alpha_command", required=True)
+    p_alpha_list = alpha_sub.add_parser("list", help="List local alphas")
+    p_alpha_list.add_argument("--status")
+    p_alpha_list.add_argument("--limit", type=int, default=50)
+    p_alpha_list.set_defaults(func=cmd_alpha_list)
+    p_alpha_show = alpha_sub.add_parser("show", help="Show a local alpha")
+    p_alpha_show.add_argument("alpha_id")
+    p_alpha_show.set_defaults(func=cmd_alpha_show)
+    p_alpha_import = alpha_sub.add_parser("import", help="Import an existing platform alpha into the local DB")
+    p_alpha_import.add_argument("platform_alpha_id")
+    p_alpha_import.set_defaults(func=cmd_alpha_import)
+
+    p_status = sub.add_parser("status", help="Show system status")
+    p_status.set_defaults(func=cmd_status)
+
+    p_config = sub.add_parser("config", help="Configuration commands")
+    config_sub = p_config.add_subparsers(dest="config_command", required=True)
+    p_config_show = config_sub.add_parser("show", help="Show redacted configuration")
+    p_config_show.set_defaults(func=cmd_config_show)
+
+    p_run = sub.add_parser("run", help="Run the autonomy controller")
+    p_run.add_argument("--once", action="store_true", help="Run one scheduler tick and exit")
+    p_run.add_argument("--dry-run", action="store_true", help="Plan but do not enqueue jobs")
+    p_run.add_argument("--no-workers", action="store_true", help="Do not start worker threads")
+    p_run.set_defaults(func=cmd_run)
+
+    p_pause = sub.add_parser("pause", help="Pause the scheduler")
+    p_pause.set_defaults(func=cmd_pause)
+    p_resume = sub.add_parser("resume", help="Resume the scheduler")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_direction = sub.add_parser("direction", help="Direction state machine")
+    direction_sub = p_direction.add_subparsers(dest="direction_command", required=True)
+    p_dir_list = direction_sub.add_parser("list", help="List directions")
+    p_dir_list.add_argument("--status")
+    p_dir_list.set_defaults(func=cmd_direction_list)
+    p_dir_create = direction_sub.add_parser("create", help="Create a direction")
+    p_dir_create.add_argument("--region", default="USA")
+    p_dir_create.add_argument("--delay", type=int, default=1)
+    p_dir_create.add_argument("--universe", default="TOP3000")
+    p_dir_create.add_argument("--dataset-family", default="fundamental")
+    p_dir_create.add_argument("--target-pyramid", action="append")
+    p_dir_create.add_argument("--target-theme", action="append")
+    p_dir_create.add_argument("--hypothesis-family")
+    p_dir_create.add_argument("--thesis")
+    p_dir_create.add_argument("--exploration", action="store_true")
+    p_dir_create.add_argument("--activate", action="store_true")
+    p_dir_create.set_defaults(func=cmd_direction_create)
+    p_dir_show = direction_sub.add_parser("show", help="Show a direction")
+    p_dir_show.add_argument("direction_id")
+    p_dir_show.set_defaults(func=cmd_direction_show)
+    p_dir_switch = direction_sub.add_parser("switch", help="Switch the active direction")
+    p_dir_switch.add_argument("direction_id", nargs="?")
+    p_dir_switch.add_argument("--reason", default="manual")
+    p_dir_switch.set_defaults(func=cmd_direction_switch)
+
+    p_sched = sub.add_parser("scheduler", help="Scheduler status")
+    sched_sub = p_sched.add_subparsers(dest="scheduler_command", required=True)
+    p_sched_status = sched_sub.add_parser("status")
+    p_sched_status.add_argument("--dry-run", action="store_true")
+    p_sched_status.set_defaults(func=cmd_scheduler_status)
+
+    p_prefilter = sub.add_parser("prefilter", help="Apply the low-quality prefilter to simulated alphas")
+    p_prefilter.add_argument("--limit", type=int, default=100)
+    p_prefilter.set_defaults(func=cmd_prefilter)
+
+    p_budget = sub.add_parser("budget", help="Show daily budget status")
+    p_budget.set_defaults(func=cmd_budget)
+
+    p_sub_status = sub.add_parser("submission", help="Submission policy status")
+    sub_status_sub = p_sub_status.add_subparsers(dest="submission_command", required=True)
+    p_sub_status = sub_status_sub.add_parser("status")
+    p_sub_status.set_defaults(func=cmd_submission_status)
+
+    p_alerts = sub.add_parser("alerts", help="Show recent alerts")
+    p_alerts.add_argument("--limit", type=int, default=50)
+    p_alerts.set_defaults(func=cmd_alerts)
+
+    p_health = sub.add_parser("health", help="System health checks")
+    health_sub = p_health.add_subparsers(dest="health_command", required=True)
+    p_health_check = health_sub.add_parser("check", help="Run a health check")
+    p_health_check.add_argument("--agent", action="store_true", help="Also run the wq-doctor agent")
+    p_health_check.add_argument("--fix", action="store_true", help="Apply safe automatic fixes")
+    p_health_check.set_defaults(func=cmd_health_check)
+
+    p_quota = sub.add_parser("quota", help="Show simulation quota from the last simulation")
+    p_quota.add_argument("--history", action="store_true")
+    p_quota.add_argument("--limit", type=int, default=20)
+    p_quota.set_defaults(func=cmd_quota)
+
+    p_report = sub.add_parser("report", help="Generate reports")
+    report_sub = p_report.add_subparsers(dest="report_command", required=True)
+    p_report_daily = report_sub.add_parser("daily", help="Generate the daily report")
+    p_report_daily.add_argument("--date", help="YYYY-MM-DD (default: today)")
+    p_report_daily.set_defaults(func=cmd_report_daily)
+    p_report_cycle = report_sub.add_parser("cycle", help="Generate a report for the last quota cycle")
+    p_report_cycle.set_defaults(func=cmd_report_cycle)
+    p_report_direction = report_sub.add_parser("direction", help="Generate a direction report")
+    p_report_direction.add_argument("direction_id")
+    p_report_direction.set_defaults(func=cmd_report_direction)
+    p_report_weekly = report_sub.add_parser("weekly", help="Generate the weekly report")
+    p_report_weekly.add_argument("--end-date", help="YYYY-MM-DD (default: today)")
+    p_report_weekly.set_defaults(func=cmd_report_weekly)
+    p_report_monthly = report_sub.add_parser("monthly", help="Generate the monthly report")
+    p_report_monthly.add_argument("--year-month", help="YYYY-MM (default: current)")
+    p_report_monthly.set_defaults(func=cmd_report_monthly)
+    p_report_list = report_sub.add_parser("list", help="List generated reports")
+    p_report_list.add_argument("--limit", type=int, default=50)
+    p_report_list.set_defaults(func=cmd_report_list)
+    p_report_search = report_sub.add_parser("search", help="Search generated reports")
+    p_report_search.add_argument("query")
+    p_report_search.add_argument("--limit", type=int, default=20)
+    p_report_search.set_defaults(func=cmd_report_search)
+    p_report_curate = report_sub.add_parser("curate", help="Run the Knowledge Curator agent on a day's facts")
+    p_report_curate.add_argument("--date", help="YYYY-MM-DD (default: today)")
+    p_report_curate.set_defaults(func=cmd_report_curate)
+
+    p_note = sub.add_parser("note", help="Record lessons, highlights and ideas")
+    note_sub = p_note.add_subparsers(dest="note_command", required=True)
+    for name, func, extra in (
+        ("lesson", cmd_note_lesson, "remediation"),
+        ("highlight", cmd_note_highlight, "replication"),
+        ("idea", cmd_note_idea, "rationale"),
+    ):
+        p_note_item = note_sub.add_parser(name, help=f"Record a {name}")
+        p_note_item.add_argument("--title", required=True)
+        p_note_item.add_argument("--description", required=True)
+        p_note_item.add_argument("--category", default="general")
+        p_note_item.add_argument("--scope", default="global")
+        p_note_item.add_argument("--scope-id")
+        p_note_item.add_argument("--tag", action="append")
+        if extra == "remediation":
+            p_note_item.add_argument("--remediation")
+        elif extra == "replication":
+            p_note_item.add_argument("--replication")
+        else:
+            p_note_item.add_argument("--rationale")
+            p_note_item.add_argument("--priority", type=int, default=100)
+        p_note_item.set_defaults(func=func)
+
+    p_research = sub.add_parser("research", help="Platform docs and external paper research")
+    research_sub = p_research.add_subparsers(dest="research_command", required=True)
+    p_research_docs = research_sub.add_parser("docs", help="Search bundled platform documentation")
+    p_research_docs.add_argument("query")
+    p_research_docs.add_argument("--limit", type=int, default=10)
+    p_research_docs.set_defaults(func=cmd_research_docs)
+    p_research_doc = research_sub.add_parser("doc", help="Read a platform document by id")
+    p_research_doc.add_argument("document_id")
+    p_research_doc.set_defaults(func=cmd_research_doc)
+    p_research_matrix = research_sub.add_parser("matrix", help="Scan dataset × region opportunities")
+    p_research_matrix.add_argument("--regions", help="Comma-separated regions, e.g. USA,EUR,GLB")
+    p_research_matrix.add_argument("--max-pairs", type=int, default=8)
+    p_research_matrix.add_argument("--min-coverage", type=float, default=0.5)
+    p_research_matrix.add_argument("--max-alpha-count", type=int, default=None)
+    p_research_matrix.add_argument("--limit", type=int, default=30)
+    p_research_matrix.add_argument("--save", action="store_true", help="Save top rows as ideas")
+    p_research_matrix.set_defaults(func=cmd_research_matrix)
+
+    p_research_brief = research_sub.add_parser("brief", help="Build a research brief and optionally run agents")
+    p_research_brief.add_argument("--dataset-id", required=True)
+    p_research_brief.add_argument("--region", default="USA")
+    p_research_brief.add_argument("--delay", type=int, default=1)
+    p_research_brief.add_argument("--universe", default="TOP3000")
+    p_research_brief.add_argument("--query", help="Docs/papers search query; defaults to dataset name")
+    p_research_brief.add_argument("--max-fields", type=int, default=30)
+    p_research_brief.add_argument("--max-papers", type=int, default=5)
+    p_research_brief.add_argument("--agents", action="store_true", help="Run Scout/Hypothesis/Engineer")
+    p_research_brief.add_argument("--save", action="store_true", help="Save results as ideas")
+    p_research_brief.add_argument("--submit", action="store_true", help="Enqueue valid variants for simulation")
+    p_research_brief.add_argument("--max-submit", type=int, default=8)
+    p_research_brief.add_argument("--neutralization", default="NONE")
+    p_research_brief.set_defaults(func=cmd_research_brief)
+
+    p_research_forum = research_sub.add_parser("forum", help="Search BRAIN forum ideas")
+    p_research_forum.add_argument("--query", required=True)
+    p_research_forum.add_argument("--max-results", type=int, default=8)
+    p_research_forum.set_defaults(func=cmd_research_forum)
+
+    p_research_history = research_sub.add_parser("history", help="Show previously generated factor families")
+    p_research_history.add_argument("--dataset-id")
+    p_research_history.add_argument("--limit", type=int, default=50)
+    p_research_history.set_defaults(func=cmd_research_history)
+
+    p_research_feedback = research_sub.add_parser("feedback", help="Show backtest/check feedback for a dataset")
+    p_research_feedback.add_argument("--dataset-id", required=True)
+    p_research_feedback.add_argument("--limit", type=int, default=50)
+    p_research_feedback.set_defaults(func=cmd_research_feedback)
+
+    p_research_fields = research_sub.add_parser("fields", help="Scan data fields in a dataset")
+    p_research_fields.add_argument("--dataset-id", required=True)
+    p_research_fields.add_argument("--region", default="USA")
+    p_research_fields.add_argument("--delay", type=int, default=1)
+    p_research_fields.add_argument("--universe", default="TOP3000")
+    p_research_fields.add_argument("--data-type", default="MATRIX")
+    p_research_fields.add_argument("--limit", type=int, default=50)
+    p_research_fields.set_defaults(func=cmd_research_fields)
+
+    p_research_arxiv = research_sub.add_parser("arxiv", help="Search arXiv papers")
+    p_research_arxiv.add_argument("query")
+    p_research_arxiv.add_argument("--max-results", type=int, default=10)
+    p_research_arxiv.add_argument("--category", default="q-fin.*", help="arXiv category filter; empty for all")
+    p_research_arxiv.add_argument("--save", action="store_true", help="Save papers as ideas")
+    p_research_arxiv.add_argument("--priority", type=int, default=50)
+    p_research_arxiv.set_defaults(func=cmd_research_arxiv)
+
+    p_agent = sub.add_parser("agent", help="Agent team commands")
+    agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)
+    p_agent_list = agent_sub.add_parser("list", help="List agent definitions")
+    p_agent_list.set_defaults(func=cmd_agent_list)
+    p_agent_run = agent_sub.add_parser("run", help="Run an agent headlessly")
+    p_agent_run.add_argument("name", help="Agent name, e.g. wq-engineer")
+    p_agent_run.add_argument("--payload-json", help="JSON context")
+    p_agent_run.add_argument("--payload-file", help="JSON context file")
+    p_agent_run.add_argument("--timeout", type=int, default=None)
+    p_agent_run.set_defaults(func=cmd_agent_run)
+
+    p_knowledge = sub.add_parser("knowledge", help="Knowledge base commands")
+    knowledge_sub = p_knowledge.add_subparsers(dest="knowledge_command", required=True)
+    p_knowledge_list = knowledge_sub.add_parser("list", help="List knowledge entries")
+    p_knowledge_list.add_argument("--type", choices=["lesson", "highlight", "idea"], default="lesson")
+    p_knowledge_list.add_argument("--limit", type=int, default=50)
+    p_knowledge_list.set_defaults(func=cmd_knowledge_list)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    except PlatformError as exc:
+        print(f"Platform error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,452 @@
+"""WorldQuant BRAIN HTTP client."""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+from typing import Any
+
+import requests
+
+from ..config import Config
+from ..logging import get_logger
+from ..utils.retry import backoff_delay
+from .auth import Authenticator, Credentials, load_credentials
+
+logger = get_logger("platform.client")
+
+_correlation_lock = threading.Lock()
+_last_correlation_request = 0.0
+
+
+def _wait_correlation_slot(rate_per_minute: float) -> None:
+    """Global token spacing for the correlation endpoints."""
+    global _last_correlation_request
+    rate = max(1.0, float(rate_per_minute))
+    interval = 60.0 / rate
+    with _correlation_lock:
+        now = time.time()
+        wait = _last_correlation_request + interval - now
+        if wait > 0:
+            time.sleep(wait)
+        _last_correlation_request = time.time()
+
+
+class PlatformError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None, body: str | None = None, url: str | None = None):
+        self.status = status
+        self.body = body
+        self.url = url
+        super().__init__(message)
+
+
+def _retry_after_seconds(response: requests.Response, default: float) -> float:
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return default
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+class PlatformClient:
+    """A small, retrying BRAIN client.
+
+    One instance per worker thread is recommended (requests.Session is not
+    guaranteed to be thread-safe).
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        credentials: Credentials,
+        timeout: float = 30.0,
+        max_retries: int = 5,
+        correlation_rate_per_minute: float = 30.0,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.correlation_rate_per_minute = correlation_rate_per_minute
+        self.auth = Authenticator(self.base_url, credentials, timeout=timeout)
+        self.last_quota: dict[str, Any] | None = None
+
+    @classmethod
+    def from_config(cls, config: Config) -> "PlatformClient":
+        credentials = load_credentials(config.credentials_path)
+        return cls(
+            base_url=config.base_url,
+            credentials=credentials,
+            timeout=float(config.get("platform.timeout_seconds", 30)),
+            max_retries=int(config.get("platform.max_retries", 5)),
+            correlation_rate_per_minute=float(config.get("platform.correlation_rate_per_minute", 30)),
+        )
+
+    def _url(self, path: str) -> str:
+        if path.startswith("http://") or path.startswith("https://"):
+            return path
+        if not path.startswith("/"):
+            path = "/" + path
+        return self.base_url + path
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        allow_reauth: bool = True,
+    ) -> requests.Response:
+        url = self._url(path)
+        timeout = timeout or self.timeout
+        attempt = 0
+        reauthed = False
+
+        while True:
+            attempt += 1
+            try:
+                response = self.auth.session.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            except requests.RequestException as exc:
+                if attempt > self.max_retries:
+                    raise PlatformError(f"Request failed after {attempt} attempts: {exc}", url=url) from exc
+                delay = backoff_delay(attempt)
+                logger.warning("Network error on %s %s: %s; retrying in %.1fs", method, url, exc, delay)
+                time.sleep(delay)
+                continue
+
+            if response.status_code == 401 and allow_reauth and not reauthed:
+                reauthed = True
+                logger.info("Session expired; re-authenticating")
+                self.auth.login(force=True)
+                continue
+
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                if attempt > self.max_retries:
+                    raise PlatformError(
+                        f"HTTP {response.status_code} after {attempt} attempts: {response.text[:300]}",
+                        status=response.status_code,
+                        body=response.text,
+                        url=url,
+                    )
+                delay = _retry_after_seconds(response, backoff_delay(attempt))
+                if response.status_code == 429:
+                    delay *= random.uniform(0.8, 1.2)
+                logger.warning(
+                    "HTTP %s on %s %s; retrying in %.1fs",
+                    response.status_code,
+                    method,
+                    url,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+
+            if 200 <= response.status_code < 300:
+                return response
+
+            raise PlatformError(
+                f"HTTP {response.status_code} on {method} {url}: {response.text[:500]}",
+                status=response.status_code,
+                body=response.text,
+                url=url,
+            )
+
+    def get(self, path: str, **kwargs: Any) -> requests.Response:
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path: str, **kwargs: Any) -> requests.Response:
+        return self.request("POST", path, **kwargs)
+
+    def get_json(
+        self,
+        path: str,
+        *,
+        poll_seconds: float = 5.0,
+        max_wait: float = 300.0,
+        **kwargs: Any,
+    ) -> Any:
+        """GET JSON, tolerating the platform's Retry-After/empty-body pattern."""
+        deadline = time.time() + max_wait
+        while True:
+            response = self.get(path, **kwargs)
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    delay = float(retry_after)
+                except (TypeError, ValueError):
+                    delay = 0.0
+                if delay > 0:
+                    if time.time() > deadline:
+                        raise PlatformError(f"Timed out waiting for JSON from {path}")
+                    time.sleep(min(delay, poll_seconds * 4))
+                    continue
+            if not response.text.strip():
+                if time.time() > deadline:
+                    raise PlatformError(f"Empty JSON response from {path}")
+                time.sleep(poll_seconds)
+                continue
+            return response.json()
+
+    def ensure_authenticated(self) -> None:
+        self.auth.ensure_authenticated()
+
+    # --- Platform endpoints -------------------------------------------------
+
+    def get_self(self) -> dict[str, Any]:
+        self.ensure_authenticated()
+        return self.get_json("/users/self")
+
+    def create_simulation(self, payload: Any) -> str:
+        """Submit one or more simulations. Returns the Location header."""
+        self.ensure_authenticated()
+        response = self.post("/simulations", json_body=payload)
+        location = response.headers.get("Location")
+        self.last_quota = {
+            "limit": response.headers.get("X-Ratelimit-Limit"),
+            "remaining": response.headers.get("X-Ratelimit-Remaining"),
+            "reset": response.headers.get("X-Ratelimit-Reset"),
+        }
+        logger.info(
+            "Simulation quota: limit=%s remaining=%s reset=%ss",
+            self.last_quota.get("limit"),
+            self.last_quota.get("remaining"),
+            self.last_quota.get("reset"),
+        )
+        if not location:
+            raise PlatformError("Simulation response has no Location header", status=response.status_code, body=response.text)
+        return location
+
+    def get_simulation(self, location: str) -> requests.Response:
+        return self.get(location)
+
+    def _get_once(self, path: str) -> dict[str, Any] | None:
+        """Single non-blocking JSON attempt; None means retry later."""
+        self.ensure_authenticated()
+        url = self._url(path)
+        try:
+            response = self.auth.session.get(url, timeout=self.timeout)
+        except requests.RequestException:
+            return None
+        if response.status_code == 401:
+            self.auth.login(force=True)
+            return None
+        if response.status_code == 429 or 500 <= response.status_code < 600:
+            return None
+        if response.status_code != 200:
+            raise PlatformError(
+                f"HTTP {response.status_code} on {path}: {response.text[:300]}",
+                status=response.status_code,
+                body=response.text,
+                url=url,
+            )
+        retry_after = response.headers.get("Retry-After")
+        if retry_after and float(retry_after) > 0:
+            return None
+        if not response.text.strip():
+            return None
+        return response.json()
+
+    def get_alpha(self, alpha_id: str) -> dict[str, Any]:
+        self.ensure_authenticated()
+        return self.get_json(f"/alphas/{alpha_id}")
+
+    def get_alpha_once(self, alpha_id: str) -> dict[str, Any] | None:
+        return self._get_once(f"/alphas/{alpha_id}")
+
+    def get_alpha_check(self, alpha_id: str) -> dict[str, Any]:
+        self.ensure_authenticated()
+        return self.get_json(f"/alphas/{alpha_id}/check")
+
+    def get_alpha_check_once(self, alpha_id: str) -> dict[str, Any] | None:
+        return self._get_once(f"/alphas/{alpha_id}/check")
+
+    def get_correlation(self, alpha_id: str, kind: str, *, poll_seconds: float = 5.0, max_wait: float = 90.0) -> dict[str, Any]:
+        if kind not in {"self", "prod"}:
+            raise ValueError("kind must be 'self' or 'prod'")
+        self.ensure_authenticated()
+        deadline = time.time() + max_wait
+        url = self._url(f"/alphas/{alpha_id}/correlations/{kind}")
+        attempts = 0
+        while True:
+            _wait_correlation_slot(self.correlation_rate_per_minute)
+            attempts += 1
+            try:
+                response = self.auth.session.get(url, timeout=self.timeout)
+            except requests.RequestException as exc:
+                if time.time() > deadline:
+                    raise PlatformError(f"Correlation request failed for {alpha_id} ({kind}): {exc}") from exc
+                time.sleep(poll_seconds)
+                continue
+            if response.status_code == 401:
+                self.auth.login(force=True)
+                continue
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                if time.time() > deadline:
+                    raise PlatformError(f"Correlation rate-limited out for {alpha_id} ({kind})")
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = float(retry_after) if retry_after else 5.0
+                except (TypeError, ValueError):
+                    delay = 5.0
+                delay = min(delay, 60.0) * random.uniform(0.8, 1.2)
+                if time.time() + delay > deadline:
+                    raise PlatformError(f"Correlation wait would exceed deadline for {alpha_id} ({kind})")
+                logger.warning(
+                    "Correlation %s HTTP %s for %s; sleeping %.1fs",
+                    kind,
+                    response.status_code,
+                    alpha_id,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            if response.status_code != 200:
+                raise PlatformError(
+                    f"HTTP {response.status_code} on correlation {alpha_id} ({kind}): {response.text[:300]}",
+                    status=response.status_code,
+                    body=response.text,
+                    url=url,
+                )
+            retry_after = response.headers.get("Retry-After")
+            if retry_after and float(retry_after) > 0:
+                if time.time() > deadline:
+                    raise PlatformError(f"Correlation timed out for {alpha_id} ({kind})")
+                delay = min(float(retry_after), poll_seconds * 4)
+                logger.info("Correlation %s for %s not ready; sleeping %.1fs", kind, alpha_id, delay)
+                time.sleep(delay)
+                continue
+            if not response.text.strip():
+                if time.time() > deadline:
+                    raise PlatformError(f"Empty correlation response for {alpha_id} ({kind})")
+                logger.info("Correlation %s for %s empty; retrying", kind, alpha_id)
+                time.sleep(poll_seconds)
+                continue
+            return response.json()
+
+    def get_correlation_once(self, alpha_id: str, kind: str) -> dict[str, Any] | None:
+        """One non-blocking correlation attempt.
+
+        Returns None when the platform is still computing it (Retry-After),
+        rate-limited, or temporarily unavailable. The check worker will
+        requeue the job instead of blocking a worker thread.
+        """
+        if kind not in {"self", "prod"}:
+            raise ValueError("kind must be 'self' or 'prod'")
+        self.ensure_authenticated()
+        url = self._url(f"/alphas/{alpha_id}/correlations/{kind}")
+        _wait_correlation_slot(self.correlation_rate_per_minute)
+        try:
+            response = self.auth.session.get(url, timeout=self.timeout)
+        except requests.RequestException:
+            return None
+        if response.status_code == 401:
+            self.auth.login(force=True)
+            return None
+        if response.status_code == 429 or 500 <= response.status_code < 600:
+            return None
+        if response.status_code != 200:
+            raise PlatformError(
+                f"HTTP {response.status_code} on correlation {alpha_id} ({kind}): {response.text[:300]}",
+                status=response.status_code,
+                body=response.text,
+                url=url,
+            )
+        retry_after = response.headers.get("Retry-After")
+        if retry_after and float(retry_after) > 0:
+            return None
+        if not response.text.strip():
+            return None
+        return response.json()
+
+    def patch_alpha_properties(
+        self,
+        alpha_id: str,
+        *,
+        description: str | None = None,
+        tags: list[str] | None = None,
+        name: str | None = None,
+        color: str | None = None,
+    ) -> requests.Response:
+        self.ensure_authenticated()
+        payload: dict[str, Any] = {
+            "regular": {"description": description},
+            "tags": tags or [],
+        }
+        if name is not None:
+            payload["name"] = name
+        if color is not None:
+            payload["color"] = color
+        return self.request("PATCH", f"/alphas/{alpha_id}", json_body=payload)
+
+    def submit_alpha(self, alpha_id: str) -> requests.Response:
+        self.ensure_authenticated()
+        return self.post(f"/alphas/{alpha_id}/submit")
+
+    def get_platform_setting_options(self) -> dict[str, Any]:
+        self.ensure_authenticated()
+        response = self.auth.session.options(f"{self.base_url}/simulations", timeout=self.timeout)
+        if response.status_code != 200:
+            raise PlatformError(
+                f"HTTP {response.status_code} on OPTIONS /simulations: {response.text[:300]}",
+                status=response.status_code,
+                body=response.text,
+            )
+        return response.json()
+
+    def get_datasets(self, instrument_type: str = "EQUITY", region: str = "USA", delay: int = 1, universe: str = "TOP3000", theme: str = "false") -> dict[str, Any]:
+        self.ensure_authenticated()
+        return self.get_json(
+            "/data-sets",
+            params={
+                "instrumentType": instrument_type,
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "theme": theme,
+            },
+        )
+
+    def get_datafields(
+        self,
+        instrument_type: str = "EQUITY",
+        region: str = "USA",
+        delay: int = 1,
+        universe: str = "TOP3000",
+        dataset_id: str | None = None,
+        data_type: str = "",
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        self.ensure_authenticated()
+        params: dict[str, Any] = {
+            "instrumentType": instrument_type,
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+            "limit": limit,
+            "offset": offset,
+        }
+        if dataset_id:
+            params["dataset.id"] = dataset_id
+        if data_type:
+            params["type"] = data_type
+        if search:
+            params["search"] = search
+        return self.get_json("/data-fields", params=params)
+
+    def get_operators(self) -> list[dict[str, Any]]:
+        self.ensure_authenticated()
+        return self.get_json("/operators")

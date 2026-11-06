@@ -1,0 +1,42 @@
+# {{ facts.start_date }} → {{ facts.end_date }} 月报
+
+> 生成时间：{{ facts.generated_at }}
+
+## 月度概览
+
+- 模拟批次：{{ facts.jobs.sim_jobs }}
+- 模拟表达式：{{ facts.jobs.sim_expressions }}
+- 成功 / 失败：{{ facts.jobs.succeeded }} / {{ facts.jobs.failed }}
+- 新增 Alpha：{{ facts.alphas.total }}
+- 完成评估：{{ facts.evaluations.total }}
+- 提交：{{ facts.submissions.total }}（成功 {{ facts.submissions.submitted }}，dry-run {{ facts.submissions.dry_run }}，被拒 {{ facts.submissions.rejected }}）
+- Tier 分布：{{ facts.evaluations.tiers }}
+
+## 方向与金字塔
+
+{% if facts.direction %}
+- 当前方向：`{{ facts.direction.id }}`
+- 已点亮金字塔：{{ facts.direction.pyramids_lit }}
+- 已提交：{{ facts.direction.submitted_count }}
+{% else %}
+- 无活跃方向。
+{% endif %}
+
+## 最佳 Alpha
+
+{% if facts.evaluations.top %}
+| Alpha | Tier | Quality | Sharpe | Fitness | 表达式 |
+|---|---|---|---|---|---|
+{% for item in facts.evaluations.top %}
+| `{{ item.platform_alpha_id or item.alpha_id }}` | {{ item.tier }} | {{ "%.3f"|format(item.quality_score or 0) }} | {{ "%.2f"|format(item.sharpe or 0) }} | {{ "%.2f"|format(item.fitness or 0) }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 暂无。
+{% endif %}
+
+## 复盘
+
+- 哪些方向产出高？
+- 哪些坑重复出现？
+- 评分权重是否需要调整？
+- 下月优先点亮哪些金字塔/主题？

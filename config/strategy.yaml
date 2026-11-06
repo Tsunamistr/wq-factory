@@ -1,0 +1,41 @@
+# Research strategy defaults.
+# These are intentionally conservative for the first MVP.
+
+objective:
+  primary: diversity
+  secondary:
+    - low_correlation
+    - pyramid_coverage
+    - quality
+  daily_submission_min: 1
+  daily_submission_max: 3
+  prefer_quality: true
+
+direction:
+  active_budget: 0.8
+  exploration_budget: 0.2
+  # Switch only when one of these is true.
+  switch_when_pyramid_lit: true
+  switch_after_no_submittable_days: 3
+
+quality:
+  # Internal preference line for Tier A.
+  # Platform submission checks are always the hard floor and are never lowered.
+  tier_a_sharpe: 1.5
+  tier_a_fitness: 0.7
+  tier_a_min_turnover: 0.01
+  tier_a_max_turnover: 0.7
+  tier_b_requires_platform_checks: true
+
+scoring:
+  weights:
+    sharpe: 0.30
+    fitness: 0.25
+    stability: 0.15
+    margin: 0.10
+    novelty: 0.15
+    pyramid: 0.05
+  penalties:
+    turnover: 0.05
+    drawdown: 0.05
+    complexity: 0.05

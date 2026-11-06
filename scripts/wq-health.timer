@@ -1,0 +1,13 @@
+[Unit]
+Description=Run WQ Alpha Factory health check every 30 minutes
+After=network-online.target
+Wants=network-online.target
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*:0/30
+Persistent=true
+Unit=wq-health.service
+
+[Install]
+WantedBy=timers.target

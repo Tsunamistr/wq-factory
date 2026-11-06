@@ -1,0 +1,104 @@
+# {{ facts.date }} 日报
+
+> 生成时间：{{ facts.generated_at }}
+
+## 今日结论
+
+- 模拟任务：{{ facts.jobs.sim_jobs }} 个批次 / {{ facts.jobs.sim_expressions }} 条表达式，成功 {{ facts.jobs.succeeded }}，失败 {{ facts.jobs.failed }}。
+- 新增 Alpha：{{ facts.alphas.total }}；完成评估：{{ facts.evaluations.total }}；提交：{{ facts.submissions.total }}。
+- 当前方向：{{ facts.direction.id if facts.direction else "无" }}。
+
+## 方向状态
+
+{% if facts.direction %}
+- 方向：`{{ facts.direction.id }}`
+- 区域 / Delay / Universe：{{ facts.direction.region }} / {{ facts.direction.delay }} / {{ facts.direction.universe }}
+- 数据集族：{{ facts.direction.dataset_family }}
+- 目标金字塔：{{ facts.direction.target_pyramids | join(", ") if facts.direction.target_pyramids else "未指定" }}
+- 已可提交：{{ facts.direction.submittable_count }}；已提交：{{ facts.direction.submitted_count }}；已点亮金字塔：{{ facts.direction.pyramids_lit }}
+{% else %}
+- 暂无活跃方向。
+{% endif %}
+
+## 运行概况
+
+| 指标 | 数值 |
+|---|---|
+| 总任务数 | {{ facts.jobs.total }} |
+| 模拟批次数 | {{ facts.jobs.sim_jobs }} |
+| 模拟表达式数 | {{ facts.jobs.sim_expressions }} |
+| 成功 / 失败 | {{ facts.jobs.succeeded }} / {{ facts.jobs.failed }} |
+| 等待平台 | {{ facts.jobs.waiting }} |
+| 新增 Alpha | {{ facts.alphas.total }} |
+| 完成评估 | {{ facts.evaluations.total }} |
+
+## 评估与 Tier
+
+- Tier 分布：{{ facts.evaluations.tiers }}
+- 提交策略：auto_submit={{ facts.submission_policy.auto_submit }}，cutoff_reached={{ facts.submission_policy.cutoff_reached }}，今日提交 {{ facts.submission_policy.counts.total }} / {{ facts.submission_policy.daily_max }}
+
+### 今日最佳 Alpha
+
+{% if facts.evaluations.top %}
+| Alpha | Tier | Quality | Sharpe | Fitness | Turnover | 表达式 |
+|---|---|---|---|---|---|---|
+{% for item in facts.evaluations.top %}
+| `{{ item.platform_alpha_id or item.alpha_id }}` | {{ item.tier }} | {{ "%.3f"|format(item.quality_score or 0) }} | {{ "%.2f"|format(item.sharpe or 0) }} | {{ "%.2f"|format(item.fitness or 0) }} | {{ "%.3f"|format(item.turnover or 0) }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 今日暂无完成评估的 Alpha。
+{% endif %}
+
+## 提交记录
+
+{% if facts.submissions.records %}
+| Alpha | Tier | 状态 | 时间 | 表达式 |
+|---|---|---|---|---|
+{% for item in facts.submissions.records %}
+| `{{ item.platform_alpha_id }}` | {{ item.tier }} | {{ item.status }} | {{ item.submitted_at or item.created_at }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 今日暂无提交。
+{% endif %}
+
+## 踩过的坑
+
+{% if facts.knowledge.lessons %}
+{% for item in facts.knowledge.lessons %}
+- **{{ item.category }} · {{ item.title }}**：{{ item.description }}{% if item.remediation %}（修复：{{ item.remediation }}）{% endif %}
+
+{% endfor %}
+{% else %}
+- 暂无新增记录。
+{% endif %}
+
+## 亮点
+
+{% if facts.knowledge.highlights %}
+{% for item in facts.knowledge.highlights %}
+- **{{ item.category or "highlight" }} · {{ item.title }}**：{{ item.description }}
+{% endfor %}
+{% else %}
+- 暂无新增记录。
+{% endif %}
+
+## 未来方向
+
+{% if facts.knowledge.ideas %}
+{% for item in facts.knowledge.ideas %}
+- {{ item.title }}：{{ item.description }}（优先级 {{ item.priority or "-" }}）
+{% endfor %}
+{% else %}
+- 暂无新增想法。
+{% endif %}
+
+## 预算与健康
+
+- 日模拟预算：{{ facts.budget.used }} / {{ facts.budget.limit }}，剩余 {{ facts.budget.remaining }}
+- 探索预算使用：{{ facts.budget.exploration_used }}（目标比例 {{ facts.budget.exploration_ratio }}）
+
+## 附录
+
+- 本报告数字来自 `data/wq_factory.sqlite3`。
+- 详细任务：`wq job list`。
+- 详细方向：`wq direction show {{ facts.direction.id if facts.direction else "<direction_id>" }}`。

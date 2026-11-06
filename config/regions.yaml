@@ -1,0 +1,33 @@
+# Region / universe / delay defaults.
+# Submission checks are NOT hardcoded here. The platform is the source of truth.
+# Use this file only for starting defaults and notes.
+
+USA:
+  delay:
+    1:
+      universes:
+        - TOP3000
+        - TOP1000
+        - TOP500
+      neutralizations:
+        - NONE
+        - INDUSTRY
+        - SUBINDUSTRY
+        - MARKET
+      notes: "MVP starting region."
+
+EUR:
+  delay:
+    1:
+      universes:
+        - TOP2500
+        - TOP1200
+      notes: "Add after USA MVP is stable."
+
+GLB:
+  delay:
+    1:
+      universes:
+        - TOP3000
+        - TOPDIV3000
+      notes: "Add after USA MVP is stable."

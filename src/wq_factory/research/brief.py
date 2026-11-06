@@ -1,0 +1,315 @@
+"""Research brief: platform metadata + docs + papers -> agents -> ideas."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..agents.service import run_engineer, run_hypothesis, run_scout
+from ..config import Config
+from ..db.connection import connection, row_to_dict
+from ..db.knowledge import add_idea
+from ..expressions.arity import (
+    build_specs,
+    normalize_known_named_params,
+    normalize_named_params,
+    validate_arity,
+)
+from ..expressions.validate import validate_fields
+from ..jobs.service import submit_batch
+from ..logging import get_logger
+from ..platform.client import PlatformClient
+from ..policies.direction import get_active_direction
+from ..utils.json import dumps
+from .arxiv import search_arxiv
+from .docs import search_documents
+from .feedback import dataset_feedback
+from .fields import scan_fields
+from .forum import search_forum
+from .history import factor_history, saturated_families
+from .operators import operator_reference
+
+logger = get_logger("research.brief")
+
+
+def _find_dataset(config: Config, dataset_id: str, region: str, delay: int, universe: str) -> dict[str, Any] | None:
+    client = PlatformClient.from_config(config)
+    payload = client.get_datasets(instrument_type="EQUITY", region=region, delay=delay, universe=universe)
+    for dataset in payload.get("results") or []:
+        if dataset.get("id") == dataset_id:
+            return dataset
+    return None
+
+
+def _recent_failures(config: Config, region: str, dataset_id: str, limit: int = 8) -> list[dict[str, Any]]:
+    pattern = f"%{dataset_id}%"
+    with connection(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT a.expression, e.tier, e.reason, e.sharpe, e.fitness, e.turnover
+            FROM evaluations e JOIN alphas a ON a.id = e.alpha_id
+            WHERE e.tier = 'C' AND a.expression LIKE ?
+            ORDER BY e.created_at DESC
+            LIMIT ?
+            """,
+            (pattern, limit),
+        ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+def build_context(
+    config: Config,
+    *,
+    dataset_id: str,
+    dataset_ids: list[str] | None = None,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    query: str | None = None,
+    max_fields: int = 30,
+    max_papers: int = 5,
+) -> dict[str, Any]:
+    dataset_ids = dataset_ids or [dataset_id]
+    datasets = []
+    all_fields = []
+    for current_id in dataset_ids:
+        dataset = _find_dataset(config, current_id, region, delay, universe)
+        if dataset:
+            datasets.append(dataset)
+        all_fields.extend(
+            scan_fields(
+                config,
+                dataset_id=current_id,
+                region=region,
+                delay=delay,
+                universe=universe,
+                limit=max(max_fields, int(config.get("research.brief_all_fields_limit", 120))),
+            )
+        )
+    dataset = datasets[0] if datasets else {"id": dataset_id}
+    # Deduplicate by field id and keep the best-scoring fields.
+    by_id = {field["id"]: field for field in all_fields}
+    all_fields = sorted(by_id.values(), key=lambda item: item.get("score", 0), reverse=True)
+    fields = all_fields[:max_fields]
+    search_text = query or (dataset or {}).get("name") or dataset_id
+    docs = search_documents(config, search_text, limit=5)
+    try:
+        papers = search_arxiv(search_text, max_results=max_papers)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("arXiv search failed: %s", exc)
+        papers = []
+    try:
+        forum_posts = search_forum(config, search_text, max_results=5)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Forum search failed: %s", exc)
+        forum_posts = []
+    operators: list[str] = []
+    operator_catalog: list[dict[str, Any]] = []
+    try:
+        operator_catalog = PlatformClient.from_config(config).get_operators()
+        operators = [str(item.get("name")) for item in operator_catalog if item.get("name")]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Operator catalog fetch failed: %s", exc)
+    operator_names = set(operators)
+    history = factor_history(config, operator_names, limit=30, dataset_id=dataset_id)
+    saturated = saturated_families(history)
+    return {
+        "dataset": dataset or {"id": dataset_id},
+        "datasets": datasets,
+        "dataset_ids": dataset_ids,
+        "region": region,
+        "delay": delay,
+        "universe": universe,
+        "fields": fields,
+        "all_field_ids": [field["id"] for field in all_fields],
+        "recent_failures": _recent_failures(config, region, dataset_id),
+        "feedback": dataset_feedback(config, dataset_id),
+        "factor_history": history,
+        "saturated_families": saturated,
+        "novelty_guidance": [
+            "Do not repeat expressions whose structural family is in saturated_families.",
+            "Prefer mutating factor_history entries that are closest to passing.",
+            "If revisiting a family, change the field family or operator structure, not just the window.",
+        ],
+        "platform_docs": docs,
+        "papers": papers,
+        "forum_posts": forum_posts,
+        "known_operators": operators or [
+            "rank",
+            "ts_rank",
+            "ts_zscore",
+            "ts_mean",
+            "ts_delta",
+            "ts_std_dev",
+            "group_rank",
+            "group_zscore",
+            "group_neutralize",
+        ],
+        "operator_reference": operator_reference(operator_catalog),
+    }
+
+
+def run_brief(
+    config: Config,
+    *,
+    dataset_id: str,
+    dataset_ids: list[str] | None = None,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    query: str | None = None,
+    max_fields: int = 30,
+    max_papers: int = 5,
+    agents: bool = False,
+    save: bool = False,
+    submit: bool = False,
+    max_submit: int = 8,
+    neutralization: str = "NONE",
+) -> dict[str, Any]:
+    context = build_context(
+        config,
+        dataset_id=dataset_id,
+        dataset_ids=dataset_ids,
+        region=region,
+        delay=delay,
+        universe=universe,
+        query=query,
+        max_fields=max_fields,
+        max_papers=max_papers,
+    )
+    result: dict[str, Any] = {"context": context}
+    if agents:
+        scout = run_scout(config, context)
+        result["scout"] = scout
+        hypothesis = run_hypothesis(config, {**context, "scout": scout})
+        result["hypotheses"] = hypothesis
+        engineer = run_engineer(config, {**context, "hypotheses": hypothesis})
+        if engineer:
+            allowed_fields = set(context.get("all_field_ids") or [])
+            allowed_operators = set(context.get("known_operators") or [])
+            try:
+                operator_specs = build_specs(PlatformClient.from_config(config).get_operators())
+            except Exception:  # noqa: BLE001
+                operator_specs = {}
+            valid_variants = []
+            invalid_variants = []
+            for variant in engineer.get("variants") or []:
+                expression = variant.get("expression") if isinstance(variant, dict) else None
+                if not expression:
+                    continue
+                expression = (
+                    normalize_named_params(str(expression), operator_specs)
+                    if operator_specs
+                    else normalize_known_named_params(str(expression))
+                )
+                variant = dict(variant)
+                variant["expression"] = expression
+                unknown = validate_fields(expression, allowed_fields, allowed_operators)
+                arity_errors = validate_arity(expression, operator_specs) if operator_specs else []
+                if unknown or arity_errors:
+                    variant["unknown_tokens"] = unknown
+                    variant["arity_errors"] = arity_errors
+                    invalid_variants.append(variant)
+                else:
+                    valid_variants.append(variant)
+            engineer["variants"] = valid_variants
+            engineer["invalid_variants"] = invalid_variants
+        result["engineer"] = engineer
+
+    if save:
+        result["idea_ids"] = _save_brief(config, result, dataset_id, region, delay, universe)
+
+    if submit:
+        engineer = result.get("engineer") or {}
+        expressions = [
+            str(variant.get("expression"))
+            for variant in engineer.get("variants") or []
+            if variant.get("expression")
+        ][:max_submit]
+        if expressions:
+            direction = get_active_direction(config)
+            direction_id = None
+            if (
+                direction
+                and direction.get("region") == region
+                and int(direction.get("delay", -1)) == int(delay)
+                and direction.get("universe") == universe
+            ):
+                direction_id = direction["id"]
+            job_id, alphas = submit_batch(
+                config,
+                expressions,
+                {
+                    "region": region,
+                    "delay": delay,
+                    "universe": universe,
+                    "neutralization": neutralization,
+                },
+                direction_id=direction_id,
+            )
+            result["submission"] = {
+                "job_id": job_id,
+                "alpha_ids": [alpha.get("id") for alpha in alphas],
+                "count": len(alphas),
+            }
+        else:
+            result["submission"] = {"job_id": None, "alpha_ids": [], "count": 0}
+    return result
+
+
+def _save_brief(
+    config: Config,
+    result: dict[str, Any],
+    dataset_id: str,
+    region: str,
+    delay: int,
+    universe: str,
+) -> list[str]:
+    idea_ids: list[str] = []
+    scout = result.get("scout") or {}
+    for direction in scout.get("directions") or []:
+        title = str(direction.get("thesis") or direction.get("dataset_family") or "direction")[:200]
+        idea_ids.append(
+            add_idea(
+                config,
+                title=title,
+                description=dumps(direction)[:2000],
+                scope="brief_direction",
+                scope_id=f"{region}:{dataset_id}",
+                rationale="Scout direction from platform docs, dataset metadata and papers.",
+                priority=int(direction.get("priority") or 20),
+                evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+            )
+        )
+    hypotheses = (result.get("hypotheses") or {}).get("hypotheses") or []
+    for hypothesis in hypotheses:
+        title = str(hypothesis.get("thesis") or "hypothesis")[:200]
+        idea_ids.append(
+            add_idea(
+                config,
+                title=title,
+                description=dumps(hypothesis)[:2000],
+                scope="brief_hypothesis",
+                scope_id=f"{region}:{dataset_id}",
+                rationale="Hypothesis generated from grounded research context.",
+                priority=30,
+                evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+            )
+        )
+    engineer = result.get("engineer") or {}
+    for variant in engineer.get("variants") or []:
+        expression = variant.get("expression")
+        if not expression:
+            continue
+        idea_ids.append(
+            add_idea(
+                config,
+                title=str(expression)[:200],
+                description=dumps(variant)[:2000],
+                scope="brief_expression",
+                scope_id=f"{region}:{dataset_id}",
+                rationale="Engineer expression generated from a grounded hypothesis.",
+                priority=40,
+                evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+            )
+        )
+    return idea_ids

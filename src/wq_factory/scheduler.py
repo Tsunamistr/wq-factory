@@ -1,0 +1,859 @@
+"""Autonomy controller / daily scheduler."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .agents.service import engineer_expressions
+from .config import Config
+from .db.alphas import get_latest_simulation_result, set_alpha_status
+from .db.candidates import (
+    claim_batches,
+    link_candidate_alpha,
+    mark_candidate_status,
+    reconcile_failed_simulations,
+    reconcile_stale,
+)
+from .db.checks import save_evaluation
+from .expressions.arity import build_specs, validate_arity
+from .db.connection import connection, transaction
+from .evaluation.scoring import score_alpha
+from .expressions.lint import lint_expression
+from .expressions.templates import generate_exploration_expressions, generate_expressions
+from .jobs.check_worker import CheckWorker
+from .jobs.queue import JOB_CHECK, JOB_SIMULATE_BATCH, JOB_SUBMIT, JobQueue
+from .jobs.service import submit_batch
+from .jobs.research_worker import ResearchWorker
+from .jobs.sim_worker import SimWorker
+from .jobs.submit_worker import SubmitWorker
+from .logging import get_logger
+from .notifications import alert
+from .platform.client import PlatformClient
+from .policies import budget, quota, submission
+from .reporting.curator import curate_daily
+from .research.brief import run_brief
+from .research.matrix import scan as scan_matrix
+from .reporting.generate import (
+    generate_cycle_report,
+    generate_direction_report,
+    generate_monthly_report,
+    generate_weekly_report,
+)
+from .policies.direction import (
+    STATUS_ACTIVE,
+    STATUS_CANDIDATE,
+    activate_direction,
+    create_direction,
+    evaluate_switch,
+    get_active_direction,
+    list_directions,
+    switch_to,
+)
+from .utils.json import dumps, loads
+from .utils.time import date_local, local_now, parse_iso, utc_now, utc_now_iso
+
+logger = get_logger("scheduler")
+
+_NEUTRALIZATIONS = ("NONE", "INDUSTRY", "SUBINDUSTRY", "MARKET")
+_DECAYS = (0, 4, 10)
+
+
+def _local_midnight_utc() -> str:
+    now = local_now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+class Scheduler:
+    def __init__(self, config: Config, *, dry_run: bool = False):
+        self.config = config
+        self.dry_run = dry_run
+        self.queue = JobQueue(config)
+        self.state_path = config.data_dir / "scheduler_state.json"
+        self.pause_path = config.data_dir / "PAUSED"
+        self._stop = threading.Event()
+        self._state = self._load_state()
+        self._operator_specs = None
+
+    # --- state --------------------------------------------------------------
+
+    def _load_state(self) -> dict[str, Any]:
+        if self.state_path.exists():
+            try:
+                return loads(self.state_path.read_text(encoding="utf-8"), {}) or {}
+            except ValueError:
+                return {}
+        return {}
+
+    def _save_state(self) -> None:
+        self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path.write_text(dumps(self._state), encoding="utf-8")
+
+    def paused(self) -> bool:
+        return self.pause_path.exists()
+
+    def pause(self) -> None:
+        self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        self.pause_path.write_text("paused\n", encoding="utf-8")
+        logger.warning("Scheduler paused")
+
+    def resume(self) -> None:
+        if self.pause_path.exists():
+            self.pause_path.unlink()
+        logger.info("Scheduler resumed")
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # --- direction ----------------------------------------------------------
+
+    def ensure_direction(self) -> dict[str, Any] | None:
+        active = get_active_direction(self.config)
+        if active:
+            return active
+
+        candidates = list_directions(self.config, status=STATUS_CANDIDATE)
+        if candidates:
+            direction = activate_direction(self.config, candidates[0]["id"])
+            logger.info("Activated candidate direction %s", direction["id"])
+            return direction
+
+        defaults = self.config.simulation_defaults
+        region = str(defaults.get("region", "USA"))
+        delay = int(defaults.get("delay", 1))
+        universe = str(defaults.get("universe", "TOP3000"))
+        direction = create_direction(
+            self.config,
+            region=region,
+            delay=delay,
+            universe=universe,
+            dataset_family="fundamental",
+            target_pyramids=[f"{region}/D{delay}/FUNDAMENTAL"],
+            hypothesis_family="value_quality",
+            thesis="Default bootstrap direction: fundamental value/quality.",
+            status=STATUS_ACTIVE,
+        )
+        logger.info("Created bootstrap direction %s", direction["id"])
+        return direction
+
+    def next_direction(self) -> dict[str, Any]:
+        candidates = list_directions(self.config, status=STATUS_CANDIDATE)
+        if candidates:
+            return candidates[0]
+        defaults = self.config.simulation_defaults
+        region = str(defaults.get("region", "USA"))
+        delay = int(defaults.get("delay", 1))
+        universe = str(defaults.get("universe", "TOP3000"))
+        family = "quality" if (self._state.get("direction_count", 0) % 2 == 0) else "value"
+        direction = create_direction(
+            self.config,
+            region=region,
+            delay=delay,
+            universe=universe,
+            dataset_family=family,
+            target_pyramids=[f"{region}/D{delay}/FUNDAMENTAL"],
+            hypothesis_family=family,
+            thesis=f"Auto-created next direction: {family}.",
+        )
+        self._state["direction_count"] = int(self._state.get("direction_count", 0)) + 1
+        return direction
+
+    def check_switch(self, now: datetime | None = None) -> bool:
+        active = get_active_direction(self.config)
+        if not active:
+            return False
+        last_check = parse_iso(self._state.get("last_switch_check"))
+        now_dt = now or utc_now()
+        if last_check and (now_dt - last_check).total_seconds() < 3600:
+            return False
+        self._state["last_switch_check"] = utc_now_iso()
+        result = evaluate_switch(self.config, active, now=now_dt)
+        if not result.get("should_switch"):
+            return False
+        next_dir = self.next_direction()
+        switch_to(self.config, next_dir["id"], str(result["reason"]))
+        alert(
+            self.config,
+            "INFO",
+            "direction_switched",
+            {"from": active["id"], "to": next_dir["id"], "reason": result},
+        )
+        return True
+
+    # --- planning -----------------------------------------------------------
+
+    def _in_flight_sim_jobs(self) -> int:
+        with connection(self.config) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE job_type IN (?, ?) AND status IN ('QUEUED','RUNNING','WAITING_PLATFORM','RETRY')",
+                ("SIMULATE_SINGLE", JOB_SIMULATE_BATCH),
+            ).fetchone()
+            return int(row["n"] or 0)
+
+    def _active_children(self) -> int:
+        """Count child simulations, not batch jobs.
+
+        A multi-simulation of 8 expressions consumes 8 platform slots.
+        """
+        with connection(self.config) as conn:
+            rows = conn.execute(
+                "SELECT job_type, payload_json FROM jobs "
+                "WHERE job_type IN ('SIMULATE_BATCH','SIMULATE_SINGLE') "
+                "AND status IN ('QUEUED','RUNNING','WAITING_PLATFORM','RETRY')"
+            ).fetchall()
+        total = 0
+        for row in rows:
+            if row["job_type"] == "SIMULATE_SINGLE":
+                total += 1
+            else:
+                payload = loads(row["payload_json"], {}) or {}
+                total += len(payload.get("items") or [])
+        return total
+
+    def _pending_evaluations(self) -> int:
+        with connection(self.config) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM alphas a
+                WHERE a.status = 'SIMULATED'
+                  AND NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id)
+                """
+            ).fetchone()
+            return int(row["n"] or 0)
+
+    def _batches_today(self) -> int:
+        with connection(self.config) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE job_type = ? AND created_at >= ?",
+                (JOB_SIMULATE_BATCH, _local_midnight_utc()),
+            ).fetchone()
+            return int(row["n"] or 0)
+
+    def operator_specs(self):
+        if self._operator_specs is None:
+            try:
+                self._operator_specs = build_specs(PlatformClient.from_config(self.config).get_operators())
+            except Exception:  # noqa: BLE001
+                self._operator_specs = {}
+        return self._operator_specs
+
+    def plan_batches(self) -> int:
+        if self.dry_run or self.paused():
+            return 0
+        direction = self.ensure_direction()
+        if not direction:
+            return 0
+
+        max_batches = int(self.config.get("research.daily_batch_limit", 0))
+        created = self._batches_today()
+        remaining_batches = None if max_batches <= 0 else max(0, max_batches - created)
+        if remaining_batches is not None and remaining_batches <= 0:
+            return 0
+
+        # Platform limit: 8 concurrent simulation SLOTS. One multi-simulation
+        # request occupies one slot and may contain up to 10 children.
+        max_slots = int(self.config.get("simulation.max_concurrency", 8))
+        active_slots = self._in_flight_sim_jobs()
+        batch_concurrency = int(self.config.get("simulation.batch_concurrency", 6))
+        slots = min(max_slots - active_slots, batch_concurrency)
+        if slots <= 0:
+            logger.info("Platform slots full: %s/%s active", active_slots, max_slots)
+            return 0
+        if remaining_batches is not None:
+            slots = min(slots, remaining_batches)
+
+        max_pending = int(self.config.get("simulation.max_pending_evaluations", 80))
+        pending = self._pending_evaluations()
+        pending_capacity = max(0, max_pending - pending)
+        if pending_capacity <= 0:
+            logger.info("Evaluation backlog %s >= %s; pausing new simulations", pending, max_pending)
+            return 0
+        batch_size = min(
+            int(self.config.get("simulation.batch_size", 10)),
+            pending_capacity,
+        )
+        if batch_size <= 0:
+            return 0
+        enqueued = 0
+
+        # Prefer the research candidate buffer so simulations never starve.
+        # Submit at most one batch per tick; the next batch waits until
+        # platform children finish.
+        candidate_batches = claim_batches(self.config, batch_size=batch_size, max_batches=slots)
+        specs = self.operator_specs()
+        for batch in candidate_batches:
+            settings = loads(batch["settings_json"], {}) or {}
+            items = batch["items"]
+            valid_items = []
+            for item in items:
+                expression = item.get("expression") or ""
+                lint = lint_expression(expression)
+                arity_errors = validate_arity(expression, specs) if specs else []
+                if not lint.ok or arity_errors:
+                    mark_candidate_status(self.config, item["id"], "REJECTED")
+                    logger.warning(
+                        "Rejected candidate %s before simulation: %s %s",
+                        item["id"],
+                        lint.errors,
+                        arity_errors,
+                    )
+                    continue
+                valid_items.append(item)
+            if not valid_items:
+                continue
+            expressions = [item["expression"] for item in valid_items]
+            if not budget.can_run(self.config, len(expressions)):
+                alert(self.config, "WARNING", "daily_budget_reached", budget.status(self.config))
+                break
+            is_exploration = any(item.get("source") == "template" for item in valid_items)
+            job_id, alphas = submit_batch(
+                self.config,
+                expressions,
+                settings,
+                direction_id=direction["id"],
+                is_exploration=is_exploration,
+            )
+            if job_id:
+                by_expression = {alpha.get("expression"): alpha.get("id") for alpha in alphas}
+                for item in valid_items:
+                    alpha_id = by_expression.get(item["expression"])
+                    if alpha_id:
+                        link_candidate_alpha(self.config, item["id"], alpha_id)
+                budget.record_simulation(
+                    self.config,
+                    len(expressions),
+                    direction_id=direction["id"],
+                    is_exploration=is_exploration,
+                )
+                enqueued += 1
+                slots -= 1
+                logger.info(
+                    "Planned %s from candidate buffer (%s expressions, source=%s)",
+                    job_id,
+                    len(expressions),
+                    valid_items[0].get("source"),
+                )
+            else:
+                for item in valid_items:
+                    mark_candidate_status(self.config, item["id"], "DEAD")
+        if slots <= 0:
+            return enqueued
+
+        for offset in range(slots):
+            batch_index = created + enqueued + offset
+            # 5 main batches + 1 exploration batch per 6-batch cycle.
+            is_exploration = (batch_index % 5 == 4)
+            expressions = (
+                generate_exploration_expressions(direction, limit=batch_size)
+                if is_exploration
+                else generate_expressions(direction, limit=batch_size)
+            )
+            if bool(self.config.get("agents.enabled", False)) and bool(
+                self.config.get("agents.plan_expressions", False)
+            ):
+                agent_context = {
+                    "direction": direction,
+                    "mode": "exploration" if is_exploration else "main",
+                    "max_variants": batch_size,
+                    "known_fields": [
+                        "assets",
+                        "debt_lt",
+                        "debt",
+                        "cashflow_op",
+                        "operating_income",
+                        "close",
+                        "open",
+                        "volume",
+                    ],
+                    "known_operators": ["ts_zscore", "ts_rank", "rank", "ts_mean", "ts_std_dev"],
+                    "seed_expressions": expressions,
+                    "constraints": {
+                        "region": direction.get("region"),
+                        "delay": direction.get("delay"),
+                        "universe": direction.get("universe"),
+                    },
+                }
+                agent_expressions = engineer_expressions(self.config, agent_context)
+                valid = [expr for expr in agent_expressions if lint_expression(expr).ok]
+                if valid:
+                    expressions = valid[:batch_size]
+                    logger.info("Using %s expressions from wq-engineer", len(expressions))
+                else:
+                    logger.warning("wq-engineer returned no valid expressions; using templates")
+            if not expressions:
+                continue
+            if not budget.can_run(self.config, len(expressions)):
+                alert(self.config, "WARNING", "daily_budget_reached", budget.status(self.config))
+                break
+
+            defaults = self.config.simulation_defaults
+            region = str(defaults.get("region", "USA"))
+            delay = int(defaults.get("delay", 1))
+            universe = str(defaults.get("universe", "TOP3000"))
+            settings = {
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "neutralization": _NEUTRALIZATIONS[batch_index % len(_NEUTRALIZATIONS)],
+                "decay": _DECAYS[batch_index % len(_DECAYS)],
+                "truncation": defaults.get("truncation", 0.08),
+                "pasteurization": defaults.get("pasteurization", "ON"),
+                "unit_handling": defaults.get("unit_handling", "VERIFY"),
+                "nan_handling": defaults.get("nan_handling", "OFF"),
+                "language": defaults.get("language", "FASTEXPR"),
+                "visualization": defaults.get("visualization", False),
+                "test_period": defaults.get("test_period", "P0Y0M"),
+                "max_trade": defaults.get("max_trade", "OFF"),
+            }
+            job_id, alphas = submit_batch(
+                self.config,
+                expressions,
+                settings,
+                direction_id=direction["id"],
+                is_exploration=is_exploration,
+            )
+            if job_id:
+                budget.record_simulation(
+                    self.config,
+                    len(expressions),
+                    direction_id=direction["id"],
+                    is_exploration=is_exploration,
+                )
+                enqueued += 1
+                logger.info(
+                    "Planned %s batch %s (%s expressions, exploration=%s)",
+                    job_id,
+                    batch_index,
+                    len(expressions),
+                    is_exploration,
+                )
+        return enqueued
+
+    def plan_research_brief(self) -> int:
+        """Once per quota cycle, run the research brief pipeline and submit its best variants."""
+        if self.dry_run or self.paused() or not bool(self.config.get("research.brief_enabled", False)):
+            return 0
+        max_pending = int(self.config.get("simulation.max_pending_evaluations", 120))
+        if self._pending_evaluations() >= max_pending:
+            logger.info("Evaluation backlog full; delaying research brief")
+            return 0
+        interval = int(self.config.get("research.brief_interval_seconds", 3600))
+        last_brief = parse_iso(self._state.get("last_brief_at"))
+        if last_brief and (utc_now() - last_brief).total_seconds() < interval:
+            return 0
+
+        regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
+        rows = scan_matrix(
+            self.config,
+            regions=regions,
+            max_pairs=int(self.config.get("research.brief_max_pairs", 3)),
+            min_coverage=0.6,
+            limit=5,
+        )
+        if not rows:
+            logger.warning("Research brief: no dataset opportunities found")
+            self._state["last_brief_at"] = utc_now_iso()
+            self._save_state()
+            return 0
+
+        used = set(self._state.get("brief_datasets") or [])
+        row = next((item for item in rows if item["dataset_id"] not in used), rows[0])
+        logger.info(
+            "Research brief: %s %s D%s %s (score %.3f)",
+            row["dataset_id"],
+            row["region"],
+            row["delay"],
+            row["universe"],
+            row["score"],
+        )
+        result = run_brief(
+            self.config,
+            dataset_id=row["dataset_id"],
+            region=row["region"],
+            delay=row["delay"],
+            universe=row["universe"],
+            query=row["name"],
+            max_fields=int(self.config.get("research.brief_max_fields", 20)),
+            max_papers=int(self.config.get("research.brief_max_papers", 3)),
+            agents=True,
+            save=True,
+            submit=True,
+            max_submit=int(self.config.get("simulation.batch_size", 8)),
+            neutralization="INDUSTRY",
+        )
+        submission = result.get("submission") or {}
+        count = int(submission.get("count") or 0)
+        if count:
+            direction = get_active_direction(self.config)
+            budget.record_simulation(
+                self.config,
+                count,
+                direction_id=direction["id"] if direction else None,
+                is_exploration=False,
+            )
+            self._state.setdefault("brief_datasets", [])
+            self._state["brief_datasets"].append(row["dataset_id"])
+            self._state["brief_datasets"] = self._state["brief_datasets"][-20:]
+        self._state["last_brief_at"] = utc_now_iso()
+        self._save_state()
+        alert(
+            self.config,
+            "INFO",
+            "research_brief",
+            {
+                "dataset_id": row["dataset_id"],
+                "region": row["region"],
+                "submission": submission,
+            },
+        )
+        return count
+
+    def _cancel_check_jobs(self, alpha_id: str) -> None:
+        with transaction(self.config) as conn:
+            conn.execute(
+                "UPDATE jobs SET status = 'CANCELLED', finished_at = ? "
+                "WHERE job_type = ? AND status IN ('QUEUED','RETRY','WAITING_PLATFORM') "
+                "AND payload_json LIKE ?",
+                (utc_now_iso(), JOB_CHECK, f"%{alpha_id}%"),
+            )
+
+    def _check_pool_signature(self) -> str:
+        """Cheap fingerprint of the un-evaluated simulated pool."""
+        with connection(self.config) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n, MAX(a.updated_at) AS latest
+                FROM alphas a
+                WHERE a.status = 'SIMULATED'
+                  AND a.platform_alpha_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id
+                  )
+                """
+            ).fetchone()
+        return f"{int(row['n'] or 0)}:{row['latest'] or ''}"
+
+    def enqueue_checks(self, limit: int = 50) -> dict[str, int]:
+        if self.dry_run or self.paused():
+            return {"enqueued": 0, "rejected": 0}
+        # Re-scoring reads every simulation result, so only do it when the pool
+        # actually changed or the minimum interval elapsed. Checks themselves
+        # take minutes; re-sorting every 30s would usually be a no-op.
+        interval = float(self.config.get("checks.enqueue_interval_seconds", 300))
+        signature = self._check_pool_signature()
+        last_signature = self._state.get("check_pool_signature")
+        last_scored = parse_iso(self._state.get("check_pool_scored_at"))
+        elapsed = (utc_now() - last_scored).total_seconds() if last_scored else None
+        if signature == last_signature and elapsed is not None and elapsed < interval:
+            return {"enqueued": 0, "rejected": 0, "skipped": "pool_unchanged"}
+        query = """
+            SELECT a.id, a.platform_alpha_id
+            FROM alphas a
+            WHERE a.status = 'SIMULATED'
+              AND a.platform_alpha_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id
+              )
+            ORDER BY a.updated_at ASC
+            LIMIT ?
+        """
+        with connection(self.config) as conn:
+            # Score the whole un-evaluated pool, not just the oldest slice, so
+            # a slow check queue never hides the best factors.
+            rows = conn.execute(query, (max(limit * 20, 1000),)).fetchall()
+
+        scored_rows = []
+        for row in rows:
+            raw = get_latest_simulation_result(self.config, row["id"]) or {}
+            is_metrics = raw.get("is") or {}
+            pre_score = score_alpha(self.config, is_metrics)
+            scored_rows.append((pre_score, row, raw, is_metrics))
+        scored_rows.sort(key=lambda item: item[0], reverse=True)
+
+        enqueued = 0
+        rejected = 0
+        prefilter = bool(self.config.get("checks.prefilter_enabled", True))
+        min_sharpe = float(self.config.get("checks.prefilter_min_sharpe", 0.8))
+        min_fitness = float(self.config.get("checks.prefilter_min_fitness", 0.3))
+        for pre_score, row, raw, is_metrics in scored_rows[:limit]:
+            alpha_id = row["id"]
+            sharpe = float(is_metrics.get("sharpe") or 0.0)
+            fitness = float(is_metrics.get("fitness") or 0.0)
+
+            if prefilter and bool(self.config.get("checks.prefilter_use_is_checks", True)):
+                failed_is = [
+                    check
+                    for check in (is_metrics.get("checks") or [])
+                    if str(check.get("result", "")).upper() in {"FAIL", "ERROR"}
+                ]
+                if failed_is:
+                    names = ", ".join(str(check.get("name")) for check in failed_is)
+                    quality = score_alpha(self.config, is_metrics)
+                    evaluation = {
+                        "id": f"EV-ISPREFILTER-{alpha_id}",
+                        "alpha_id": alpha_id,
+                        "hard_gate": "FAIL",
+                        "tier": "C",
+                        "quality_score": quality,
+                        "sharpe": sharpe,
+                        "fitness": fitness,
+                        "returns": is_metrics.get("returns"),
+                        "turnover": is_metrics.get("turnover"),
+                        "drawdown": is_metrics.get("drawdown"),
+                        "margin": is_metrics.get("margin"),
+                        "checks_summary": {"prefilter": "is_check_failure"},
+                        "reason": f"IS prefilter: {names}",
+                        "decision": "kill",
+                    }
+                    save_evaluation(self.config, evaluation)
+                    set_alpha_status(
+                        self.config,
+                        alpha_id,
+                        "REJECTED",
+                        tier="C",
+                        quality_score=quality,
+                        decision="kill",
+                        decision_reason=evaluation["reason"],
+                    )
+                    self._cancel_check_jobs(alpha_id)
+                    rejected += 1
+                    continue
+
+            if prefilter and (sharpe < min_sharpe or fitness < min_fitness):
+                quality = score_alpha(self.config, is_metrics)
+                evaluation = {
+                    "id": f"EV-PREFILTER-{alpha_id}",
+                    "alpha_id": alpha_id,
+                    "hard_gate": "FAIL",
+                    "tier": "C",
+                    "quality_score": quality,
+                    "sharpe": sharpe,
+                    "fitness": fitness,
+                    "returns": is_metrics.get("returns"),
+                    "turnover": is_metrics.get("turnover"),
+                    "drawdown": is_metrics.get("drawdown"),
+                    "margin": is_metrics.get("margin"),
+                    "checks_summary": {"prefilter": "low_sharpe_or_fitness"},
+                    "reason": f"prefilter: sharpe {sharpe:.2f} < {min_sharpe} or fitness {fitness:.2f} < {min_fitness}",
+                    "decision": "kill",
+                }
+                save_evaluation(self.config, evaluation)
+                set_alpha_status(
+                    self.config,
+                    alpha_id,
+                    "REJECTED",
+                    tier="C",
+                    quality_score=quality,
+                    decision="kill",
+                    decision_reason=evaluation["reason"],
+                )
+                self._cancel_check_jobs(alpha_id)
+                rejected += 1
+                continue
+            with connection(self.config) as conn:
+                active = conn.execute(
+                    "SELECT 1 FROM jobs WHERE job_type = ? "
+                    "AND status IN ('QUEUED','RUNNING','WAITING_PLATFORM','RETRY') "
+                    "AND payload_json LIKE ? LIMIT 1",
+                    (JOB_CHECK, f"%{alpha_id}%"),
+                ).fetchone()
+            if active:
+                continue
+            self.queue.enqueue(
+                JOB_CHECK,
+                {"alpha_id": alpha_id, "platform_alpha_id": row["platform_alpha_id"]},
+                priority=max(1, min(100, int(round(100 - pre_score * 95)))),
+            )
+            enqueued += 1
+        if rejected:
+            logger.info("Prefilter rejected %s low-quality alphas", rejected)
+        self._state["check_pool_signature"] = self._check_pool_signature()
+        self._state["check_pool_scored_at"] = utc_now_iso()
+        return {"enqueued": enqueued, "rejected": rejected}
+
+    def submit_due(self) -> int:
+        if self.dry_run or self.paused():
+            return 0
+        if not submission.cutoff_reached(self.config):
+            return 0
+        counts = submission.daily_counts(self.config)
+        daily_max = int(self.config.get("submission.daily_max", 3))
+        remaining = max(0, daily_max - counts["total"])
+        if remaining <= 0:
+            return 0
+
+        candidates = submission.select_candidates(self.config, limit=remaining)
+        if not candidates:
+            if counts["total"] < int(self.config.get("submission.daily_min", 1)):
+                alert(self.config, "WARNING", "no_submittable_candidate", submission.status(self.config))
+            return 0
+
+        enqueued = 0
+        for candidate in candidates:
+            tier = candidate.get("tier")
+            allowed, reason = submission.can_submit(self.config, tier)
+            if not allowed:
+                logger.info("Skipping submission %s: %s", candidate["local_alpha_id"], reason)
+                continue
+            self.queue.enqueue(
+                JOB_SUBMIT,
+                {
+                    "alpha_id": candidate["local_alpha_id"],
+                    "platform_alpha_id": candidate["platform_alpha_id"],
+                    "tier": tier,
+                    "dry_run": bool(self.config.get("submission.dry_run", True)),
+                },
+                idempotency_key=f"submit:{candidate['local_alpha_id']}:{date_local()}",
+            )
+            enqueued += 1
+        if enqueued:
+            logger.info("Enqueued %s submission jobs", enqueued)
+        return enqueued
+
+    def maybe_generate_reports(self) -> list[str]:
+        """Generate a cycle report after each quota reset."""
+        if not bool(self.config.get("scheduler.generate_reports", True)):
+            return []
+        now = local_now()
+        completed_end = quota.completed_cycle_end(self.config, utc_now())
+        if utc_now() < completed_end:
+            return []
+        cycle_key = quota.completed_cycle_key(self.config, utc_now())
+        today = now.strftime("%Y-%m-%d")
+        generated: list[str] = []
+        if self._state.get("last_report_cycle") != cycle_key:
+            path = generate_cycle_report(self.config)
+            generated.append(str(path))
+            direction = get_active_direction(self.config)
+            if direction:
+                generated.append(str(generate_direction_report(self.config, direction["id"])))
+            self._state["last_report_cycle"] = cycle_key
+            if bool(self.config.get("agents.enabled", False)) and bool(
+                self.config.get("agents.auto_curate", False)
+            ):
+                try:
+                    counts = curate_daily(self.config, today)
+                    generated.append(f"curator:{counts}")
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Curator failed")
+                    alert(self.config, "ERROR", "curator_failed", str(exc))
+            alert(self.config, "INFO", "reports_generated", generated)
+
+        # Weekly on Sunday, monthly on the first day of the month.
+        if now.weekday() == 6 and self._state.get("last_weekly_report") != today:
+            generated.append(str(generate_weekly_report(self.config, today)))
+            self._state["last_weekly_report"] = today
+        if now.day == 1 and self._state.get("last_monthly_report") != today:
+            generated.append(str(generate_monthly_report(self.config, today[:7])))
+            self._state["last_monthly_report"] = today
+        return generated
+
+    # --- tick ---------------------------------------------------------------
+
+    def tick(self) -> dict[str, Any]:
+        if self.paused():
+            logger.info("Scheduler paused; skipping tick")
+            return {"paused": True}
+        direction = self.ensure_direction()
+        switched = self.check_switch()
+        reconcile_stale(self.config, int(self.config.get("research.candidate_requeue_minutes", 60)))
+        reconcile_failed_simulations(self.config, int(self.config.get("research.simulation_failure_minutes", 30)))
+        brief_count = self.plan_research_brief()
+        planned = self.plan_batches()
+        checks = self.enqueue_checks()
+        submissions = self.submit_due()
+        reports = self.maybe_generate_reports()
+        self._state["last_tick_at"] = utc_now_iso()
+        self._save_state()
+        return {
+            "paused": False,
+            "direction": direction["id"] if direction else None,
+            "switched": switched,
+            "research_brief_alphas": brief_count,
+            "planned_batches": planned,
+            "enqueued_checks": checks["enqueued"],
+            "prefiltered": checks["rejected"],
+            "enqueued_submissions": submissions,
+            "reports": reports,
+            "dry_run": self.dry_run,
+        }
+
+    def run_once(self) -> dict[str, Any]:
+        return self.tick()
+
+    def run_forever(self, with_workers: bool = True) -> None:
+        lock_path = self.config.data_dir / "wq.lock"
+        if lock_path.exists():
+            try:
+                existing_pid = int(lock_path.read_text(encoding="utf-8").strip())
+                os.kill(existing_pid, 0)
+            except (ValueError, OSError):
+                existing_pid = None
+            if existing_pid:
+                logger.error("Another wq run instance is already running (pid %s)", existing_pid)
+                return
+        self.config.data_dir.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+
+        def _handle_signal(signum, frame):  # noqa: ARG001
+            logger.info("Received signal %s; stopping scheduler", signum)
+            self.stop()
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_signal)
+            signal.signal(signal.SIGINT, _handle_signal)
+        except ValueError:
+            pass
+
+        # Single-instance daemon: any RUNNING row belongs to a dead process.
+        self.queue.recover_stale(stale_after_seconds=0.0)
+
+        threads: list[threading.Thread] = []
+        if with_workers:
+            workers = [
+                ("research", ResearchWorker(self.config)),
+                ("sim", SimWorker(self.config, concurrency=int(self.config.get("simulation.worker_threads", 6)))),
+                ("check", CheckWorker(self.config, concurrency=int(self.config.get("checks.concurrency", 3)))),
+                ("submit", SubmitWorker(self.config)),
+            ]
+            for name, worker in workers:
+                thread = threading.Thread(target=worker.run_forever, name=f"wq-{name}", daemon=True)
+                thread.start()
+                threads.append(thread)
+            logger.info("Started %s worker threads", len(threads))
+
+        tick_seconds = int(self.config.get("scheduler.tick_seconds", 30))
+        logger.info("Scheduler started (dry_run=%s, tick=%ss)", self.dry_run, tick_seconds)
+        while not self._stop.is_set():
+            try:
+                result = self.tick()
+                logger.info("Scheduler tick: %s", result)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Scheduler tick failed")
+                alert(self.config, "ERROR", "scheduler_tick_failed", str(exc))
+            self._stop.wait(tick_seconds)
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logger.info("Scheduler stopped")
+
+    def status(self) -> dict[str, Any]:
+        direction = get_active_direction(self.config)
+        return {
+            "paused": self.paused(),
+            "dry_run": self.dry_run,
+            "active_direction": direction,
+            "budget": budget.status(self.config),
+            "submission": submission.status(self.config),
+            "in_flight_sim_jobs": self._in_flight_sim_jobs(),
+            "batches_today": self._batches_today(),
+        }

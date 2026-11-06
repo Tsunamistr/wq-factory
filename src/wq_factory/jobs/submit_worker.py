@@ -1,0 +1,197 @@
+"""Submit worker: serial, guarded submission."""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from ..config import Config
+from ..db.alphas import get_alpha, get_latest_simulation_result, set_alpha_status
+from ..db.checks import get_latest_evaluation
+from ..db.connection import connection
+from ..db.submissions import create_submission, has_submitted, update_submission
+from ..logging import get_logger
+from ..policies.direction import record_submitted
+from ..policies.pools import POWER_POOL, description_template
+from ..platform.client import PlatformClient
+from ..utils.json import loads
+from ..utils.time import utc_now_iso
+from .queue import JOB_SUBMIT, JobQueue
+
+logger = get_logger("jobs.submit_worker")
+
+
+class SubmitWorker:
+    def __init__(self, config: Config, *, once: bool = False):
+        self.config = config
+        self.queue = JobQueue(config)
+        self.once = once
+        self._stop = threading.Event()
+        self._client: PlatformClient | None = None
+        self._operator_names: set[str] | None = None
+
+    def client(self) -> PlatformClient:
+        if self._client is None:
+            self._client = PlatformClient.from_config(self.config)
+        return self._client
+
+    def _payload(self, job: dict[str, Any]) -> dict[str, Any]:
+        return loads(job.get("payload_json"), {}) or {}
+
+    def operator_names(self) -> set[str]:
+        if self._operator_names is None:
+            try:
+                self._operator_names = {
+                    str(item.get("name"))
+                    for item in self.client().get_operators()
+                    if item.get("name")
+                }
+            except Exception:  # noqa: BLE001
+                self._operator_names = set()
+        return self._operator_names
+
+    def process(self, job: dict[str, Any]) -> None:
+        try:
+            self._process(job)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Submit job %s failed", job["id"])
+            self.queue.mark_failed(job["id"], str(exc), retry=False)
+
+    def _process(self, job: dict[str, Any]) -> None:
+        payload = self._payload(job)
+        alpha_id = payload.get("alpha_id")
+        if not alpha_id:
+            raise ValueError("Submit job missing alpha_id")
+        alpha = get_alpha(self.config, alpha_id)
+        if not alpha:
+            raise ValueError(f"Alpha not found: {alpha_id}")
+        platform_alpha_id = payload.get("platform_alpha_id") or alpha.get("platform_alpha_id")
+        if not platform_alpha_id:
+            raise ValueError(f"Alpha {alpha_id} has no platform_alpha_id")
+
+        if has_submitted(self.config, platform_alpha_id):
+            raise ValueError(f"Alpha {platform_alpha_id} has already been submitted")
+
+        evaluation = get_latest_evaluation(self.config, alpha_id)
+        tier = (evaluation or {}).get("tier") or payload.get("tier")
+        if tier not in {"A", "B"}:
+            raise ValueError(f"Alpha {alpha_id} is not submit-ready (tier={tier})")
+
+        pool = alpha.get("pool")
+        if pool == POWER_POOL:
+            raw = get_latest_simulation_result(self.config, alpha_id) or {}
+            description = description_template(
+                expression=alpha.get("expression") or "",
+                evaluation=evaluation,
+                alpha_details=raw,
+                operator_names=self.operator_names(),
+            )
+            self.client().patch_alpha_properties(
+                platform_alpha_id,
+                description=description,
+                tags=["PowerPoolSelected"],
+            )
+            logger.info("Tagged %s as PowerPoolSelected with template description", platform_alpha_id)
+
+        dry_run = bool(payload.get("dry_run", True))
+        submission_id = create_submission(
+            self.config,
+            alpha_id,
+            platform_alpha_id,
+            tier,
+            check_snapshot=evaluation,
+        )
+
+        if dry_run:
+            update_submission(
+                self.config,
+                submission_id,
+                "DRY_RUN",
+                platform_response={"dry_run": True, "tier": tier},
+            )
+            self.queue.mark_succeeded(
+                job["id"],
+                {"dry_run": True, "submission_id": submission_id, "tier": tier},
+            )
+            logger.info("Dry-run submission %s for %s (tier %s)", submission_id, platform_alpha_id, tier)
+            return
+
+        update_submission(self.config, submission_id, "SUBMITTING")
+        response = self.client().submit_alpha(platform_alpha_id)
+        body: Any
+        try:
+            body = response.json()
+        except ValueError:
+            body = response.text[:2000]
+
+        if 200 <= response.status_code < 300:
+            update_submission(
+                self.config,
+                submission_id,
+                "SUBMITTED",
+                submitted_at=utc_now_iso(),
+                platform_response=body,
+            )
+            set_alpha_status(self.config, alpha_id, "SUBMITTED")
+            pyramids_lit = 0
+            with connection(self.config) as conn:
+                row = conn.execute(
+                    "SELECT result FROM checks WHERE alpha_id = ? AND name = 'MATCHES_PYRAMID' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (alpha_id,),
+                ).fetchone()
+                if row and str(row["result"]).upper() == "PASS":
+                    pyramids_lit = 1
+            record_submitted(self.config, alpha.get("direction_id"), pyramids_lit=pyramids_lit)
+            self.queue.mark_succeeded(
+                job["id"],
+                {"submission_id": submission_id, "tier": tier, "response": body},
+            )
+            logger.info("Submitted %s (tier %s, pyramids_lit=%s)", platform_alpha_id, tier, pyramids_lit)
+        else:
+            update_submission(
+                self.config,
+                submission_id,
+                "REJECTED",
+                platform_response=body,
+                reject_reason=str(body)[:1000],
+            )
+            self.queue.mark_failed(
+                job["id"],
+                f"Submission rejected: HTTP {response.status_code}: {str(body)[:500]}",
+                retry=False,
+            )
+
+    def run_once(self, max_jobs: int | None = None) -> int:
+        processed = 0
+        while max_jobs is None or processed < max_jobs:
+            job = self.queue.claim_next([JOB_SUBMIT])
+            if job is None:
+                break
+            self.process(job)
+            processed += 1
+        return processed
+
+    def _thread_loop(self) -> None:
+        while not self._stop.is_set():
+            job = self.queue.claim_next([JOB_SUBMIT])
+            if job is None:
+                time.sleep(2.0)
+                continue
+            self.process(job)
+
+    def run_forever(self) -> None:
+        logger.info("Starting submit worker")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(self._thread_loop)
+            try:
+                while not self._stop.is_set():
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                self.stop()
+        logger.info("Submit worker stopped")
+
+    def stop(self) -> None:
+        self._stop.set()

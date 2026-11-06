@@ -1,0 +1,46 @@
+# {{ facts.start_date }} → {{ facts.end_date }} 周报
+
+> 生成时间：{{ facts.generated_at }}
+
+## 概览
+
+- 模拟批次：{{ facts.jobs.sim_jobs }}
+- 模拟表达式：{{ facts.jobs.sim_expressions }}
+- 成功 / 失败：{{ facts.jobs.succeeded }} / {{ facts.jobs.failed }}
+- 新增 Alpha：{{ facts.alphas.total }}
+- 完成评估：{{ facts.evaluations.total }}
+- 提交：{{ facts.submissions.total }}（成功 {{ facts.submissions.submitted }}，dry-run {{ facts.submissions.dry_run }}，被拒 {{ facts.submissions.rejected }}）
+- Tier 分布：{{ facts.evaluations.tiers }}
+
+## 当前方向
+
+{% if facts.direction %}
+- `{{ facts.direction.id }}`：{{ facts.direction.region }} / D{{ facts.direction.delay }} / {{ facts.direction.universe }}
+- 可提交：{{ facts.direction.submittable_count }}，已提交：{{ facts.direction.submitted_count }}，金字塔：{{ facts.direction.pyramids_lit }}
+{% else %}
+- 无活跃方向。
+{% endif %}
+
+## 最佳 Alpha
+
+{% if facts.evaluations.top %}
+| Alpha | Tier | Quality | Sharpe | Fitness | 表达式 |
+|---|---|---|---|---|---|
+{% for item in facts.evaluations.top %}
+| `{{ item.platform_alpha_id or item.alpha_id }}` | {{ item.tier }} | {{ "%.3f"|format(item.quality_score or 0) }} | {{ "%.2f"|format(item.sharpe or 0) }} | {{ "%.2f"|format(item.fitness or 0) }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 暂无。
+{% endif %}
+
+## 知识沉淀
+
+- 新增坑：{{ facts.knowledge.lessons_count }}
+- 新增亮点：{{ facts.knowledge.highlights_count }}
+- 新增未来方向：{{ facts.knowledge.ideas_count }}
+
+## 下周建议
+
+- 检查未提交的 Tier A/B 候选。
+- 复盘高相关/高换手方向。
+- 根据本周产出调整方向锁定或探索比例。

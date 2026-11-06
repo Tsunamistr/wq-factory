@@ -1,0 +1,123 @@
+app:
+  name: wq-factory
+  timezone: Asia/Shanghai
+  data_dir: data
+  reports_dir: reports
+  db_path: data/wq_factory.sqlite3
+  log_level: INFO
+  log_dir: data/logs
+
+platform:
+  base_url: https://api.worldquantbrain.com
+  support_url: https://support.worldquantbrain.com
+  timeout_seconds: 30
+  max_retries: 5
+  correlation_rate_per_minute: 20
+  user_agent: wq-factory/0.1
+
+credentials:
+  path: ~/.config/opencode/cnhkmcp/credentials.json
+
+simulation:
+  defaults:
+    instrument_type: EQUITY
+    region: USA
+    universe: TOP3000
+    delay: 1
+    decay: 0
+    neutralization: NONE
+    truncation: 0.08
+    pasteurization: "ON"
+    unit_handling: VERIFY
+    nan_handling: "OFF"
+    language: FASTEXPR
+    visualization: false
+    test_period: P0Y0M
+    max_trade: "OFF"
+  # Platform hard limit: 8 concurrent simulation slots. A multi-simulation
+  # request occupies ONE slot and may contain up to 10 child simulations.
+  max_concurrency: 8
+  batch_concurrency: 6
+  worker_threads: 6
+  batch_size: 10
+  priority_slots: 1
+  fallback_to_single: true
+  poll_max_seconds: 7200
+  poll_default_seconds: 10
+  min_poll_seconds: 10
+  max_pending_evaluations: 80
+
+submission:
+  auto_submit: true
+  dry_run: false
+  daily_min: 1
+  daily_max: 3
+  # Primary cutoff is derived from X-Ratelimit-Reset (quota reset time).
+  cutoff_mode: quota_reset
+  cutoff_lead_seconds: 3600
+  cutoff_time: "20:00"   # fallback only when no quota snapshot exists
+  tier_b_max_per_day: 1
+  correlation_threshold: 0.7
+
+checks:
+  pending_timeout_seconds: 1800
+  poll_seconds: 60
+  concurrency: 1
+  prefilter_enabled: true
+  prefilter_use_is_checks: true
+  prefilter_min_sharpe: 1.0
+  prefilter_min_fitness: 0.4
+  enqueue_interval_seconds: 300
+  min_interval_seconds: 10
+
+scheduler:
+  tick_seconds: 30
+  plan_time: "00:30"
+  report_time: "13:05"   # informational; reports follow quota reset
+  reserve_priority_slots: 1
+  generate_reports: true
+
+agents:
+  enabled: true
+  plan_expressions: false
+  auto_curate: true
+  backend: direct
+  api_key_file: ~/.config/opencode/wq-factory/llm.json
+  base_url: https://opencode.ai/inference/go/openai/v1
+  max_steps: 0
+  loop_repeat_limit: 3
+  max_tokens: 32768
+  fallback_to_opencode: false
+  opencode_bin: /home/ubuntu/.opencode/bin/opencode
+  opencode_model: opencode-go/deepseek-v4.1-flash
+  model: deepseek-v4.1-flash
+  timeout_seconds: 600
+
+research:
+  active_direction_budget: 0.8
+  exploration_budget: 0.2
+  direction_min_days: 1
+  direction_no_submittable_days: 3
+  daily_simulation_budget: 5000
+  # 0 means unlimited (the 5000 budget is the real cap).
+  daily_batch_limit: 0
+  knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
+  brief_enabled: false
+  brief_interval_seconds: 3600
+  brief_regions: [USA, EUR, GLB]
+  brief_max_pairs: 3
+  brief_max_fields: 20
+  brief_all_fields_limit: 120
+  brief_max_papers: 3
+  multi_dataset_enabled: true
+  brief_neutralization: SLOW_AND_FAST
+  cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
+  producer_interval_seconds: 300
+  candidate_low_watermark: 20
+  candidate_high_watermark: 80
+  candidate_requeue_minutes: 60
+
+reporting:
+  daily_time: "13:05"
+  weekly_day: Sunday
+  monthly_day: 1

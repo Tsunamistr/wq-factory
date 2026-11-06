@@ -1,0 +1,89 @@
+# 方向报告：{{ facts.direction.id }}
+
+> 生成时间：{{ facts.generated_at }}
+> 状态：{{ facts.direction.status }}
+
+## 1. 基本信息
+
+- Region / Delay / Universe：{{ facts.direction.region }} / {{ facts.direction.delay }} / {{ facts.direction.universe }}
+- 数据集族：{{ facts.direction.dataset_family }}
+- 假设族：{{ facts.direction.hypothesis_family }}
+- 目标金字塔：{{ facts.direction.target_pyramids | join(", ") if facts.direction.target_pyramids else "未指定" }}
+- 目标主题：{{ facts.direction.target_themes | join(", ") if facts.direction.target_themes else "未指定" }}
+- 开始时间：{{ facts.direction.started_at }}
+- 结束时间：{{ facts.direction.ended_at or "进行中" }}
+
+## 2. 研究假设
+
+{{ facts.direction.thesis or "未填写。" }}
+
+## 3. 数量概览
+
+| 指标 | 数值 |
+|---|---|
+| Alpha 总数 | {{ facts.counts.alphas }} |
+| 已模拟 | {{ facts.counts.simulated }} |
+| 已评估 | {{ facts.counts.evaluated }} |
+| 可提交（A/B） | {{ facts.counts.submittable }} |
+| 已提交 | {{ facts.counts.submitted }} |
+| 点亮金字塔 | {{ facts.direction.pyramids_lit }} |
+
+## 4. 评估结果
+
+{% if facts.evaluations %}
+| Alpha | Tier | Quality | Sharpe | Fitness | Turnover | 表达式 |
+|---|---|---|---|---|---|---|
+{% for item in facts.evaluations[:20] %}
+| `{{ item.platform_alpha_id or item.alpha_id }}` | {{ item.tier }} | {{ "%.3f"|format(item.quality_score or 0) }} | {{ "%.2f"|format(item.sharpe or 0) }} | {{ "%.2f"|format(item.fitness or 0) }} | {{ "%.3f"|format(item.turnover or 0) }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 暂无评估。
+{% endif %}
+
+## 5. 提交记录
+
+{% if facts.submissions %}
+| Alpha | Tier | 状态 | 时间 | 表达式 |
+|---|---|---|---|---|
+{% for item in facts.submissions[:20] %}
+| `{{ item.platform_alpha_id }}` | {{ item.tier }} | {{ item.status }} | {{ item.submitted_at or item.created_at }} | `{{ item.expression }}` |
+{% endfor %}
+{% else %}
+- 暂无提交。
+{% endif %}
+
+## 6. 踩过的坑
+
+{% if facts.lessons %}
+{% for item in facts.lessons %}
+- **{{ item.category }} · {{ item.title }}**：{{ item.description }}{% if item.remediation %}（修复：{{ item.remediation }}）{% endif %}
+
+{% endfor %}
+{% else %}
+- 暂无记录。
+{% endif %}
+
+## 7. 亮点
+
+{% if facts.highlights %}
+{% for item in facts.highlights %}
+- **{{ item.category or "highlight" }} · {{ item.title }}**：{{ item.description }}
+{% endfor %}
+{% else %}
+- 暂无记录。
+{% endif %}
+
+## 8. 未来可以探索
+
+{% if facts.ideas %}
+{% for item in facts.ideas %}
+- {{ item.title }}：{{ item.description }}（优先级 {{ item.priority or "-" }}）
+{% endfor %}
+{% else %}
+- 暂无记录。
+{% endif %}
+
+## 9. 结论
+
+- 是否点亮金字塔：{{ "是" if facts.direction.pyramids_lit else "否" }}
+- 切换原因：{{ facts.direction.switch_reason or "未切换" }}

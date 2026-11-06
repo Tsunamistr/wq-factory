@@ -1,0 +1,15 @@
+[Unit]
+Description=WQ Alpha Factory health check and doctor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/workspace/worldquant/wq-factory
+Environment=HOME=/home/ubuntu
+Environment=PATH=/home/ubuntu/.opencode/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/workspace/worldquant/wq-factory/.venv/bin/wq health check --agent --fix
+Nice=10

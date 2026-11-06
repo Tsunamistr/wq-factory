@@ -1,0 +1,323 @@
+"""Continuous research producer: papers/docs/datasets -> candidate buffer."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from ..config import Config
+from ..db.candidates import add_candidates, count_new
+from ..expressions.templates import generate_expressions
+from ..logging import get_logger
+from ..notifications import alert
+from ..platform.settings import merge_settings
+from ..research.brief import run_brief
+from ..research.feedback import dataset_feedback
+from ..research.matrix import scan as scan_matrix
+from ..utils.time import utc_now_iso
+
+logger = get_logger("jobs.research_worker")
+
+
+class ResearchWorker:
+    def __init__(self, config: Config):
+        self.config = config
+        self._stop = threading.Event()
+        self._used_datasets: set[str] = set()
+        self.low_watermark = int(config.get("research.candidate_low_watermark", 40))
+        self.high_watermark = int(config.get("research.candidate_high_watermark", 160))
+        self.interval = int(config.get("research.producer_interval_seconds", 300))
+
+    def paused(self) -> bool:
+        return (self.config.data_dir / "PAUSED").exists()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def seed_templates(self, direction: dict[str, Any] | None) -> int:
+        expressions = generate_expressions(direction, limit=20)
+        if not expressions:
+            return 0
+        defaults = self.config.simulation_defaults
+        region = (direction or {}).get("region") or defaults.get("region", "USA")
+        delay = (direction or {}).get("delay") or defaults.get("delay", 1)
+        universe = (direction or {}).get("universe") or defaults.get("universe", "TOP3000")
+        items = []
+        # A small safety buffer only; the research producer is the main source.
+        for neutralization in ("NONE", "INDUSTRY", "SLOW_AND_FAST"):
+            for decay in (0, 4):
+                for expression in expressions:
+                    items.append(
+                        {
+                            "expression": expression,
+                            "settings": {
+                                "region": region,
+                                "delay": delay,
+                                "universe": universe,
+                                "neutralization": neutralization,
+                                "decay": decay,
+                                "truncation": defaults.get("truncation", 0.08),
+                                "pasteurization": defaults.get("pasteurization", "ON"),
+                                "unit_handling": defaults.get("unit_handling", "VERIFY"),
+                                "nan_handling": defaults.get("nan_handling", "OFF"),
+                                "language": defaults.get("language", "FASTEXPR"),
+                                "visualization": defaults.get("visualization", False),
+                                "test_period": defaults.get("test_period", "P0Y0M"),
+                                "max_trade": defaults.get("max_trade", "OFF"),
+                            },
+                        }
+                    )
+        return add_candidates(
+            self.config,
+            items,
+            source="template",
+            direction_id=(direction or {}).get("id"),
+            region=region,
+            delay=delay,
+            universe=universe,
+            priority=300,
+        )
+
+    def _fallback_from_fields(
+        self,
+        row: dict[str, Any],
+        result: dict[str, Any],
+        direction: dict[str, Any] | None,
+    ) -> int:
+        context = result.get("context") or {}
+        fields = context.get("fields") or []
+        if not fields:
+            return 0
+        defaults = self.config.simulation_defaults
+        settings = merge_settings(
+            self.config,
+            {
+                "region": row["region"],
+                "delay": row["delay"],
+                "universe": row["universe"],
+                "neutralization": str(self.config.get("research.brief_neutralization", "SLOW_AND_FAST")),
+                "decay": 0,
+                "truncation": defaults.get("truncation", 0.08),
+            },
+        )
+        items = []
+        for field in fields[:5]:
+            field_id = field.get("id")
+            if not field_id:
+                continue
+            for expression in (
+                f"rank(ts_zscore({field_id}, 20))",
+                f"rank({field_id})",
+                f"group_rank(ts_zscore({field_id}, 60), sector)",
+            ):
+                items.append({"expression": expression, "settings": settings, "hypothesis": field.get("description")})
+        return add_candidates(
+            self.config,
+            items,
+            source="field_fallback",
+            direction_id=(direction or {}).get("id"),
+            dataset_id=row["dataset_id"],
+            dataset_ids=[row["dataset_id"]],
+            region=row["region"],
+            delay=row["delay"],
+            universe=row["universe"],
+            priority=120,
+        )
+
+    def _fallback_templates(self, direction: dict[str, Any] | None) -> int:
+        expressions = generate_expressions(direction, limit=8)
+        if not expressions:
+            return 0
+        defaults = self.config.simulation_defaults
+        items = [
+            {
+                "expression": expression,
+                "settings": {
+                    "region": (direction or {}).get("region") or defaults.get("region", "USA"),
+                    "delay": (direction or {}).get("delay") or defaults.get("delay", 1),
+                    "universe": (direction or {}).get("universe") or defaults.get("universe", "TOP3000"),
+                    "neutralization": "NONE",
+                    "decay": 0,
+                    "truncation": defaults.get("truncation", 0.08),
+                    "pasteurization": defaults.get("pasteurization", "ON"),
+                    "unit_handling": defaults.get("unit_handling", "VERIFY"),
+                    "nan_handling": defaults.get("nan_handling", "OFF"),
+                    "language": defaults.get("language", "FASTEXPR"),
+                    "visualization": defaults.get("visualization", False),
+                    "test_period": defaults.get("test_period", "P0Y0M"),
+                    "max_trade": defaults.get("max_trade", "OFF"),
+                },
+            }
+            for expression in expressions
+        ]
+        added = add_candidates(
+            self.config,
+            items,
+            source="template",
+            direction_id=(direction or {}).get("id"),
+            region=(direction or {}).get("region"),
+            delay=(direction or {}).get("delay"),
+            universe=(direction or {}).get("universe"),
+            priority=300,
+        )
+        return added
+
+    def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.paused():
+            return {"paused": True, "added": 0}
+        current = count_new(self.config)
+        if current == 0:
+            seeded = self.seed_templates(direction)
+            if seeded:
+                logger.info("Seeded %s template candidates", seeded)
+            current = count_new(self.config)
+        if current >= self.high_watermark:
+            return {"skipped": "buffer_full", "new": current, "added": 0}
+
+        regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
+        rows = scan_matrix(
+            self.config,
+            regions=regions,
+            max_pairs=int(self.config.get("research.brief_max_pairs", 3)),
+            min_coverage=0.6,
+            limit=8,
+        )
+        scored_rows = []
+        for row in rows:
+            feedback = dataset_feedback(self.config, row["dataset_id"])
+            metrics = feedback.get("metrics") or {}
+            evaluated = int(metrics.get("evaluated") or 0)
+            avg_sharpe = float(metrics.get("avg_sharpe") or 0.0)
+            avg_turnover = float(metrics.get("avg_turnover") or 0.0)
+            if evaluated >= 5 and (avg_sharpe < 0.2 or avg_turnover > 0.8):
+                logger.info(
+                    "Skipping dataset %s: evaluated=%s avg_sharpe=%.2f avg_turnover=%.2f",
+                    row["dataset_id"],
+                    evaluated,
+                    avg_sharpe,
+                    avg_turnover,
+                )
+                continue
+            row = dict(row)
+            row["_feedback_score"] = avg_sharpe
+            scored_rows.append(row)
+        scored_rows.sort(key=lambda item: item.get("score", 0) + 0.1 * item.get("_feedback_score", 0), reverse=True)
+        candidates = [row for row in scored_rows if row["dataset_id"] not in self._used_datasets]
+        if not candidates:
+            candidates = scored_rows
+            self._used_datasets.clear()
+        if not candidates:
+            added = self._fallback_templates(direction)
+            return {"added": added, "source": "template", "reason": "no_matrix_rows"}
+
+        row = candidates[0]
+        self._used_datasets.add(row["dataset_id"])
+        dataset_ids = [row["dataset_id"]]
+        if bool(self.config.get("research.multi_dataset_enabled", True)):
+            secondary = next(
+                (item for item in candidates[1:] if item["dataset_id"] != row["dataset_id"]),
+                None,
+            )
+            if secondary:
+                dataset_ids.append(secondary["dataset_id"])
+        try:
+            result = run_brief(
+                self.config,
+                dataset_id=row["dataset_id"],
+                dataset_ids=dataset_ids,
+                region=row["region"],
+                delay=row["delay"],
+                universe=row["universe"],
+                query=row["name"],
+                max_fields=int(self.config.get("research.brief_max_fields", 20)),
+                max_papers=int(self.config.get("research.brief_max_papers", 3)),
+                agents=True,
+                save=True,
+                submit=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Research brief failed")
+            alert(self.config, "ERROR", "research_brief_failed", str(exc))
+            result = {}
+
+        engineer = result.get("engineer") or {}
+        variants = engineer.get("variants") or []
+        items: list[dict[str, Any]] = []
+        defaults = self.config.simulation_defaults
+        for variant in variants:
+            expression = variant.get("expression")
+            if not expression:
+                continue
+            overrides = variant.get("settings_overrides") or {}
+            settings = merge_settings(
+                self.config,
+                {
+                    "region": row["region"],
+                    "delay": row["delay"],
+                    "universe": row["universe"],
+                    "neutralization": str(self.config.get("research.brief_neutralization", "SLOW_AND_FAST")),
+                    "decay": 0,
+                    "truncation": defaults.get("truncation", 0.08),
+                    **overrides,
+                },
+            )
+            items.append(
+                {
+                    "expression": expression,
+                    "settings": settings,
+                    "hypothesis": variant.get("rationale"),
+                }
+            )
+
+        added = add_candidates(
+            self.config,
+            items,
+            source="brief",
+            direction_id=(direction or {}).get("id"),
+            dataset_id=row["dataset_id"],
+            dataset_ids=dataset_ids,
+            region=row["region"],
+            delay=row["delay"],
+            universe=row["universe"],
+            priority=50,
+        )
+        if added == 0:
+            added = self._fallback_from_fields(row, result, direction)
+        if added == 0:
+            added = self._fallback_templates(direction)
+        logger.info(
+            "Research producer: %s %s D%s %s -> %s candidates",
+            row["dataset_id"],
+            row["region"],
+            row["delay"],
+            row["universe"],
+            added,
+        )
+        return {
+            "added": added,
+            "dataset_id": row["dataset_id"],
+            "region": row["region"],
+            "delay": row["delay"],
+            "universe": row["universe"],
+            "variants": len(variants),
+            "new_buffer": count_new(self.config),
+        }
+
+    def run_forever(self) -> None:
+        logger.info("Research producer started")
+        try:
+            if count_new(self.config) == 0:
+                seeded = self.seed_templates(None)
+                logger.info("Research producer seeded %s template candidates", seeded)
+        except Exception:  # noqa: BLE001
+            logger.exception("Template seeding failed")
+        while not self._stop.is_set():
+            try:
+                result = self.run_once()
+                logger.info("Research producer result: %s", result)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Research producer failed")
+                alert(self.config, "ERROR", "research_producer_failed", str(exc))
+            self._stop.wait(self.interval)
+        logger.info("Research producer stopped")
