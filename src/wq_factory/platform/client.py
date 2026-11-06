@@ -33,6 +33,27 @@ def _wait_correlation_slot(rate_per_minute: float) -> None:
         _last_correlation_request = time.time()
 
 
+_check_lock = threading.Lock()
+_last_check_request = 0.0
+
+
+def _wait_check_slot(rate_per_minute: float) -> None:
+    """Global token spacing for the /check endpoint.
+
+    Both the regular CheckWorker and the SuperAlpha check threads share this
+    limiter, so the platform never sees more than the configured check rate.
+    """
+    global _last_check_request
+    rate = max(1.0, float(rate_per_minute))
+    interval = 60.0 / rate
+    with _check_lock:
+        now = time.time()
+        wait = _last_check_request + interval - now
+        if wait > 0:
+            time.sleep(wait)
+        _last_check_request = time.time()
+
+
 class PlatformError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, body: str | None = None, url: str | None = None):
         self.status = status
@@ -65,11 +86,13 @@ class PlatformClient:
         timeout: float = 30.0,
         max_retries: int = 5,
         correlation_rate_per_minute: float = 30.0,
+        check_rate_per_minute: float = 20.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
         self.correlation_rate_per_minute = correlation_rate_per_minute
+        self.check_rate_per_minute = check_rate_per_minute
         self.auth = Authenticator(self.base_url, credentials, timeout=timeout)
         self.last_quota: dict[str, Any] | None = None
 
@@ -82,6 +105,7 @@ class PlatformClient:
             timeout=float(config.get("platform.timeout_seconds", 30)),
             max_retries=int(config.get("platform.max_retries", 5)),
             correlation_rate_per_minute=float(config.get("platform.correlation_rate_per_minute", 30)),
+            check_rate_per_minute=float(config.get("platform.check_rate_per_minute", 20)),
         )
 
     def _url(self, path: str) -> str:
@@ -267,9 +291,11 @@ class PlatformClient:
 
     def get_alpha_check(self, alpha_id: str) -> dict[str, Any]:
         self.ensure_authenticated()
+        _wait_check_slot(self.check_rate_per_minute)
         return self.get_json(f"/alphas/{alpha_id}/check")
 
     def get_alpha_check_once(self, alpha_id: str) -> dict[str, Any] | None:
+        _wait_check_slot(self.check_rate_per_minute)
         return self._get_once(f"/alphas/{alpha_id}/check")
 
     def get_correlation(self, alpha_id: str, kind: str, *, poll_seconds: float = 5.0, max_wait: float = 90.0) -> dict[str, Any]:

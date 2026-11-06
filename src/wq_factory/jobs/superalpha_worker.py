@@ -21,12 +21,13 @@ from ..jobs.queue import (
 from ..logging import get_logger
 from ..research.superalpha import record_superalpha, simulate_superalpha, sync_platform_alphas
 from ..research.superalpha_flow import (
+    daily_submission_count,
     enqueue_variants,
     evaluate_superalpha,
-    generate_variants,
     monitor_superalphas,
     submit_superalpha,
 )
+from ..research.superalpha_research import generate_research_variants
 from ..utils.json import dumps, loads
 from ..utils.time import parse_iso, utc_now, utc_now_iso
 
@@ -81,6 +82,27 @@ class SuperAlphaWorker:
         ):
             self.queue.enqueue(JOB_SUPER_MONITOR, {}, priority=20)
             logger.info("Enqueued SUPER_MONITOR")
+        # Retry a READY candidate when the platform daily quota is available.
+        daily_max = int(self.config.get("superalpha.daily_max", 1))
+        if daily_submission_count(self.config) < daily_max and not self._has_active(JOB_SUPER_SUBMIT):
+            last_submit = parse_iso(self._last_job_at(JOB_SUPER_SUBMIT))
+            if last_submit is None or (now - last_submit).total_seconds() >= 3600:
+                from ..db.connection import connection
+
+                with connection(self.config) as conn:
+                    row = conn.execute(
+                        "SELECT alpha_id FROM superalpha_variants "
+                        "WHERE status = 'READY' AND alpha_id IS NOT NULL "
+                        "ORDER BY score DESC LIMIT 1"
+                    ).fetchone()
+                if row and row["alpha_id"]:
+                    self.queue.enqueue(
+                        JOB_SUPER_SUBMIT,
+                        {"alpha_id": row["alpha_id"]},
+                        priority=15,
+                        idempotency_key=f"super-submit:{row['alpha_id']}:{utc_now_iso()[:10]}",
+                    )
+                    logger.info("Enqueued SUPER_SUBMIT for READY %s", row["alpha_id"])
 
     # --- control jobs -------------------------------------------------------
 
@@ -93,7 +115,7 @@ class SuperAlphaWorker:
                 self.queue.mark_succeeded(job["id"], {"synced": count})
                 logger.info("SuperAlpha sync complete: %s alphas", count)
             elif job_type == JOB_SUPER_PLAN:
-                variants = generate_variants(self.config)
+                variants = generate_research_variants(self.config)
                 limit = int(self.config.get("superalpha.max_variants_per_plan", 6))
                 enqueued = enqueue_variants(self.config, variants, limit=limit)
                 self.queue.mark_succeeded(
@@ -104,10 +126,24 @@ class SuperAlphaWorker:
                 payload = loads(job.get("payload_json"), {}) or {}
                 result = evaluate_superalpha(self.config, str(payload["alpha_id"]))
                 if result.get("status") == "pending":
-                    next_poll = time.strftime(
-                        "%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 60)
-                    )
-                    self.queue.mark_waiting(job["id"], next_poll, detail=result)
+                    created = parse_iso(job.get("created_at"))
+                    timeout = float(self.config.get("superalpha.check_timeout_seconds", 3600))
+                    if created and (utc_now() - created).total_seconds() > timeout:
+                        with transaction(self.config) as conn:
+                            conn.execute(
+                                "UPDATE superalpha_variants SET status = 'REJECTED', "
+                                "reason = 'check pending timeout', updated_at = ? "
+                                "WHERE alpha_id = ?",
+                                (utc_now_iso(), payload.get("alpha_id")),
+                            )
+                        self.queue.mark_failed(
+                            job["id"], "check pending timeout", retry=False
+                        )
+                    else:
+                        next_poll = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 60)
+                        )
+                        self.queue.mark_waiting(job["id"], next_poll, detail=result)
                 else:
                     self.queue.mark_succeeded(job["id"], result)
             elif job_type == JOB_SUPER_SUBMIT:
@@ -151,10 +187,21 @@ class SuperAlphaWorker:
                     (alpha_id, utc_now_iso(), variant_id),
                 )
             record_superalpha(self.config, details)
+            metrics = details.get("is") or {}
+            sharpe = float(metrics.get("sharpe") or 0.0)
+            fitness = float(metrics.get("fitness") or 0.0)
+            pre_score = 0.6 * max(0.0, min(1.0, sharpe / 3.0)) + 0.4 * max(
+                0.0, min(1.0, fitness / 2.0)
+            )
+            with transaction(self.config) as conn:
+                conn.execute(
+                    "UPDATE superalpha_variants SET score = ?, updated_at = ? WHERE id = ?",
+                    (pre_score, utc_now_iso(), variant_id),
+                )
             self.queue.enqueue(
                 JOB_SUPER_CHECK,
                 {"alpha_id": alpha_id, "variant_id": variant_id},
-                priority=40,
+                priority=max(1, min(100, int(round(100 - pre_score * 95)))),
             )
             self.queue.mark_succeeded(job["id"], {"alpha_id": alpha_id})
             logger.info("SuperAlpha simulation complete: %s", alpha_id)
@@ -167,6 +214,19 @@ class SuperAlphaWorker:
                     (str(exc)[:500], utc_now_iso(), variant_id),
                 )
             self.queue.mark_failed(job["id"], str(exc), retry=False)
+
+    def _check_loop(self) -> None:
+        while not self._stop.is_set():
+            job = self.queue.claim_next([JOB_SUPER_CHECK]) or self.queue.claim_next_waiting(
+                [JOB_SUPER_CHECK]
+            )
+            if job is None:
+                time.sleep(2)
+                continue
+            self._process_control(job)
+            interval = float(self.config.get("superalpha.check_interval_seconds", 10))
+            if interval > 0:
+                time.sleep(interval)
 
     def _simulate_loop(self) -> None:
         while not self._stop.is_set():
@@ -181,24 +241,21 @@ class SuperAlphaWorker:
     def run_forever(self) -> None:
         logger.info("Starting SuperAlpha worker (concurrency=%s)", self.concurrency)
         self._maybe_enqueue_periodic()
-        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+        check_concurrency = int(self.config.get("superalpha.check_concurrency", 2))
+        with ThreadPoolExecutor(max_workers=self.concurrency + check_concurrency) as pool:
             for _ in range(self.concurrency):
                 pool.submit(self._simulate_loop)
+            for _ in range(check_concurrency):
+                pool.submit(self._check_loop)
             while not self._stop.is_set():
                 job = self.queue.claim_next(
                     [
                         JOB_SUPER_SYNC,
                         JOB_SUPER_PLAN,
-                        JOB_SUPER_CHECK,
                         JOB_SUPER_SUBMIT,
                         JOB_SUPER_MONITOR,
                     ]
-                ) or self.queue.claim_next_waiting(
-                    [
-                        JOB_SUPER_CHECK,
-                        JOB_SUPER_SUBMIT,
-                    ]
-                )
+                ) or self.queue.claim_next_waiting([JOB_SUPER_SUBMIT])
                 if job is None:
                     self._maybe_enqueue_periodic()
                     time.sleep(3)

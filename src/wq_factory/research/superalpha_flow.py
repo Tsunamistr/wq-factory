@@ -160,8 +160,9 @@ def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int 
                 """
                 INSERT INTO superalpha_variants(
                     id, hash, region, delay, universe, selection, combo,
-                    settings_json, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)
+                    settings_json, status, rationale, expected, source,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?)
                 """,
                 (
                     variant["id"],
@@ -172,6 +173,9 @@ def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int 
                     variant["selection"],
                     variant["combo"],
                     dumps(variant["settings"]),
+                    variant.get("rationale"),
+                    variant.get("expected"),
+                    variant.get("source", "grid"),
                     now,
                     now,
                 ),
@@ -230,6 +234,8 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
 
     client = PlatformClient.from_config(config)
     client.ensure_authenticated()
+    details = client.get_alpha(alpha_id)
+    _ensure_descriptions(client, alpha_id, details)
     response = client.auth.session.get(client._url(f"/alphas/{alpha_id}/check"), timeout=30)
     if response.status_code != 200 or not response.text.strip() or response.headers.get("Retry-After"):
         return {"status": "pending", "alpha_id": alpha_id}
@@ -239,10 +245,6 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
         for check in checks
         if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
     ]
-    if hard:
-        reason = "hard check failure: " + ", ".join(str(check.get("name")) for check in hard)
-        _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
-        return {"status": "rejected", "alpha_id": alpha_id, "reason": reason}
     pending = [
         check
         for check in checks
@@ -254,6 +256,29 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             "alpha_id": alpha_id,
             "pending": [str(check.get("name")) for check in pending],
         }
+    quota_only = hard and all(
+        str(check.get("name")) in {
+            "SUPER_SUBMISSION",
+            "COMBO_DESCRIPTION_LENGTH",
+            "SELECTION_DESCRIPTION_LENGTH",
+        }
+        for check in hard
+    )
+    if quota_only:
+        details = client.get_alpha(alpha_id)
+        score = score_superalpha(details)
+        _set_variant_status(
+            config,
+            alpha_id,
+            "READY",
+            score=score,
+            reason="waiting for platform SuperAlpha daily quota",
+        )
+        return {"status": "ready_waiting_quota", "alpha_id": alpha_id, "score": score}
+    if hard:
+        reason = "hard check failure: " + ", ".join(str(check.get("name")) for check in hard)
+        _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+        return {"status": "rejected", "alpha_id": alpha_id, "reason": reason}
 
     details = client.get_alpha(alpha_id)
     record_superalpha(config, details)
@@ -263,13 +288,23 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
         JobQueue(config).enqueue(
             JOB_SUPER_SUBMIT,
             {"alpha_id": alpha_id, "score": score},
-            idempotency_key=f"super-submit:{alpha_id}",
+            idempotency_key=f"super-submit:{alpha_id}:{platform_day(config)}",
         )
     return {"status": "ready", "alpha_id": alpha_id, "score": score}
 
 
+def platform_day(config: Config) -> str:
+    from zoneinfo import ZoneInfo
+
+    platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
+    return datetime.now(platform_tz).strftime("%Y-%m-%d")
+
+
 def daily_submission_count(config: Config) -> int:
-    today = date_local()
+    from zoneinfo import ZoneInfo
+
+    platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
+    today = platform_day(config)
     with connection(config) as conn:
         rows = conn.execute(
             "SELECT submitted_at FROM superalphas WHERE submitted_at IS NOT NULL"
@@ -277,7 +312,7 @@ def daily_submission_count(config: Config) -> int:
     count = 0
     for row in rows:
         parsed = parse_iso(row["submitted_at"])
-        if parsed is not None and parsed.astimezone().strftime("%Y-%m-%d") == today:
+        if parsed is not None and parsed.astimezone(platform_tz).strftime("%Y-%m-%d") == today:
             count += 1
     return count
 
@@ -333,6 +368,20 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     if str(details.get("status") or "").upper() != "UNSUBMITTED":
         return {"status": "skipped", "reason": f"status is {details.get('status')}"}
     _ensure_descriptions(client, alpha_id, details)
+    check_response = client.auth.session.get(
+        client._url(f"/alphas/{alpha_id}/check"), timeout=30
+    )
+    if check_response.status_code == 200 and check_response.text.strip():
+        checks = (check_response.json().get("is") or {}).get("checks") or []
+        for check in checks:
+            result = str(check.get("result") or "").upper()
+            name = str(check.get("name"))
+            if name == "SUPER_SUBMISSION" and result != "PASS":
+                return {"status": "skipped", "reason": "platform SuperAlpha daily quota not available"}
+            if result in {"FAIL", "ERROR"}:
+                return {"status": "skipped", "reason": f"check {name} is {result}"}
+            if result == "PENDING":
+                return {"status": "skipped", "reason": f"check {name} is pending"}
     response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
     if not (200 <= response.status_code < 300):
         return {"status": "rejected", "http": response.status_code, "body": response.text[:500]}

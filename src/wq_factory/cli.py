@@ -894,6 +894,22 @@ def cmd_superalpha_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_superalpha_ready(args: argparse.Namespace) -> int:
+    config = _config()
+    with connection(config) as conn:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT id, alpha_id, region, delay, universe, selection, combo, score, "
+                "reason, rationale, expected FROM superalpha_variants "
+                "WHERE status = 'READY' ORDER BY score DESC LIMIT ?",
+                (args.limit,),
+            ).fetchall()
+        ]
+    print(dumps(rows))
+    return 0
+
+
 def cmd_superalpha_status(args: argparse.Namespace) -> int:
     config = _config()
     with connection(config) as conn:
@@ -1288,6 +1304,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sa_plan.set_defaults(func=cmd_superalpha_plan)
     p_sa_status = superalpha_sub.add_parser("status", help="Show SuperAlpha workflow status")
     p_sa_status.set_defaults(func=cmd_superalpha_status)
+    p_sa_ready = superalpha_sub.add_parser("ready", help="List check-passed SuperAlpha candidates")
+    p_sa_ready.add_argument("--limit", type=int, default=20)
+    p_sa_ready.set_defaults(func=cmd_superalpha_ready)
     p_sa_run = superalpha_sub.add_parser("run", help="Run a SuperAlpha simulation")
     p_sa_run.add_argument("--selection", default="own && (turnover < 0.3) && (operator_count < 10)")
     p_sa_run.add_argument("--combo", default="combo_a(alpha)")

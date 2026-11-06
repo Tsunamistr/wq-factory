@@ -13,6 +13,7 @@ platform:
   timeout_seconds: 30
   max_retries: 5
   correlation_rate_per_minute: 20
+  check_rate_per_minute: 20
   user_agent: wq-factory/0.1
 
 credentials:
@@ -63,7 +64,7 @@ submission:
 checks:
   pending_timeout_seconds: 3600
   poll_seconds: 60
-  concurrency: 2
+  concurrency: 1
   prefilter_enabled: true
   prefilter_use_is_checks: true
   prefilter_min_sharpe: 1.0
@@ -138,6 +139,10 @@ superalpha:
   monitor_interval_hours: 6
   plan_interval_hours: 6
   max_variants_per_plan: 6
+  researcher_enabled: true
+  check_concurrency: 1
+  check_interval_seconds: 10
+  check_timeout_seconds: 3600
   max_pending: 9
   simulation_timeout_seconds: 900
   min_is_sharpe: 1.8

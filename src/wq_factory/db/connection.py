@@ -72,6 +72,13 @@ def _apply_light_migrations(conn: sqlite3.Connection) -> None:
     if super_columns and "submitted_at" not in super_columns:
         conn.execute("ALTER TABLE superalphas ADD COLUMN submitted_at TEXT")
 
+    variant_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(superalpha_variants)").fetchall()
+    }
+    for column in ("rationale", "expected", "source"):
+        if variant_columns and column not in variant_columns:
+            conn.execute(f"ALTER TABLE superalpha_variants ADD COLUMN {column} TEXT")
+
     idea_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ideas)").fetchall()}
     for column in ("candidate_id", "alpha_id", "outcome", "sources_json"):
         if column not in idea_columns:

@@ -107,6 +107,9 @@ def build_specs(operators: list[dict[str, Any]]) -> dict[str, OperatorSpec]:
     specs: dict[str, OperatorSpec] = {}
     for item in operators:
         definition = str(item.get("definition") or "")
+        if definition.strip() == "in":
+            specs["in"] = OperatorSpec("in", 2, 2)
+            continue
         spec = parse_definition(definition)
         if spec is None:
             continue

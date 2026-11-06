@@ -82,6 +82,7 @@ class Scheduler:
         self.state_path = config.data_dir / "scheduler_state.json"
         self.pause_path = config.data_dir / "PAUSED"
         self._stop = threading.Event()
+        self._workers: list[Any] = []
         self._state = self._load_state()
         self._operator_specs = None
 
@@ -114,6 +115,11 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        for worker in self._workers:
+            try:
+                worker.stop()
+            except Exception:  # noqa: BLE001
+                logger.debug("Worker stop failed", exc_info=True)
 
     # --- direction ----------------------------------------------------------
 
@@ -835,6 +841,7 @@ class Scheduler:
             ]
             if bool(self.config.get("superalpha.enabled", True)):
                 workers.append(("superalpha", SuperAlphaWorker(self.config)))
+            self._workers = [worker for _, worker in workers]
             for name, worker in workers:
                 thread = threading.Thread(target=worker.run_forever, name=f"wq-{name}", daemon=True)
                 thread.start()
@@ -851,6 +858,9 @@ class Scheduler:
                 logger.exception("Scheduler tick failed")
                 alert(self.config, "ERROR", "scheduler_tick_failed", str(exc))
             self._stop.wait(tick_seconds)
+        self.stop()
+        for thread in threads:
+            thread.join(timeout=10)
         try:
             lock_path.unlink(missing_ok=True)
         except OSError:

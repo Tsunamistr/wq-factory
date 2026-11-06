@@ -340,6 +340,9 @@ CREATE TABLE IF NOT EXISTS superalpha_variants (
   alpha_id        TEXT,
   score           REAL,
   reason          TEXT,
+  rationale       TEXT,
+  expected        TEXT,
+  source          TEXT,
   created_at      TEXT,
   updated_at      TEXT
 );

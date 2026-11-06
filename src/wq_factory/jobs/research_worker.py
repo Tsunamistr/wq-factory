@@ -193,7 +193,11 @@ class ResearchWorker:
             evaluated = int(metrics.get("evaluated") or 0)
             avg_sharpe = float(metrics.get("avg_sharpe") or 0.0)
             avg_turnover = float(metrics.get("avg_turnover") or 0.0)
-            if evaluated >= 5 and (avg_sharpe < 0.2 or avg_turnover > 0.8):
+            if (
+                str(row["dataset_id"]) not in allowlist
+                and evaluated >= 5
+                and (avg_sharpe < 0.2 or avg_turnover > 0.8)
+            ):
                 logger.info(
                     "Skipping dataset %s: evaluated=%s avg_sharpe=%.2f avg_turnover=%.2f",
                     row["dataset_id"],
