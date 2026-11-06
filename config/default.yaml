@@ -57,12 +57,13 @@ submission:
   cutoff_lead_seconds: 3600
   cutoff_time: "20:00"   # fallback only when no quota snapshot exists
   tier_b_max_per_day: 1
+  family_dedup: true
   correlation_threshold: 0.7
 
 checks:
-  pending_timeout_seconds: 1800
+  pending_timeout_seconds: 3600
   poll_seconds: 60
-  concurrency: 1
+  concurrency: 2
   prefilter_enabled: true
   prefilter_use_is_checks: true
   prefilter_min_sharpe: 1.0
@@ -108,7 +109,7 @@ research:
   brief_max_pairs: 3
   brief_max_fields: 20
   brief_all_fields_limit: 120
-  brief_max_papers: 3
+  brief_max_papers: 5
   multi_dataset_enabled: true
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
@@ -116,6 +117,16 @@ research:
   candidate_low_watermark: 20
   candidate_high_watermark: 80
   candidate_requeue_minutes: 60
+  # Manual focus list. When non-empty, only these datasets are considered by
+  # the research producer. Used to steer away from families that overlap with
+  # historical Power Pool alphas.
+  dataset_allowlist:
+    - sentiment23
+    - news_sentiment_dl
+    - pattern_scores
+    - predictive_starmine
+    - model264
+    - chart_return_model
 
 reporting:
   daily_time: "13:05"

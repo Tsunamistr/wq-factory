@@ -20,7 +20,7 @@ from ..logging import get_logger
 from ..platform.client import PlatformClient
 from ..policies.direction import get_active_direction
 from ..utils.json import dumps
-from .arxiv import search_arxiv
+from .papers import promote_papers_to_ideas, search_papers
 from .docs import search_documents
 from .feedback import dataset_feedback
 from .fields import scan_fields
@@ -92,10 +92,16 @@ def build_context(
     fields = all_fields[:max_fields]
     search_text = query or (dataset or {}).get("name") or dataset_id
     docs = search_documents(config, search_text, limit=5)
+    category = str((dataset or {}).get("category") or "")
+    subcategory = str((dataset or {}).get("subcategory") or "")
+    field_hint = " ".join(
+        str(field.get("description") or "")[:80] for field in fields[:2]
+    )
+    paper_query = " ".join(part for part in (search_text, category, subcategory, field_hint) if part)
     try:
-        papers = search_arxiv(search_text, max_results=max_papers)
+        papers = search_papers(config, paper_query, max_results=max_papers)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("arXiv search failed: %s", exc)
+        logger.warning("Paper search failed: %s", exc)
         papers = []
     try:
         forum_posts = search_forum(config, search_text, max_results=5)
@@ -265,6 +271,15 @@ def _save_brief(
     universe: str,
 ) -> list[str]:
     idea_ids: list[str] = []
+    context = result.get("context") or {}
+    sources = {
+        "dataset_id": dataset_id,
+        "docs": [str(item.get("title") or item.get("id")) for item in (context.get("platform_docs") or [])],
+        "papers": [str(item.get("title") or item.get("id")) for item in (context.get("papers") or [])],
+        "forum": [str(item.get("title") or item.get("id")) for item in (context.get("forum_posts") or [])],
+        "field_count": len(context.get("fields") or []),
+        "evaluated": ((context.get("feedback") or {}).get("metrics") or {}).get("evaluated"),
+    }
     scout = result.get("scout") or {}
     for direction in scout.get("directions") or []:
         title = str(direction.get("thesis") or direction.get("dataset_family") or "direction")[:200]
@@ -278,6 +293,7 @@ def _save_brief(
                 rationale="Scout direction from platform docs, dataset metadata and papers.",
                 priority=int(direction.get("priority") or 20),
                 evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+                sources=sources,
             )
         )
     hypotheses = (result.get("hypotheses") or {}).get("hypotheses") or []
@@ -293,6 +309,7 @@ def _save_brief(
                 rationale="Hypothesis generated from grounded research context.",
                 priority=30,
                 evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+                sources=sources,
             )
         )
     engineer = result.get("engineer") or {}
@@ -310,6 +327,17 @@ def _save_brief(
                 rationale="Engineer expression generated from a grounded hypothesis.",
                 priority=40,
                 evidence={"dataset_id": dataset_id, "region": region, "delay": delay, "universe": universe},
+                sources=sources,
             )
         )
+    promote_papers_to_ideas(
+        config,
+        context.get("papers") or [],
+        dataset_id=dataset_id,
+        region=region,
+        delay=delay,
+        universe=universe,
+        limit=3,
+        query=str((context.get("dataset") or {}).get("name") or ""),
+    )
     return idea_ids

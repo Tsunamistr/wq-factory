@@ -68,6 +68,11 @@ def _apply_light_migrations(conn: sqlite3.Connection) -> None:
     if "dataset_ids" not in candidate_columns:
         conn.execute("ALTER TABLE expression_candidates ADD COLUMN dataset_ids TEXT")
 
+    idea_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ideas)").fetchall()}
+    for column in ("candidate_id", "alpha_id", "outcome", "sources_json"):
+        if column not in idea_columns:
+            conn.execute(f"ALTER TABLE ideas ADD COLUMN {column} TEXT")
+
 
 def init_db(config: Config) -> None:
     config.ensure_dirs()

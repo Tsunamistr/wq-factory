@@ -25,8 +25,20 @@ POWER_POOL_EXEMPT_CHECKS = {
     "IS_LADDER",
 }
 
-GROUP_FIELDS = {
-    "market",
+# Power Pool requires a "risk handled" neutralization in USA/EUR/ASI/GLB/CHN.
+# The platform groups SLOW / FAST / SLOW_AND_FAST (and their variants) as
+# risk-handled; MARKET / INDUSTRY / SUBINDUSTRY are plain group neutralizations.
+RISK_HANDLED_NEUTRALIZATIONS = {
+    "SLOW",
+    "FAST",
+    "SLOW_AND_FAST",
+    "CROWDING",
+    "REVERSION_AND_MOMENTUM",
+    "STATISTICAL",
+}
+RISK_HANDLED_REGIONS = {"USA", "EUR", "ASI", "GLB", "CHN"}
+
+GROUP_FIELDS = {    "market",
     "sector",
     "industry",
     "subindustry",
@@ -101,7 +113,13 @@ def power_pool_eligibility(
         self_max = float(self_max) if self_max is not None else None
     except (TypeError, ValueError):
         self_max = None
-    risk_neutralized = is_metrics.get("riskNeutralized")
+    settings = alpha_details.get("settings") or {}
+    region = str(settings.get("region") or "").upper()
+    try:
+        delay = int(settings.get("delay") or 0)
+    except (TypeError, ValueError):
+        delay = 0
+    neutralization = str(settings.get("neutralization") or "").upper()
     sub_universe = _check_result(checks, "LOW_SUB_UNIVERSE_SHARPE")
 
     if sharpe < 1.0:
@@ -114,8 +132,12 @@ def power_pool_eligibility(
         reasons.append(f"turnover {turnover:.3f} outside [0.01, 0.70]")
     if sub_universe not in {"PASS", "WARNING"}:
         reasons.append(f"sub-universe check is {sub_universe or 'missing'}")
-    if risk_neutralized is None:
-        reasons.append("risk-neutralized performance is missing")
+    if (
+        region in RISK_HANDLED_REGIONS
+        and delay in {0, 1}
+        and neutralization not in RISK_HANDLED_NEUTRALIZATIONS
+    ):
+        reasons.append(f"neutralization {neutralization or 'missing'} is not risk-handled")
     if self_max is not None and self_max > 0.5:
         reasons.append(f"self correlation {self_max:.3f} > 0.5")
     # The description is intentionally NOT an eligibility blocker here.
@@ -139,21 +161,85 @@ def description_template(
     evaluation: dict[str, Any] | None = None,
     alpha_details: dict[str, Any] | None = None,
     operator_names: set[str] | None = None,
+    hypothesis: str | None = None,
+    field_descriptions: dict[str, str] | None = None,
+    operator_definitions: dict[str, str] | None = None,
+    force: bool = False,
 ) -> str:
     existing = str(((alpha_details or {}).get("regular") or {}).get("description") or "")
-    if len(existing) >= 100 and "idea" in existing.lower() and "rationale" in existing.lower():
+    if not force and existing and not validate_power_pool_description(existing):
         return existing
 
     fields = sorted(expression_fields(expression, operator_names or set()))
-    reason = (evaluation or {}).get("reason") or "cross-sectional signal from a single dataset"
-    operators = ", ".join(sorted(identifiers(expression) & (operator_names or set()))) or "standard FASTEXPR operators"
+    idea = (hypothesis or "").strip()
+    if idea:
+        idea = idea.split("\n")[0].strip()
+        if len(idea) > 220:
+            idea = idea[:220].rsplit(" ", 1)[0] + "."
+    else:
+        field_list = ", ".join(fields) or "the selected signals"
+        idea = (
+            f"The alpha tests whether favorable relative levels of the selected signals "
+            f"({field_list}) predict outperformance, comparing each instrument with its own "
+            f"history through time-series normalization."
+        )
+
+    def clean(value: str) -> str:
+        return (value or "").strip().rstrip(".")
+
+    def first_sentence(value: str, limit: int) -> str:
+        text = clean(value)
+        for separator in (". ", "; "):
+            index = text.find(separator)
+            if 0 < index <= limit:
+                return text[:index]
+        if len(text) > limit:
+            return text[:limit].rsplit(" ", 1)[0].rstrip(",;") + "..."
+        return text
+
+    def part(name: str, detail: str, limit: int) -> str:
+        text = first_sentence(detail, limit)
+        if not text.endswith((".", "...", "!", "?")):
+            text += "."
+        return f"{name}: {text}"
+
+    field_parts = [
+        part(field, (field_descriptions or {}).get(field) or "platform data field", 35)
+        for field in fields[:6]
+    ]
+    if not field_parts:
+        field_parts = ["selected platform data fields."]
+
+    operators = sorted(identifiers(expression) & (operator_names or set()))
+    # Arithmetic is self-explanatory; keep the rationale focused on the
+    # non-trivial operators to stay compact.
+    operators = [name for name in operators if name not in {"add", "subtract", "multiply", "divide"}]
+    operator_parts = [
+        part(operator, (operator_definitions or {}).get(operator) or "standard FASTEXPR operator", 45)
+        for operator in operators[:5]
+    ]
+    if not operator_parts:
+        operator_parts = ["standard FASTEXPR operators."]
+
     text = (
-        f"Idea: {reason}\n"
-        f"Rationale for data used: The signal uses {', '.join(fields) or 'selected platform fields'} "
-        f"to capture a persistent cross-sectional effect.\n"
-        f"Rationale for operators used: {operators} are used to normalize, rank and smooth the signal "
-        f"while keeping the expression simple and economically interpretable.\n"
+        f"Idea: {idea}\n"
+        f"Rationale for data used: {' '.join(field_parts)}\n"
+        f"Rationale for operators used: {' '.join(operator_parts)}\n"
     )
     if len(text) < 100:
-        text += "The construction is intentionally kept simple to improve robustness and reduce turnover.\n"
+        text += "The construction is kept simple to improve robustness and reduce turnover.\n"
     return text
+
+
+def validate_power_pool_description(text: str) -> list[str]:
+    """Return the reasons a description would fail the Power Pool template."""
+    problems: list[str] = []
+    value = (text or "").strip()
+    if len(value) < 100:
+        problems.append(f"description is {len(value)} chars, needs >= 100")
+    lowered = value.lower()
+    if "idea" not in lowered:
+        problems.append("description is missing 'Idea'")
+    if "rationale" not in lowered:
+        problems.append("description is missing 'Rationale'")
+    return problems

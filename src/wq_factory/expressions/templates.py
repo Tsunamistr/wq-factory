@@ -61,12 +61,18 @@ def _render(templates: list[str], limit: int) -> list[str]:
 
 
 def generate_expressions(direction: dict[str, Any] | None, limit: int = 8) -> list[str]:
-    family = (direction or {}).get("dataset_family") or "fundamental"
-    templates = _TEMPLATES.get(str(family).lower(), _TEMPLATES["fundamental"])
+    family = str((direction or {}).get("dataset_family") or "fundamental").lower()
+    templates = _TEMPLATES.get(family)
+    if not templates:
+        # Unknown families are field-driven; do not fall back to fundamental
+        # templates or a switch would silently keep the old family.
+        return []
     return _render(templates, limit)
 
 
 def generate_exploration_expressions(direction: dict[str, Any] | None, limit: int = 8) -> list[str]:
-    family = (direction or {}).get("dataset_family") or "fundamental"
-    templates = _EXPLORATION_TEMPLATES.get(str(family).lower(), _EXPLORATION_TEMPLATES["fundamental"])
+    family = str((direction or {}).get("dataset_family") or "fundamental").lower()
+    templates = _EXPLORATION_TEMPLATES.get(family)
+    if not templates:
+        return []
     return _render(templates, limit)

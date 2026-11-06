@@ -7,8 +7,27 @@ from typing import Any
 
 from ..config import Config
 from ..db.connection import connection, row_to_dict
+from ..expressions.hash import normalize_expression
+from ..platform.client import PlatformClient
+from ..research.history import expression_family
 from ..utils.time import local_now, parse_iso
 from . import quota
+
+_OPERATOR_CACHE: dict[str, set[str]] = {}
+
+
+def _operator_names(config: Config) -> set[str]:
+    key = str(config.root)
+    if key not in _OPERATOR_CACHE:
+        try:
+            _OPERATOR_CACHE[key] = {
+                str(item.get("name"))
+                for item in PlatformClient.from_config(config).get_operators()
+                if item.get("name")
+            }
+        except Exception:  # noqa: BLE001
+            _OPERATOR_CACHE[key] = set()
+    return _OPERATOR_CACHE[key]
 
 
 def cutoff_reached(config: Config, now: datetime | None = None) -> bool:
@@ -64,7 +83,11 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         WHERE e.rn = 1
           AND e.tier IN ('A', 'B')
           AND e.hard_gate = 'PASS'
+          AND a.status = 'EVALUATED'
           AND a.platform_alpha_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM expression_candidates c WHERE c.alpha_id = a.id
+          )
           AND a.id NOT IN (
               SELECT alpha_id FROM submissions WHERE status IN ('SUBMITTED','SUBMITTING')
           )
@@ -72,8 +95,28 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         LIMIT ?
     """
     with connection(config) as conn:
-        rows = conn.execute(query, (limit,)).fetchall()
-        return [row_to_dict(row) for row in rows]
+        rows = conn.execute(query, (max(limit * 10, 50),)).fetchall()
+
+    if not bool(config.get("submission.family_dedup", True)):
+        return [row_to_dict(row) for row in rows[:limit]]
+
+    operators = _operator_names(config)
+    seen_families: set[str] = set()
+    seen_expressions: set[str] = set()
+    selected: list[dict[str, Any]] = []
+    for row in rows:
+        item = row_to_dict(row) or {}
+        expression = str(item.get("expression") or "")
+        normalized = normalize_expression(expression)
+        family = expression_family(expression, operators) if operators else normalized
+        if family in seen_families or normalized in seen_expressions:
+            continue
+        seen_families.add(family)
+        seen_expressions.add(normalized)
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def status(config: Config, now: datetime | None = None) -> dict[str, Any]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,13 +15,24 @@ from ..db.connection import connection
 from ..db.submissions import create_submission, has_submitted, update_submission
 from ..logging import get_logger
 from ..policies.direction import record_submitted
-from ..policies.pools import POWER_POOL, description_template
+from ..db.candidates import get_candidate_for_alpha
+from ..policies.pools import (
+    POWER_POOL,
+    description_template,
+    expression_fields,
+    validate_power_pool_description,
+)
 from ..platform.client import PlatformClient
 from ..utils.json import loads
 from ..utils.time import utc_now_iso
 from .queue import JOB_SUBMIT, JobQueue
 
 logger = get_logger("jobs.submit_worker")
+
+
+def _clean_detail(value: str) -> str:
+    text = (value or "").replace("?", "-").replace("\u2026", "...")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 class SubmitWorker:
@@ -31,6 +43,7 @@ class SubmitWorker:
         self._stop = threading.Event()
         self._client: PlatformClient | None = None
         self._operator_names: set[str] | None = None
+        self._operator_defs: dict[str, str] | None = None
 
     def client(self) -> PlatformClient:
         if self._client is None:
@@ -51,6 +64,43 @@ class SubmitWorker:
             except Exception:  # noqa: BLE001
                 self._operator_names = set()
         return self._operator_names
+
+    def operator_definitions(self) -> dict[str, str]:
+        if self._operator_defs is None:
+            try:
+                self._operator_defs = {
+                    str(item.get("name")): _clean_detail(
+                        str(item.get("description") or item.get("definition") or "")
+                    )
+                    for item in self.client().get_operators()
+                    if item.get("name")
+                }
+            except Exception:  # noqa: BLE001
+                self._operator_defs = {}
+        return self._operator_defs
+
+    def field_descriptions(self, fields: list[str], settings: dict[str, Any]) -> dict[str, str]:
+        region = str(settings.get("region") or "USA")
+        delay = int(settings.get("delay") or 1)
+        universe = str(settings.get("universe") or "TOP3000")
+        result: dict[str, str] = {}
+        for field in fields:
+            try:
+                payload = self.client().get_datafields(
+                    region=region,
+                    delay=delay,
+                    universe=universe,
+                    search=field,
+                    limit=10,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Field description lookup failed for %s: %s", field, exc)
+                continue
+            for item in payload.get("results") or []:
+                if str(item.get("id")) == field:
+                    result[field] = str(item.get("description") or "").strip()
+                    break
+        return result
 
     def process(self, job: dict[str, Any]) -> None:
         try:
@@ -82,18 +132,49 @@ class SubmitWorker:
         pool = alpha.get("pool")
         if pool == POWER_POOL:
             raw = get_latest_simulation_result(self.config, alpha_id) or {}
+            candidate = get_candidate_for_alpha(self.config, alpha_id) or {}
+            settings = loads(alpha.get("settings_json"), {}) or {}
+            operator_names = self.operator_names()
+            expression = alpha.get("expression") or ""
+            fields = sorted(expression_fields(expression, operator_names))
             description = description_template(
-                expression=alpha.get("expression") or "",
+                expression=expression,
                 evaluation=evaluation,
                 alpha_details=raw,
-                operator_names=self.operator_names(),
+                operator_names=operator_names,
+                hypothesis=candidate.get("hypothesis"),
+                field_descriptions=self.field_descriptions(fields, settings),
+                operator_definitions=self.operator_definitions(),
+                force=True,
             )
+            problems = validate_power_pool_description(description)
+            if problems:
+                raise ValueError(f"Power Pool description is invalid: {problems}")
+
+            existing_tags = list((self.client().get_alpha(platform_alpha_id).get("tags") or []))
+            tags = sorted(set(existing_tags) | {"PowerPoolSelected"})
             self.client().patch_alpha_properties(
                 platform_alpha_id,
                 description=description,
-                tags=["PowerPoolSelected"],
+                tags=tags,
             )
-            logger.info("Tagged %s as PowerPoolSelected with template description", platform_alpha_id)
+
+            # Verify the platform actually stored both the description and the
+            # tag. Never submit a Power Pool alpha without them.
+            refreshed = self.client().get_alpha(platform_alpha_id)
+            actual_description = str(((refreshed.get("regular") or {}).get("description") or ""))
+            actual_tags = list(refreshed.get("tags") or [])
+            problems = validate_power_pool_description(actual_description)
+            if problems or "PowerPoolSelected" not in actual_tags:
+                raise ValueError(
+                    "Power Pool metadata was not applied: "
+                    f"{problems or 'missing PowerPoolSelected tag'} (tags={actual_tags})"
+                )
+            logger.info(
+                "Verified PowerPoolSelected + %s-char description for %s",
+                len(actual_description),
+                platform_alpha_id,
+            )
 
         dry_run = bool(payload.get("dry_run", True))
         submission_id = create_submission(
@@ -127,6 +208,40 @@ class SubmitWorker:
             body = response.text[:2000]
 
         if 200 <= response.status_code < 300:
+            # A 2xx from /submit does not always mean the alpha entered OS.
+            # Re-read the alpha and only record SUBMITTED when the platform
+            # actually shows a submission.
+            try:
+                refreshed = self.client().get_alpha(platform_alpha_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not verify submission for %s: %s", platform_alpha_id, exc)
+                refreshed = {}
+            platform_status = str(refreshed.get("status") or "").upper()
+            submitted = bool(refreshed.get("dateSubmitted")) or platform_status in {
+                "SUBMITTED",
+                "ACTIVE",
+                "OS",
+            }
+            if not submitted:
+                reason = f"platform did not submit (status={platform_status or 'unknown'})"
+                update_submission(
+                    self.config,
+                    submission_id,
+                    "REJECTED",
+                    platform_response=body,
+                    reject_reason=reason,
+                )
+                set_alpha_status(
+                    self.config,
+                    alpha_id,
+                    "REJECTED",
+                    decision="kill",
+                    decision_reason=f"submission rejected: {reason}",
+                )
+                self.queue.mark_failed(job["id"], reason, retry=False)
+                logger.warning("Submission not applied for %s: %s", platform_alpha_id, reason)
+                return
+
             update_submission(
                 self.config,
                 submission_id,

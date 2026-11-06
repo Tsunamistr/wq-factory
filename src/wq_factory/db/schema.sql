@@ -258,9 +258,29 @@ CREATE TABLE IF NOT EXISTS ideas (
   priority        INTEGER,
   status          TEXT,
   evidence_json   TEXT,
+  candidate_id    TEXT,
+  alpha_id        TEXT,
+  outcome         TEXT,
+  sources_json    TEXT,
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS papers (
+  id              TEXT PRIMARY KEY,
+  source          TEXT NOT NULL,
+  external_id     TEXT,
+  title           TEXT NOT NULL,
+  abstract        TEXT,
+  authors         TEXT,
+  year            INTEGER,
+  url             TEXT,
+  text            TEXT,
+  created_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_papers_source ON papers(source);
+CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year);
 
 CREATE TABLE IF NOT EXISTS budget_ledger (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,

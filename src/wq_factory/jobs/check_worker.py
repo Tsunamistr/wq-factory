@@ -110,7 +110,10 @@ class CheckWorker:
         if not platform_alpha_id:
             raise ValueError(f"Alpha {alpha_id} has no platform_alpha_id")
 
-        created = parse_iso(job.get("created_at"))
+        # Time the platform-check wait from the first time we actually looked
+        # at this alpha, not from enqueue time. Otherwise a busy check queue
+        # kills strong alphas before their turn.
+        created = parse_iso(job.get("started_at") or job.get("created_at"))
         if created and (utc_now() - created).total_seconds() > self.pending_timeout:
             raw = get_latest_simulation_result(self.config, alpha_id) or {}
             is_metrics = raw.get("is") or {}
@@ -148,32 +151,57 @@ class CheckWorker:
 
         client = self.client()
         alpha_details = client.get_alpha_once(platform_alpha_id)
-        platform_check = client.get_alpha_check_once(platform_alpha_id)
-        if alpha_details is None or platform_check is None:
+        if alpha_details is None:
             next_poll = (utc_now() + timedelta(seconds=30)).isoformat(timespec="seconds")
-            self.queue.mark_waiting(
-                job["id"],
-                next_poll,
-                detail={"alpha_details": alpha_details is not None, "check": platform_check is not None},
-            )
-            logger.info("Check job %s waiting for alpha/check data", job["id"])
+            self.queue.mark_waiting(job["id"], next_poll, detail={"alpha_details": False})
+            logger.info("Check job %s waiting for alpha data", job["id"])
             return
 
         region = (alpha_details.get("settings") or {}).get("region")
-        checks = extract_checks(alpha_details, platform_check, region=region)
-        save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
-
         threshold = float(self.config.get("submission.correlation_threshold", 0.7))
         correlations: dict[str, Any] = {}
         not_ready: list[str] = []
+
+        is_metrics = (alpha_details.get("is") or {})
+        quality = score_alpha(self.config, is_metrics)
+        expression = (alpha_details.get("regular") or {}).get("code") or alpha.get("expression") or ""
+        operator_names = self.operator_names(client)
+
+        # Fast path 1: a hard failure that Power Pool cannot exempt.
+        # Fast path 2: the alpha is already Power Pool eligible, which exempts
+        # LOW_FITNESS and both correlation checks. There is no reason to wait
+        # for the platform's slow correlation queue.
+        checks = extract_checks(alpha_details, None, region=region)
         definitive = _definitive_failures(checks)
-        if definitive:
+        prelim_pp = False
+        prelim_reasons: list[str] = []
+        if not definitive:
+            prelim_pp, prelim_reasons = power_pool_eligibility(
+                alpha_details=alpha_details,
+                is_metrics=is_metrics,
+                checks=checks,
+                correlations={},
+                expression=expression,
+                operator_names=operator_names,
+            )
+        if definitive or prelim_pp:
+            # A single non-blocking attempt at the platform check. For Power
+            # Pool alphas the correlation checks are exempt, so a missing
+            # /check response must not block classification.
+            platform_check = client.get_alpha_check_once(platform_alpha_id)
+            if platform_check is not None:
+                checks = extract_checks(alpha_details, platform_check, region=region)
+                definitive = _definitive_failures(checks)
+            save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
             logger.info(
-                "Check job %s has definitive hard failures (%s); skipping correlation wait",
+                "Check job %s skipping correlation wait (%s)",
                 job["id"],
-                ", ".join(str(item.get("name")) for item in definitive),
+                "definitive hard failure" if definitive else "power pool eligible",
             )
         else:
+            # Request correlations before /check. The /check endpoint returns
+            # 429 THROTTLED while correlations are still pending, so waiting
+            # for it first would deadlock the check forever.
             for kind in ("self", "prod"):
                 try:
                     data = client.get_correlation_once(platform_alpha_id, kind)
@@ -187,22 +215,33 @@ class CheckWorker:
                 correlations[kind] = summary
                 save_correlation(self.config, alpha_id, kind, summary, threshold)
 
-        if not_ready:
-            next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
-            self.queue.mark_waiting(
-                job["id"],
-                next_poll,
-                detail={"correlation_not_ready": not_ready},
-            )
-            logger.info("Check job %s waiting for correlation: %s", job["id"], not_ready)
-            return
+            if not_ready:
+                next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
+                self.queue.mark_waiting(
+                    job["id"],
+                    next_poll,
+                    detail={"correlation_not_ready": not_ready},
+                )
+                logger.info("Check job %s waiting for correlation: %s", job["id"], not_ready)
+                return
 
-        is_metrics = (alpha_details.get("is") or {})
-        quality = score_alpha(self.config, is_metrics)
-        expression = (alpha_details.get("regular") or {}).get("code") or alpha.get("expression") or ""
+            platform_check = client.get_alpha_check_once(platform_alpha_id)
+            if platform_check is None:
+                next_poll = (utc_now() + timedelta(seconds=30)).isoformat(timespec="seconds")
+                self.queue.mark_waiting(job["id"], next_poll, detail={"check": False})
+                logger.info("Check job %s waiting for check data", job["id"])
+                return
+
+            checks = extract_checks(alpha_details, platform_check, region=region)
+            save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
+            definitive = _definitive_failures(checks)
+
         if definitive:
             pp_eligible, pp_reasons = False, ["skipped: definitive hard failure"]
             pool = REGULAR
+        elif prelim_pp:
+            pp_eligible, pp_reasons = True, prelim_reasons
+            pool = POWER_POOL
         else:
             pp_eligible, pp_reasons = power_pool_eligibility(
                 alpha_details=alpha_details,
@@ -210,7 +249,7 @@ class CheckWorker:
                 checks=checks,
                 correlations=correlations,
                 expression=expression,
-                operator_names=self.operator_names(client),
+                operator_names=operator_names,
             )
             pool = POWER_POOL if pp_eligible else REGULAR
         tier, reasons = classify(
@@ -259,7 +298,9 @@ class CheckWorker:
             record_submittable(self.config, alpha.get("direction_id"))
 
         if tier == "PENDING":
-            created = parse_iso(job.get("created_at"))
+            # Time the platform-check wait from the first time we actually
+            # looked at this alpha, not from enqueue time.
+            created = parse_iso(job.get("started_at") or job.get("created_at"))
             elapsed = (utc_now() - created).total_seconds() if created else 0
             if elapsed > self.pending_timeout:
                 self.queue.mark_failed(job["id"], "Checks still pending after timeout", retry=False)

@@ -180,6 +180,15 @@ def reconcile_failed_simulations(config: Config, older_than_minutes: int = 30) -
     return reconciled
 
 
+def get_candidate_for_alpha(config: Config, alpha_id: str) -> dict[str, Any] | None:
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT * FROM expression_candidates WHERE alpha_id = ? ORDER BY created_at DESC LIMIT 1",
+            (alpha_id,),
+        ).fetchone()
+        return row_to_dict(row)
+
+
 def mark_candidate_status(config: Config, candidate_id: str, status: str) -> None:
     with transaction(config) as conn:
         conn.execute(

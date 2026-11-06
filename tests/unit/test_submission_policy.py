@@ -1,5 +1,7 @@
-from wq_factory.db.alphas import create_alpha, mark_simulated
+from wq_factory.db.alphas import create_alpha, mark_simulated, set_alpha_status
+from wq_factory.db.candidates import add_candidates, link_candidate_alpha
 from wq_factory.db.checks import save_evaluation
+from wq_factory.db.connection import connection
 from wq_factory.policies import budget, submission
 
 
@@ -18,7 +20,17 @@ def test_budget_limit(config):
 
 
 def _candidate(config, tier="A", quality=1.0):
-    alpha = create_alpha(config, f"rank(close) + {quality}", {"region": "USA", "delay": 1})
+    expression = f"rank(close) + {quality}"
+    settings = {"region": "USA", "delay": 1}
+    add_candidates(config, [{"expression": expression, "settings": settings}])
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT id FROM expression_candidates WHERE expression = ? ORDER BY created_at DESC LIMIT 1",
+            (expression,),
+        ).fetchone()
+    candidate_id = row["id"]
+    alpha = create_alpha(config, expression, settings)
+    link_candidate_alpha(config, candidate_id, alpha["id"])
     mark_simulated(config, alpha["id"], "P1", {"id": "P1"})
     save_evaluation(
         config,
@@ -37,6 +49,7 @@ def _candidate(config, tier="A", quality=1.0):
             "checks_summary": {},
         },
     )
+    set_alpha_status(config, alpha["id"], "EVALUATED", tier=tier)
     return alpha
 
 

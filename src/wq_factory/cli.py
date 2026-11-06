@@ -13,7 +13,16 @@ from .config import Config, load_config
 from .db.alphas import get_alpha_by_platform_id, list_alphas
 from .db.checks import get_latest_evaluation
 from .db.connection import connection, init_db
-from .db.knowledge import add_highlight, add_idea, add_lesson, list_highlights, list_ideas, list_lessons
+from .db.knowledge import (
+    add_highlight,
+    add_idea,
+    add_lesson,
+    link_ideas,
+    list_highlights,
+    list_ideas,
+    list_ideas_by_outcome,
+    list_lessons,
+)
 from .db.quota import latest_quota, quota_history
 from .health import health_check
 from .jobs.check_worker import CheckWorker
@@ -34,6 +43,7 @@ from .reporting.generate import (
 from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
+from .research.papers import ingest_pdf, list_papers, promote_papers_to_ideas, search_papers
 from .research.docs import get_document, search_documents
 from .research.brief import run_brief
 from .research.diagnosis import diagnose_alpha
@@ -221,6 +231,56 @@ def cmd_check(args: argparse.Namespace) -> int:
         idempotency_key=f"check:{alpha['id']}:{args.tag}" if args.tag else None,
     )
     print(dumps({"job_id": job_id, "alpha_id": alpha["id"], "platform_alpha_id": alpha["platform_alpha_id"]}))
+    return 0
+
+
+def cmd_requeue_checks(args: argparse.Namespace) -> int:
+    """Re-enqueue checks for strong alphas that were lost to check timeouts."""
+    config = _config()
+    min_sharpe = float(args.min_sharpe)
+    with connection(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.platform_alpha_id, e.quality_score, e.sharpe, e.fitness
+            FROM alphas a
+            JOIN evaluations e ON e.alpha_id = a.id
+            WHERE a.status = 'CHECK_FAILED'
+              AND a.platform_alpha_id IS NOT NULL
+              AND e.reason LIKE '%timeout%'
+              AND e.sharpe >= ?
+              AND e.id = (
+                  SELECT e2.id FROM evaluations e2
+                  WHERE e2.alpha_id = a.id ORDER BY e2.rowid DESC LIMIT 1
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs j
+                  WHERE j.job_type = 'CHECK'
+                    AND j.status IN ('QUEUED','RUNNING','WAITING_PLATFORM','RETRY')
+                    AND j.payload_json LIKE '%' || a.id || '%'
+              )
+            ORDER BY e.sharpe DESC
+            """,
+            (min_sharpe,),
+        ).fetchall()
+    queue = JobQueue(config)
+    requeued = 0
+    for row in rows:
+        priority = max(1, min(100, int(round(100 - float(row["quality_score"] or 0) * 95))))
+        queue.enqueue(
+            JOB_CHECK,
+            {"alpha_id": row["id"], "platform_alpha_id": row["platform_alpha_id"]},
+            priority=priority,
+        )
+        requeued += 1
+    print(
+        dumps(
+            {
+                "requeued": requeued,
+                "min_sharpe": min_sharpe,
+                "alphas": [row["id"] for row in rows[:20]],
+            }
+        )
+    )
     return 0
 
 
@@ -641,6 +701,24 @@ def cmd_knowledge_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ideas_list(args: argparse.Namespace) -> int:
+    config = _config()
+    data = list_ideas_by_outcome(
+        config,
+        outcome=args.outcome,
+        scope=args.scope,
+        limit=args.limit,
+    )
+    print(dumps(data))
+    return 0
+
+
+def cmd_ideas_link(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(link_ideas(config)))
+    return 0
+
+
 def cmd_research_docs(args: argparse.Namespace) -> int:
     config = _config()
     print(dumps(search_documents(config, args.query, limit=args.limit)))
@@ -745,6 +823,45 @@ def cmd_research_arxiv(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_papers_search(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(search_papers(config, args.query, max_results=args.limit)))
+    return 0
+
+
+def cmd_research_papers_ingest(args: argparse.Namespace) -> int:
+    config = _config()
+    result = ingest_pdf(config, args.path)
+    if result is None:
+        print(dumps({"error": f"could not ingest {args.path}"}))
+        return 1
+    print(dumps({"title": result.get("title"), "source": result.get("source"), "chars": len(result.get("text") or "")}))
+    return 0
+
+
+def cmd_research_papers_list(args: argparse.Namespace) -> int:
+    config = _config()
+    print(dumps(list_papers(config, limit=args.limit, source=args.source)))
+    return 0
+
+
+def cmd_research_papers_promote(args: argparse.Namespace) -> int:
+    config = _config()
+    papers = search_papers(config, args.query or args.dataset_id, max_results=args.limit)
+    ids = promote_papers_to_ideas(
+        config,
+        papers,
+        dataset_id=args.dataset_id,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        limit=args.limit,
+        query=args.query,
+    )
+    print(dumps({"promoted": ids, "papers": [paper.get("title") for paper in papers]}))
+    return 0
+
+
 def cmd_agent_run(args: argparse.Namespace) -> int:
     config = _config()
     if args.payload_file:
@@ -818,6 +935,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("alpha_id", help="Local alpha id or platform alpha id")
     p_check.add_argument("--tag", help="Optional idempotency tag to force a fresh check")
     p_check.set_defaults(func=cmd_check)
+
+    p_requeue = sub.add_parser("requeue-checks", help="Re-enqueue checks lost to timeouts")
+    p_requeue.add_argument("--min-sharpe", type=float, default=1.0)
+    p_requeue.set_defaults(func=cmd_requeue_checks)
 
     p_submit = sub.add_parser("submit", help="Enqueue a submission (dry-run by default)")
     p_submit.add_argument("alpha_id", help="Local alpha id or platform alpha id")
@@ -1055,6 +1176,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_arxiv.add_argument("--priority", type=int, default=50)
     p_research_arxiv.set_defaults(func=cmd_research_arxiv)
 
+    p_research_papers = research_sub.add_parser("papers", help="Paper library: arXiv, OpenAlex, local PDFs")
+    papers_sub = p_research_papers.add_subparsers(dest="papers_command", required=True)
+    p_papers_search = papers_sub.add_parser("search", help="Search arXiv, OpenAlex and the local library")
+    p_papers_search.add_argument("query")
+    p_papers_search.add_argument("--limit", type=int, default=5)
+    p_papers_search.set_defaults(func=cmd_research_papers_search)
+    p_papers_ingest = papers_sub.add_parser("ingest", help="Ingest a local PDF")
+    p_papers_ingest.add_argument("path")
+    p_papers_ingest.set_defaults(func=cmd_research_papers_ingest)
+    p_papers_list = papers_sub.add_parser("list", help="List stored papers")
+    p_papers_list.add_argument("--limit", type=int, default=20)
+    p_papers_list.add_argument("--source", choices=["arxiv", "openalex", "crossref", "local"])
+    p_papers_list.set_defaults(func=cmd_research_papers_list)
+    p_papers_promote = papers_sub.add_parser("promote", help="Promote relevant papers to ideas")
+    p_papers_promote.add_argument("--dataset-id", required=True)
+    p_papers_promote.add_argument("--query")
+    p_papers_promote.add_argument("--region", default="USA")
+    p_papers_promote.add_argument("--delay", type=int, default=1)
+    p_papers_promote.add_argument("--universe", default="TOP3000")
+    p_papers_promote.add_argument("--limit", type=int, default=3)
+    p_papers_promote.set_defaults(func=cmd_research_papers_promote)
+
     p_agent = sub.add_parser("agent", help="Agent team commands")
     agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)
     p_agent_list = agent_sub.add_parser("list", help="List agent definitions")
@@ -1072,6 +1215,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_knowledge_list.add_argument("--type", choices=["lesson", "highlight", "idea"], default="lesson")
     p_knowledge_list.add_argument("--limit", type=int, default=50)
     p_knowledge_list.set_defaults(func=cmd_knowledge_list)
+
+    p_ideas = sub.add_parser("ideas", help="Idea tracking commands")
+    ideas_sub = p_ideas.add_subparsers(dest="ideas_command", required=True)
+    p_ideas_list = ideas_sub.add_parser("list", help="List ideas with linked outcomes")
+    p_ideas_list.add_argument("--outcome")
+    p_ideas_list.add_argument("--scope")
+    p_ideas_list.add_argument("--limit", type=int, default=50)
+    p_ideas_list.set_defaults(func=cmd_ideas_list)
+    p_ideas_link = ideas_sub.add_parser("link", help="Link ideas to candidates/alphas")
+    p_ideas_link.set_defaults(func=cmd_ideas_link)
 
     return parser
 

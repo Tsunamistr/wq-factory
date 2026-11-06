@@ -8,12 +8,12 @@ from ..config import Config
 from ..expressions.arity import build_specs, normalize_named_params, validate_arity
 from ..expressions.lint import lint_expression
 from ..platform.client import PlatformClient
-from ..research.arxiv import search_arxiv
 from ..research.docs import search_documents
 from ..research.feedback import dataset_feedback
 from ..research.fields import scan_fields
 from ..research.forum import search_forum
 from ..research.history import factor_history
+from ..research.papers import search_papers
 
 
 def _tool(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -66,7 +66,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     ),
     "search_papers": _tool(
         "search_papers",
-        "Search arXiv q-fin papers.",
+        "Search arXiv, OpenAlex and the local paper library; returns title and abstract.",
         {"query": {"type": "string"}, "max_results": {"type": "integer", "default": 5}},
         ["query"],
     ),
@@ -96,7 +96,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 ALLOWED_TOOLS: dict[str, list[str]] = {
-    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "get_factor_history"],
+    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history"],
     "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers"],
     "wq-engineer": ["get_operators", "get_datafields", "validate_expression", "get_factor_history"],
     "wq-evaluator": [],
@@ -163,7 +163,7 @@ def execute_tool(config: Config, name: str, arguments: dict[str, Any]) -> Any:
     if name == "search_docs":
         return search_documents(config, str(arguments["query"]), limit=int(arguments.get("limit", 5)))
     if name == "search_papers":
-        return search_arxiv(str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
+        return search_papers(config, str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
     if name == "search_forum":
         return search_forum(config, str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
     if name == "get_factor_history":

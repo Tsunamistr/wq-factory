@@ -23,6 +23,7 @@ from .db.candidates import (
     reconcile_stale,
 )
 from .db.checks import save_evaluation
+from .db.knowledge import link_ideas
 from .expressions.arity import build_specs, validate_arity
 from .db.connection import connection, transaction
 from .evaluation.scoring import score_alpha
@@ -766,6 +767,13 @@ class Scheduler:
         switched = self.check_switch()
         reconcile_stale(self.config, int(self.config.get("research.candidate_requeue_minutes", 60)))
         reconcile_failed_simulations(self.config, int(self.config.get("research.simulation_failure_minutes", 30)))
+        last_idea_link = parse_iso(self._state.get("last_idea_link_at"))
+        if last_idea_link is None or (utc_now() - last_idea_link).total_seconds() > 300:
+            try:
+                link_ideas(self.config)
+            except Exception:  # noqa: BLE001
+                logger.exception("Idea linking failed")
+            self._state["last_idea_link_at"] = utc_now_iso()
         brief_count = self.plan_research_brief()
         planned = self.plan_batches()
         checks = self.enqueue_checks()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -36,12 +37,19 @@ def search_forum(config: Config, query: str, max_results: int = 8) -> list[dict[
             "/home/ubuntu/.local/share/cnhkmcp/venv/bin/python",
         )
     )
+    env = os.environ.copy()
+    proxy = str(config.get("research.papers_proxy") or "").strip()
+    if proxy:
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+        env["ALL_PROXY"] = proxy
     try:
         completed = subprocess.run(
             [python, str(SCRIPT), query, str(max_results)],
             capture_output=True,
             text=True,
             timeout=90,
+            env=env,
         )
     except Exception as exc:  # noqa: BLE001
         _block(str(exc))
