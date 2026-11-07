@@ -118,7 +118,7 @@ def build_context(
     except Exception as exc:  # noqa: BLE001
         logger.warning("Operator catalog fetch failed: %s", exc)
     operator_names = set(operators)
-    history = factor_history(config, operator_names, limit=30, dataset_id=dataset_id)
+    history = factor_history(config, operator_names, limit=15, dataset_id=dataset_id)
     saturated = saturated_families(history)
     return {
         "dataset": dataset or {"id": dataset_id},
@@ -131,9 +131,18 @@ def build_context(
         "all_field_ids": [field["id"] for field in all_fields],
         "recent_failures": _recent_failures(config, region, dataset_id),
         "feedback": dataset_feedback(config, dataset_id),
-        "exploration_feedback": exploration_feedback(config),
+        "exploration_feedback": exploration_feedback(config, limit=8),
         "research_note": get_note(config, dataset_id, region, delay, universe),
-        "recent_research_notes": recent_notes(config, limit=5),
+        "recent_research_notes": [
+            {
+                "dataset_id": note.get("dataset_id"),
+                "region": note.get("region"),
+                "summary": str(note.get("summary") or "")[:400],
+                "tried_families": (note.get("tried_families") or [])[:5],
+                "open_questions": (note.get("open_questions") or [])[:3],
+            }
+            for note in recent_notes(config, limit=3)
+        ],
         "factor_history": history,
         "saturated_families": saturated,
         "construction_patterns": [

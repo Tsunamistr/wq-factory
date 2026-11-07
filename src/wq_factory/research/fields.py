@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 from ..config import Config
 from ..platform.client import PlatformClient
+
+_FIELD_CACHE: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
+_FIELD_CACHE_LOCK = threading.Lock()
+_FIELD_CACHE_TTL = 3600.0
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -39,6 +45,11 @@ def scan_fields(
     data_type: str = "MATRIX",
     limit: int = 50,
 ) -> list[dict[str, Any]]:
+    key = (dataset_id, region.upper(), int(delay), universe, data_type, int(limit))
+    with _FIELD_CACHE_LOCK:
+        cached = _FIELD_CACHE.get(key)
+        if cached and time.time() - cached[0] < _FIELD_CACHE_TTL:
+            return [dict(item) for item in cached[1]]
     client = PlatformClient.from_config(config)
     rows: list[dict[str, Any]] = []
     offset = 0
@@ -80,4 +91,7 @@ def scan_fields(
         if len(results) < page_size:
             break
     rows.sort(key=lambda item: item["score"], reverse=True)
-    return rows[:limit]
+    result = rows[:limit]
+    with _FIELD_CACHE_LOCK:
+        _FIELD_CACHE[key] = (time.time(), [dict(item) for item in result])
+    return result
