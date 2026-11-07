@@ -841,6 +841,18 @@ class Scheduler:
 
         threads: list[threading.Thread] = []
         if with_workers:
+            controller = None
+            if bool(self.config.get("agents.dynamic_concurrency.enabled", True)):
+                from .agents.concurrency import ConcurrencyController
+
+                controller = ConcurrencyController(self.config)
+                controller_thread = threading.Thread(
+                    target=controller.run_forever,
+                    name="wq-concurrency",
+                    daemon=True,
+                )
+                controller_thread.start()
+                threads.append(controller_thread)
             workers = [
                 ("research-a", ResearchWorker(self.config, worker_name="research-a")),
                 ("sim", SimWorker(self.config, concurrency=int(self.config.get("simulation.worker_threads", 6)))),
@@ -857,6 +869,8 @@ class Scheduler:
             if bool(self.config.get("superalpha.enabled", True)):
                 workers.append(("superalpha", SuperAlphaWorker(self.config)))
             self._workers = [worker for _, worker in workers]
+            if controller is not None:
+                self._workers.append(controller)
             for name, worker in workers:
                 thread = threading.Thread(target=worker.run_forever, name=f"wq-{name}", daemon=True)
                 thread.start()

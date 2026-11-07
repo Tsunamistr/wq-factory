@@ -97,6 +97,15 @@ agents:
   loop_repeat_limit: 3
   max_tokens: 32768
   max_concurrent_requests: 2
+  dynamic_concurrency:
+    enabled: true
+    min: 1
+    max: 6
+    interval_seconds: 60
+    increase_after_seconds: 1800
+    decrease_window_seconds: 600
+    decrease_threshold: 5
+    cooldown_seconds: 600
   reasoning_effort: max
   reasoning_effort_overrides:
     wq-engineer: high

@@ -15,22 +15,99 @@ from ..logging import get_logger
 
 logger = get_logger("llm.client")
 
-# The gateway enforces a per-account concurrency limit. Two parallel research
-# workers plus Explorer/SuperAlpha/curator can easily exceed it, so every POST
-# goes through this shared semaphore. A slot is held only for the HTTP call,
-# never during the 429 backoff sleep.
-_llm_semaphore: threading.Semaphore | None = None
-_llm_semaphore_limit = 2
+class DynamicLimiter:
+    """A semaphore whose limit can be changed while threads are waiting."""
+
+    def __init__(self, limit: int = 2):
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._cond = threading.Condition()
+
+    @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+    @property
+    def active(self) -> int:
+        with self._cond:
+            return self._active
+
+    def set_limit(self, limit: int) -> int:
+        with self._cond:
+            self._limit = max(1, int(limit))
+            self._cond.notify_all()
+            return self._limit
+
+    def acquire(self, timeout: float | None = None) -> bool:
+        with self._cond:
+            if timeout is None:
+                while self._active >= self._limit:
+                    self._cond.wait()
+            else:
+                deadline = time.time() + timeout
+                while self._active >= self._limit:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(remaining)
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._cond.notify()
 
 
-def _request_semaphore(limit: int | None = None) -> threading.Semaphore:
-    global _llm_semaphore, _llm_semaphore_limit
-    if limit is not None and int(limit) > 0 and int(limit) != _llm_semaphore_limit:
-        _llm_semaphore_limit = int(limit)
-        _llm_semaphore = threading.Semaphore(_llm_semaphore_limit)
-    if _llm_semaphore is None:
-        _llm_semaphore = threading.Semaphore(_llm_semaphore_limit)
-    return _llm_semaphore
+_llm_limiter = DynamicLimiter(2)
+_llm_limiter_lock = threading.Lock()
+_llm_limiter_initialized = False
+_429_events: list[float] = []
+_429_lock = threading.Lock()
+
+
+def _request_limiter(limit: int | None = None) -> DynamicLimiter:
+    global _llm_limiter_initialized
+    with _llm_limiter_lock:
+        if limit is not None and int(limit) > 0 and not _llm_limiter_initialized:
+            _llm_limiter.set_limit(int(limit))
+            _llm_limiter_initialized = True
+        return _llm_limiter
+
+
+def initialize_concurrency(limit: int) -> int:
+    global _llm_limiter_initialized
+    with _llm_limiter_lock:
+        _llm_limiter.set_limit(limit)
+        _llm_limiter_initialized = True
+        return _llm_limiter.limit
+
+
+def set_concurrency_limit(limit: int) -> int:
+    return _llm_limiter.set_limit(limit)
+
+
+def current_concurrency_limit() -> int:
+    return _llm_limiter.limit
+
+
+def record_429() -> None:
+    with _429_lock:
+        _429_events.append(time.time())
+        if len(_429_events) > 5000:
+            del _429_events[:1000]
+
+
+def recent_429(window_seconds: float) -> int:
+    cutoff = time.time() - max(1.0, float(window_seconds))
+    with _429_lock:
+        return sum(1 for timestamp in _429_events if timestamp >= cutoff)
+
+
+def last_429_at() -> float | None:
+    with _429_lock:
+        return _429_events[-1] if _429_events else None
 
 
 class LLMError(RuntimeError):
@@ -68,7 +145,7 @@ class ChatClient:
         self.timeout = timeout
         self.max_retries = max_retries
         self.reasoning_effort = reasoning_effort
-        _request_semaphore(max_concurrent)
+        _request_limiter(max_concurrent)
         # Reuse one session id so the gateway can route consistently and keep
         # prompt caching / concurrency accounting stable.
         self.session_id = str(uuid.uuid4())
@@ -127,7 +204,7 @@ class ChatClient:
                     raise LLMError(f"LLM deadline exceeded after {attempt - 1} attempts: {last_error}")
                 request_timeout = min(request_timeout, remaining)
             try:
-                semaphore = _request_semaphore()
+                semaphore = _request_limiter()
                 wait = None
                 if deadline is not None:
                     wait = max(1.0, deadline - time.time())
@@ -161,6 +238,7 @@ class ChatClient:
             body = response.text[:1000]
             if response.status_code == 429 or 500 <= response.status_code < 600:
                 if response.status_code == 429:
+                    record_429()
                     logger.warning(
                         "LLM 429 body=%s retry_after=%s",
                         body[:240],

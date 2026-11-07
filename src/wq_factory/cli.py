@@ -473,6 +473,23 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_concurrency_status(args: argparse.Namespace) -> int:
+    config = _config()
+    path = config.data_dir / "llm_concurrency.json"
+    if path.exists():
+        print(path.read_text(encoding="utf-8"))
+        return 0
+    print(
+        dumps(
+            {
+                "limit": config.get("agents.max_concurrent_requests", 2),
+                "state": "controller not started",
+            }
+        )
+    )
+    return 0
+
+
 def cmd_config_show(args: argparse.Namespace) -> int:
     config = _config()
     print(dumps(redact(config.data)))
@@ -1189,6 +1206,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Show system status")
     p_status.set_defaults(func=cmd_status)
+
+    p_concurrency = sub.add_parser("concurrency", help="LLM concurrency status")
+    concurrency_sub = p_concurrency.add_subparsers(dest="concurrency_command", required=True)
+    p_concurrency_status = concurrency_sub.add_parser("status", help="Show the dynamic concurrency state")
+    p_concurrency_status.set_defaults(func=cmd_concurrency_status)
 
     p_config = sub.add_parser("config", help="Configuration commands")
     config_sub = p_config.add_subparsers(dest="config_command", required=True)
