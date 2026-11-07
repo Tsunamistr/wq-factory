@@ -112,9 +112,9 @@ def save_evaluation(config: Config, evaluation: dict[str, Any]) -> None:
             INSERT OR REPLACE INTO evaluations(
                 id, alpha_id, hard_gate, tier, quality_score, sharpe, fitness,
                 returns, turnover, drawdown, margin, checks_summary,
-                robustness_json, overfit_score, diversity_json, decision,
-                reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                robustness_json, overfit_score, diversity_json,
+                theme_json, theme_multiplier, decision, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 evaluation["id"],
@@ -132,6 +132,8 @@ def save_evaluation(config: Config, evaluation: dict[str, Any]) -> None:
                 dumps(evaluation.get("robustness", {})),
                 evaluation.get("overfit_score"),
                 dumps(evaluation.get("diversity", {})),
+                dumps(evaluation.get("themes", [])),
+                evaluation.get("theme_multiplier"),
                 evaluation.get("decision"),
                 evaluation.get("reason"),
                 utc_now_iso(),

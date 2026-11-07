@@ -18,6 +18,7 @@ from ..research.brief import run_brief
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
 from ..research.repair import run_repair
+from ..research.themes import theme_priority_bonus, themed_neutralization
 from ..utils.time import utc_now_iso
 
 logger = get_logger("jobs.research_worker")
@@ -419,6 +420,19 @@ class ResearchWorker:
             row.get("universe"),
         )
         self._used_datasets.add(row["dataset_id"])
+        configured_neutralization = str(
+            self.config.get("research.brief_neutralization", "SLOW_AND_FAST")
+        )
+        base_neutralization = (
+            themed_neutralization(
+                self.config,
+                str(row["region"]),
+                int(row["delay"]),
+                row.get("universe"),
+                current=configured_neutralization,
+            )
+            or configured_neutralization
+        )
         dataset_ids = [row["dataset_id"]]
         if bool(self.config.get("research.multi_dataset_enabled", True)):
             secondary = next(
@@ -466,19 +480,27 @@ class ResearchWorker:
                     "region": row["region"],
                     "delay": row["delay"],
                     "universe": row["universe"],
-                    "neutralization": str(self.config.get("research.brief_neutralization", "SLOW_AND_FAST")),
+                    "neutralization": base_neutralization,
                     "decay": 0,
                     "truncation": defaults.get("truncation", 0.08),
                     **overrides,
                 },
             )
             hypothesis = variant.get("rationale")
+            priority = int(variant.get("priority", 50))
+            bonus, theme_names = theme_priority_bonus(
+                self.config, settings, str(row["dataset_id"])
+            )
+            if bonus:
+                priority = max(0, priority - bonus)
+                suffix = "theme: " + ", ".join(theme_names)
+                hypothesis = f"{hypothesis} | {suffix}" if hypothesis else suffix
             items.append(
                 {
                     "expression": expression,
                     "settings": settings,
                     "hypothesis": hypothesis,
-                    "priority": variant.get("priority", 50),
+                    "priority": priority,
                 }
             )
 
@@ -502,9 +524,7 @@ class ResearchWorker:
                         "region": row["region"],
                         "delay": row["delay"],
                         "universe": row["universe"],
-                        "neutralization": str(
-                            self.config.get("research.brief_neutralization", "SLOW_AND_FAST")
-                        ),
+                        "neutralization": base_neutralization,
                         "decay": 0,
                         "truncation": defaults.get("truncation", 0.08),
                     },
@@ -520,6 +540,22 @@ class ResearchWorker:
                 logger.exception("Batch generation failed")
                 batch_items = []
             if batch_items:
+                for item in batch_items:
+                    bonus, theme_names = theme_priority_bonus(
+                        self.config,
+                        item.get("settings") or {},
+                        str(row["dataset_id"]),
+                    )
+                    if bonus:
+                        item["priority"] = max(
+                            0, int(item.get("priority", 55)) - bonus
+                        )
+                        suffix = "theme: " + ", ".join(theme_names)
+                        item["hypothesis"] = (
+                            f"{item.get('hypothesis')} | {suffix}"
+                            if item.get("hypothesis")
+                            else suffix
+                        )
                 batch_added = add_candidates(
                     self.config,
                     batch_items,

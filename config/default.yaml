@@ -160,6 +160,11 @@ research:
   batch_per_pattern: 2
   batch_max_operators: 8
   batch_max_fields: 3
+  theme_priority_enabled: true
+  theme_priority_weight: 15
+  theme_priority_max_bonus: 25
+  theme_neutralization_override: true
+  theme_min_multiplier: 1.5
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 120

@@ -125,6 +125,7 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         )
         SELECT a.id AS local_alpha_id, a.platform_alpha_id, a.expression, a.direction_id,
                a.pool, e.tier, e.quality_score, e.sharpe, e.fitness, e.turnover,
+               e.theme_json, e.theme_multiplier,
                e.created_at AS evaluated_at,
                (SELECT c.dataset_id FROM expression_candidates c
                 WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id
@@ -141,7 +142,9 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
           AND a.id NOT IN (
               SELECT alpha_id FROM submissions WHERE status IN ('SUBMITTED','SUBMITTING')
           )
-        ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END, e.quality_score DESC
+        ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END,
+                 CASE WHEN COALESCE(e.theme_multiplier, 1.0) > 1.0 THEN 0 ELSE 1 END,
+                 e.quality_score DESC
         LIMIT ?
     """
     operators = _operator_names(config)

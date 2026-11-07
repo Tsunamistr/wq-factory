@@ -19,6 +19,7 @@ from ..platform.checks import by_name, extract_checks, hard_failures
 from ..platform.checks import summarize as summarize_checks
 from ..platform.client import PlatformClient
 from ..policies.direction import record_submittable
+from ..research.themes import theme_multiplier_from_checks, themes_from_checks
 from ..policies.pools import (
     POWER_POOL,
     REGULAR,
@@ -307,6 +308,8 @@ class CheckWorker:
             pool=pool,
         )
         checks_summary = summarize_checks(checks)
+        matched_themes = themes_from_checks(checks)
+        theme_multiplier = theme_multiplier_from_checks(checks)
 
         evaluation = {
             "id": f"EV-{job['id']}",
@@ -324,7 +327,24 @@ class CheckWorker:
             "margin": is_metrics.get("margin"),
             "checks_summary": checks_summary,
             "correlations": {kind: {"max": value.get("max"), "min": value.get("min")} for kind, value in correlations.items()},
-            "reason": "; ".join(reasons + ([f"power_pool: {', '.join(pp_reasons)}"] if not pp_eligible else ["power_pool eligible"])),
+            "themes": matched_themes,
+            "theme_multiplier": theme_multiplier,
+            "reason": "; ".join(
+                reasons
+                + ([f"power_pool: {', '.join(pp_reasons)}"] if not pp_eligible else ["power_pool eligible"])
+                + (
+                    [
+                        "themes: "
+                        + ", ".join(
+                            f"{item.get('name') or item.get('id')} x{item.get('multiplier')}"
+                            for item in matched_themes
+                        )
+                        + f" (combined x{theme_multiplier})"
+                    ]
+                    if matched_themes
+                    else []
+                )
+            ),
             "decision": "candidate" if tier in {"A", "B"} else ("wait" if tier == "PENDING" else "kill"),
         }
         save_evaluation(self.config, evaluation)

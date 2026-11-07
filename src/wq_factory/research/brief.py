@@ -29,6 +29,7 @@ from .fields import scan_fields
 from .forum import search_forum
 from .forum_local import forum_stats, search_forum_local
 from .history import factor_history, saturated_families
+from .themes import theme_context
 from .operators import operator_reference
 
 logger = get_logger("research.brief")
@@ -206,6 +207,18 @@ def build_context(
         ],
         "factor_history": history,
         "saturated_families": saturated,
+        "active_themes": theme_context(
+            config,
+            region=region,
+            delay=delay,
+            universe=universe,
+            dataset_id=dataset_id,
+        ),
+        "theme_guidance": [
+            "Active themes multiply the Quality Factor; matching settings are worth a priority boost.",
+            "Prefer a theme neutralization only when it still makes economic sense for the signal.",
+            "MATCHES_THEMES is confirmed by the platform after simulation, not by this local calendar.",
+        ],
         "construction_patterns": [
             {"name": "conditional/regime", "operators": ["trade_when", "if_else"]},
             {"name": "group neutralization", "operators": ["group_rank", "group_zscore", "group_neutralize"]},

@@ -185,6 +185,8 @@ CREATE TABLE IF NOT EXISTS evaluations (
   robustness_json   TEXT,
   overfit_score     REAL,
   diversity_json    TEXT,
+  theme_json        TEXT,
+  theme_multiplier  REAL,
   decision          TEXT,
   reason            TEXT,
   created_at        TEXT NOT NULL

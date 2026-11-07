@@ -48,6 +48,15 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
+from .research.themes import (
+    active_themes,
+    combined_multiplier,
+    matched_themes,
+    theme_context,
+    theme_priority_bonus,
+    themed_neutralization,
+    themes_from_checks,
+)
 from .research.papers import ingest_directory, ingest_document, list_papers, promote_papers_to_ideas, search_papers
 from .research.superalpha_flow import daily_submission_count, enqueue_variants, generate_variants
 from .research.superalpha import (
@@ -880,6 +889,143 @@ def cmd_research_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _theme_row(theme: dict[str, Any]) -> dict[str, Any]:
+    row = dict(theme)
+    for key in ("starts", "ends"):
+        if row.get(key) is not None:
+            row[key] = str(row[key])
+    return row
+
+
+def cmd_themes_list(args: argparse.Namespace) -> int:
+    config = _config()
+    themes = active_themes(
+        config,
+        region=args.region,
+        delay=args.delay,
+        on=args.on,
+    )
+    print(
+        dumps(
+            {
+                "count": len(themes),
+                "themes": [_theme_row(theme) for theme in themes],
+            }
+        )
+    )
+    return 0
+
+
+def cmd_themes_match(args: argparse.Namespace) -> int:
+    config = _config()
+    settings = {
+        "region": args.region,
+        "delay": args.delay,
+        "universe": args.universe,
+        "neutralization": args.neutralization,
+    }
+    matches = matched_themes(config, settings, args.dataset)
+    bonus, names = theme_priority_bonus(config, settings, args.dataset)
+    print(
+        dumps(
+            {
+                "settings": settings,
+                "dataset": args.dataset,
+                "matched": [_theme_row(theme) for theme in matches],
+                "combined_multiplier": combined_multiplier(matches),
+                "priority_bonus": bonus,
+                "matched_names": names,
+                "suggested_neutralization": themed_neutralization(
+                    config,
+                    args.region,
+                    args.delay,
+                    args.universe,
+                    current=args.neutralization,
+                ),
+                "context": theme_context(
+                    config,
+                    region=args.region,
+                    delay=args.delay,
+                    universe=args.universe,
+                    settings=settings,
+                    dataset_id=args.dataset,
+                ),
+            }
+        )
+    )
+    return 0
+
+
+def cmd_themes_discover(args: argparse.Namespace) -> int:
+    from .platform.client import PlatformClient
+
+    config = _config()
+    client = PlatformClient.from_config(config)
+    seen: dict[str, dict[str, Any]] = {}
+    with connection(config) as conn:
+        if args.region:
+            rows = conn.execute(
+                "SELECT a.platform_alpha_id, c.region, c.delay, c.universe, c.settings_json "
+                "FROM expression_candidates c JOIN alphas a ON a.id = c.alpha_id "
+                "WHERE c.region = ? AND a.platform_alpha_id IS NOT NULL "
+                "ORDER BY a.created_at DESC LIMIT ?",
+                (args.region.upper(), max(1, args.limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT a.platform_alpha_id, c.region, c.delay, c.universe, c.settings_json "
+                "FROM expression_candidates c JOIN alphas a ON a.id = c.alpha_id "
+                "WHERE a.platform_alpha_id IS NOT NULL "
+                "ORDER BY a.created_at DESC LIMIT ?",
+                (max(1, args.limit),),
+            ).fetchall()
+    errors = 0
+    for row in rows:
+        try:
+            details = client.get_alpha(str(row["platform_alpha_id"]))
+        except Exception:  # noqa: BLE001
+            errors += 1
+            continue
+        checks = (details.get("is") or {}).get("checks") or []
+        settings = json.loads(row["settings_json"] or "{}")
+        for theme in themes_from_checks(checks):
+            key = str(theme.get("id") or theme.get("name"))
+            item = seen.setdefault(
+                key,
+                {
+                    "id": theme.get("id"),
+                    "name": theme.get("name"),
+                    "multiplier": theme.get("multiplier"),
+                    "regions": set(),
+                    "delays": set(),
+                    "universes": set(),
+                    "neutralizations": set(),
+                },
+            )
+            item["regions"].add(row["region"])
+            item["delays"].add(row["delay"])
+            item["universes"].add(row["universe"])
+            item["neutralizations"].add(settings.get("neutralization"))
+    themes = []
+    for item in seen.values():
+        row = dict(item)
+        for key in ("regions", "delays", "universes", "neutralizations"):
+            row[key] = sorted(str(value) for value in row[key] if value is not None)
+        themes.append(row)
+    themes.sort(key=lambda item: str(item.get("name") or ""))
+    print(
+        dumps(
+            {
+                "sampled_alphas": len(rows),
+                "errors": errors,
+                "themes": themes,
+                "note": "Update config/themes.yaml with ids, rules and dates.",
+            }
+        )
+    )
+    return 0
+
+
 def cmd_research_batch(args: argparse.Namespace) -> int:
     from .db.candidates import add_candidates
     from .platform.client import PlatformClient
@@ -1415,6 +1561,27 @@ def build_parser() -> argparse.ArgumentParser:
             p_note_item.add_argument("--rationale")
             p_note_item.add_argument("--priority", type=int, default=100)
         p_note_item.set_defaults(func=func)
+
+    p_themes = sub.add_parser("themes", help="Active BRAIN themes and matching")
+    themes_sub = p_themes.add_subparsers(dest="themes_command", required=True)
+    p_themes_list = themes_sub.add_parser("list", help="List active themes")
+    p_themes_list.add_argument("--region")
+    p_themes_list.add_argument("--delay", type=int)
+    p_themes_list.add_argument("--on", help="Date YYYY-MM-DD; defaults to today")
+    p_themes_list.set_defaults(func=cmd_themes_list)
+    p_themes_match = themes_sub.add_parser("match", help="Check whether settings match a theme")
+    p_themes_match.add_argument("--region", default="USA")
+    p_themes_match.add_argument("--delay", type=int, default=1)
+    p_themes_match.add_argument("--universe", default="TOP3000")
+    p_themes_match.add_argument("--neutralization", default="SLOW_AND_FAST")
+    p_themes_match.add_argument("--dataset")
+    p_themes_match.set_defaults(func=cmd_themes_match)
+    p_themes_discover = themes_sub.add_parser(
+        "discover", help="Read current theme ids from the platform via sampled alphas"
+    )
+    p_themes_discover.add_argument("--region")
+    p_themes_discover.add_argument("--limit", type=int, default=6)
+    p_themes_discover.set_defaults(func=cmd_themes_discover)
 
     p_research = sub.add_parser("research", help="Platform docs and external paper research")
     research_sub = p_research.add_subparsers(dest="research_command", required=True)

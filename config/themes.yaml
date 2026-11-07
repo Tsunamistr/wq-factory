@@ -1,0 +1,141 @@
+# BRAIN theme calendar.
+#
+# Themes are short campaigns (usually 1-4 weeks) that multiply the Quality
+# Factor of matching alphas. Multiple themes combine as:
+#
+#   sum(multipliers) - count(multipliers) + 1
+#
+# Keep this file curated from platform announcements / the local forum corpus.
+# `wq themes discover` prints the theme ids and multipliers that the platform
+# currently reports on your own alphas, which makes updating this file easy.
+#
+# Matching fields:
+#   region, delay, universe, neutralization, required_datasets
+# `recommended_datasets` is guidance for research agents, not a hard filter.
+
+themes:
+  - id: KymL6X4
+    name: USA/D1 Risk Handled Crowding Factors/Slow + Fast Factors Theme
+    kind: regular
+    region: USA
+    delay: 1
+    neutralization: [CROWDING, SLOW_AND_FAST]
+    multiplier: 2.0
+    python_multiplier: 3.0
+    starts: 2026-10-12
+    ends: 2026-11-08
+    requirements: USA, Delay 1, neutralization CROWDING or SLOW_AND_FAST. Regular 2X, Python 3X.
+    recommended_datasets:
+      - analyst4
+      - analyst9
+      - analyst10
+      - analyst11
+      - analyst14
+      - analyst15
+      - analyst27
+      - analyst69
+      - fundamental6
+      - fundamental17
+      - fundamental23
+      - fundamental28
+      - model26
+      - model30
+      - model38
+      - model50
+      - model77
+      - model109
+      - model110
+      - model138
+      - model262
+      - model264
+      - news12
+      - option8
+      - option9
+      - pv1
+      - pv37
+      - pv53
+      - pv96
+      - risk60
+      - risk68
+      - risk70
+    source: forum 44130124469015 (2026-10-09)
+
+  - id: ASI_D1_RISK_HANDLED
+    name: ASI/D1 Risk Handled Theme
+    kind: regular
+    region: ASI
+    delay: 1
+    neutralization: [CROWDING, REVERSION_AND_MOMENTUM]
+    multiplier: 2.0
+    python_multiplier: 3.0
+    starts: 2026-10-12
+    ends: 2026-11-08
+    requirements: ASI, Delay 1, neutralization CROWDING or RAM. Regular 2X, Python 3X.
+    recommended_datasets:
+      - analyst4
+      - analyst10
+      - analyst14
+      - analyst15
+      - analyst69
+      - fundamental6
+      - fundamental23
+      - model26
+      - model77
+      - model110
+      - pv1
+      - pv37
+      - risk60
+      - risk70
+    source: forum 44146527559447 (2026-10-10)
+
+  - id: 9B3qVP4
+    name: GLB/D1 Power Pool Nov`26
+    kind: power_pool
+    region: GLB
+    delay: 1
+    multiplier: 1.0
+    starts: 2026-10-26
+    ends: 2026-11-22
+    requires_power_pool: true
+    requires_amer_sharpe: 1.0
+    requirements: GLB, Delay 1, Power Pool Alpha, AMER Sharpe > 1.
+    recommended_datasets:
+      - pv1
+      - model110
+      - model77
+      - model26
+      - model109
+      - risk70
+      - model38
+      - model50
+      - analyst69
+      - model264
+      - other460
+      - fundamental23
+      - other455
+      - model138
+      - fundamental17
+      - model30
+      - fundamental28
+      - analyst15
+      - risk68
+      - fundamental72
+      - fundamental6
+      - pv37
+      - risk60
+      - pv96
+      - model262
+      - other432
+      - other496
+      - analyst14
+      - fundamental44
+      - analyst11
+      - pv53
+      - other553
+      - analyst10
+    source: forum 44522409681815 (2026-10-26)
+
+  # Dynamic pyramid themes are not fixed campaigns. The platform publishes a
+  # per-dataset `pyramidMultiplier`; the research matrix and field scan already
+  # use it. Examples observed on 2026-11-08:
+  #   USA/D1/OPTION 1.3X, USA/D1/MODEL 1.3X, GLB/D1/ANALYST 1.4X
