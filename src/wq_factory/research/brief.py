@@ -59,6 +59,55 @@ def _recent_failures(config: Config, region: str, dataset_id: str, limit: int = 
     return [row_to_dict(row) for row in rows]
 
 
+def _compact_note(
+    note: dict[str, Any] | None,
+    compact: bool,
+    short: bool = False,
+) -> dict[str, Any] | None:
+    if not note:
+        return note
+    if not compact:
+        return note
+    summary_limit = 250 if short else 500
+    family_limit = 3 if short else 5
+    question_limit = 2 if short else 3
+    return {
+        "dataset_id": note.get("dataset_id"),
+        "region": note.get("region"),
+        "cycle_count": note.get("cycle_count"),
+        "best_sharpe": note.get("best_sharpe"),
+        "best_fitness": note.get("best_fitness"),
+        "summary": str(note.get("summary") or "")[:summary_limit],
+        "tried_families": (note.get("tried_families") or [])[:family_limit],
+        "open_questions": (note.get("open_questions") or [])[:question_limit],
+    }
+
+
+def _compact_feedback(feedback: dict[str, Any], compact: bool) -> dict[str, Any]:
+    if not compact:
+        return feedback
+    trimmed = dict(feedback)
+    trimmed["recent"] = (feedback.get("recent") or [])[:5]
+    trimmed["best"] = (feedback.get("best") or [])[:3]
+    return trimmed
+
+
+def _compact_forum(posts: list[dict[str, Any]], compact: bool) -> list[dict[str, Any]]:
+    if not compact:
+        return posts
+    return [
+        {
+            "title": post.get("title"),
+            "topic": post.get("topic"),
+            "date": post.get("date"),
+            "votes": post.get("votes"),
+            "url": post.get("url"),
+            "snippet": str(post.get("snippet") or "")[:500],
+        }
+        for post in posts[:3]
+    ]
+
+
 def build_context(
     config: Config,
     *,
@@ -72,6 +121,7 @@ def build_context(
     max_papers: int = 5,
 ) -> dict[str, Any]:
     dataset_ids = dataset_ids or [dataset_id]
+    compact = bool(config.get("research.context_compact", True))
     datasets = []
     all_fields = []
     for current_id in dataset_ids:
@@ -94,7 +144,7 @@ def build_context(
     all_fields = sorted(by_id.values(), key=lambda item: item.get("score", 0), reverse=True)
     fields = all_fields[:max_fields]
     search_text = query or (dataset or {}).get("name") or dataset_id
-    docs = search_documents(config, search_text, limit=5)
+    docs = search_documents(config, search_text, limit=3 if compact else 5)
     category = str((dataset or {}).get("category") or "")
     subcategory = str((dataset or {}).get("subcategory") or "")
     field_hint = " ".join(
@@ -128,7 +178,12 @@ def build_context(
     except Exception as exc:  # noqa: BLE001
         logger.warning("Operator catalog fetch failed: %s", exc)
     operator_names = set(operators)
-    history = factor_history(config, operator_names, limit=15, dataset_id=dataset_id)
+    history = factor_history(
+        config,
+        operator_names,
+        limit=10 if compact else 15,
+        dataset_id=dataset_id,
+    )
     saturated = saturated_families(history)
     return {
         "dataset": dataset or {"id": dataset_id},
@@ -140,18 +195,14 @@ def build_context(
         "fields": fields,
         "all_field_ids": [field["id"] for field in all_fields],
         "recent_failures": _recent_failures(config, region, dataset_id),
-        "feedback": dataset_feedback(config, dataset_id),
-        "exploration_feedback": exploration_feedback(config, limit=8),
-        "research_note": get_note(config, dataset_id, region, delay, universe),
+        "feedback": _compact_feedback(dataset_feedback(config, dataset_id), compact),
+        "exploration_feedback": exploration_feedback(config, limit=5 if compact else 8),
+        "research_note": _compact_note(
+            get_note(config, dataset_id, region, delay, universe), compact
+        ),
         "recent_research_notes": [
-            {
-                "dataset_id": note.get("dataset_id"),
-                "region": note.get("region"),
-                "summary": str(note.get("summary") or "")[:400],
-                "tried_families": (note.get("tried_families") or [])[:5],
-                "open_questions": (note.get("open_questions") or [])[:3],
-            }
-            for note in recent_notes(config, limit=3)
+            _compact_note(note, True, short=True)
+            for note in recent_notes(config, limit=2 if compact else 3)
         ],
         "factor_history": history,
         "saturated_families": saturated,
@@ -171,7 +222,7 @@ def build_context(
         ],
         "platform_docs": docs,
         "papers": papers,
-        "forum_posts": forum_posts,
+        "forum_posts": _compact_forum(forum_posts, compact),
         "forum_corpus": forum_stats(config),
         "known_operators": operators or [
             "rank",

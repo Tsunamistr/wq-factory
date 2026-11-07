@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from wq_factory.config import Config
 from wq_factory.utils.time import DEFAULT_TZ, parse_iso, utc_now
@@ -665,6 +665,177 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
         "candidates": _candidate_rows(conn),
         "recent": recent,
         "by_status": by_status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# normal alphas
+
+
+def _alpha_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = _dict(row) or {}
+    item["expression_key"] = " ".join(str(item.get("expression") or "").split())
+    item["expression"] = _truncate(item.get("expression"), 220)
+    if not item.get("dataset_id"):
+        datasets = _json_loads(item.get("dataset_ids"))
+        if isinstance(datasets, list) and datasets:
+            item["dataset_id"] = str(datasets[0])
+    item["reason"] = _truncate(item.get("reason"), 180)
+    item["evaluated_at_cst"] = cst(item.get("evaluated_at"), "%m-%d %H:%M")
+    tier = str(item.get("tier") or "").upper()
+    alpha_status = str(item.get("alpha_status") or "").upper()
+    submission_status = str(item.get("submission_status") or "").upper()
+    item["eligible"] = bool(
+        tier in ("A", "B")
+        and str(item.get("hard_gate") or "").upper() == "PASS"
+        and alpha_status == "EVALUATED"
+        and item.get("platform_alpha_id")
+        and submission_status not in ("SUBMITTED", "SUBMITTING")
+    )
+    return item
+
+
+def _dedupe_expressions(rows: Iterable[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for item in rows:
+        key = str(
+            item.get("expression_key")
+            or item.get("expression")
+            or item.get("expression_hash")
+            or item.get("id")
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+        if len(result) >= limit:
+            break
+    return result
+
+
+ALPHA_SELECT = """
+    WITH latest AS (
+        SELECT e.*, ROW_NUMBER() OVER (
+            PARTITION BY e.alpha_id ORDER BY e.created_at DESC, e.id DESC
+        ) AS rn
+        FROM evaluations e
+    )
+    SELECT a.id, a.platform_alpha_id, a.status AS alpha_status, a.pool, a.expression,
+           a.expression_hash, a.tier AS alpha_tier, a.quality_score AS alpha_quality,
+           e.tier, e.hard_gate, e.quality_score, e.sharpe, e.fitness, e.turnover,
+           e.returns, e.decision, e.reason, e.created_at AS evaluated_at,
+           (SELECT c.dataset_id FROM expression_candidates c
+            WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id,
+           (SELECT c.dataset_ids FROM expression_candidates c
+            WHERE c.alpha_id = a.id LIMIT 1) AS dataset_ids,
+           (SELECT c.region FROM expression_candidates c
+            WHERE c.alpha_id = a.id LIMIT 1) AS region,
+           (SELECT c.universe FROM expression_candidates c
+            WHERE c.alpha_id = a.id LIMIT 1) AS universe,
+           (SELECT s.status FROM submissions s
+            WHERE s.alpha_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS submission_status
+    FROM latest e
+    JOIN alphas a ON a.id = e.alpha_id
+    WHERE e.rn = 1
+"""
+
+
+def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
+    tier_counts = {
+        str(row["tier"] or "UNKNOWN"): int(row["n"])
+        for row in conn.execute(
+            """
+            WITH latest AS (
+                SELECT tier, ROW_NUMBER() OVER (
+                    PARTITION BY alpha_id ORDER BY created_at DESC, id DESC
+                ) AS rn
+                FROM evaluations
+            )
+            SELECT tier, COUNT(*) AS n FROM latest WHERE rn = 1 GROUP BY tier
+            """
+        ).fetchall()
+    }
+    alpha_status = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute("SELECT status, COUNT(*) AS n FROM alphas GROUP BY status").fetchall()
+    }
+
+    compliant_rows = [
+        _alpha_row(row)
+        for row in conn.execute(
+            ALPHA_SELECT
+            + """
+            AND e.tier IN ('A', 'B')
+            AND e.hard_gate = 'PASS'
+            ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END,
+                     e.quality_score DESC, e.created_at DESC
+            LIMIT 40
+            """
+        ).fetchall()
+    ]
+    compliant = _dedupe_expressions(compliant_rows, 8)
+
+    top_rows = [
+        _alpha_row(row)
+        for row in conn.execute(
+            ALPHA_SELECT
+            + """
+            AND e.quality_score IS NOT NULL
+            ORDER BY e.quality_score DESC, e.sharpe DESC
+            LIMIT 40
+            """
+        ).fetchall()
+    ]
+    top = _dedupe_expressions(top_rows, 6)
+
+    eligible_count = int(
+        (
+            conn.execute(
+                """
+                WITH latest AS (
+                    SELECT e.*, ROW_NUMBER() OVER (
+                        PARTITION BY e.alpha_id ORDER BY e.created_at DESC, e.id DESC
+                    ) AS rn
+                    FROM evaluations e
+                )
+                SELECT COUNT(*) AS n
+                FROM latest e
+                JOIN alphas a ON a.id = e.alpha_id
+                WHERE e.rn = 1
+                  AND e.tier IN ('A', 'B')
+                  AND e.hard_gate = 'PASS'
+                  AND a.status = 'EVALUATED'
+                  AND a.platform_alpha_id IS NOT NULL
+                  AND a.id NOT IN (
+                      SELECT alpha_id FROM submissions
+                      WHERE status IN ('SUBMITTED', 'SUBMITTING')
+                  )
+                """
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+
+    submitted_count = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM submissions WHERE status = 'SUBMITTED'"
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+
+    return {
+        "counts": {
+            "tiers": tier_counts,
+            "alpha_status": alpha_status,
+            "compliant": len(compliant),
+            "eligible": eligible_count,
+            "submitted": submitted_count,
+        },
+        "top": top,
+        "compliant": compliant,
     }
 
 

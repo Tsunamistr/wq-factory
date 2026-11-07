@@ -106,6 +106,7 @@ agents:
     wq-engineer: 8
     wq-scout: 10
     wq-hypothesis: 8
+    wq-explorer: 10
   llm_max_retries: 8
   fallback_to_opencode: false
   opencode_bin: /home/ubuntu/.opencode/bin/opencode
@@ -132,12 +133,13 @@ research:
   explorer_start_delay_seconds: 45
   explorer_interval_seconds: 21600
   local_only: true
+  context_compact: true
   brief_enabled: false
   brief_interval_seconds: 3600
   brief_regions: [USA, EUR, GLB]
   brief_max_pairs: 3
-  brief_max_fields: 20
-  brief_all_fields_limit: 120
+  brief_max_fields: 12
+  brief_all_fields_limit: 80
   brief_max_papers: 5
   multi_dataset_enabled: true
   brief_neutralization: SLOW_AND_FAST

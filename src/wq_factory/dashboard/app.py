@@ -188,6 +188,14 @@ def build_superalpha(config: Config, cache: TTLCache) -> dict[str, Any]:
     return cache.get("superalpha", 10.0, factory)
 
 
+def build_alpha(config: Config, cache: TTLCache) -> dict[str, Any]:
+    def factory() -> dict[str, Any]:
+        with queries.connect_ro(config.db_path) as conn:
+            return queries.alpha_panel(conn)
+
+    return cache.get("alpha", 10.0, factory)
+
+
 def build_submission(config: Config, cache: TTLCache) -> dict[str, Any]:
     def factory() -> dict[str, Any]:
         with queries.connect_ro(config.db_path) as conn:

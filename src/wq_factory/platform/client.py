@@ -429,6 +429,10 @@ class PlatformClient:
         return self.post(f"/alphas/{alpha_id}/submit")
 
     def get_platform_setting_options(self) -> dict[str, Any]:
+        key = "platform_setting_options.json"
+        cached = read_cache(self.cache_dir, key, min(self.cache_ttl_seconds, 86400))
+        if cached is not None:
+            return cached
         self.ensure_authenticated()
         response = self.auth.session.options(f"{self.base_url}/simulations", timeout=self.timeout)
         if response.status_code != 200:
@@ -437,7 +441,9 @@ class PlatformClient:
                 status=response.status_code,
                 body=response.text,
             )
-        return response.json()
+        data = response.json()
+        write_cache(self.cache_dir, key, data)
+        return data
 
     def get_datasets(self, instrument_type: str = "EQUITY", region: str = "USA", delay: int = 1, universe: str = "TOP3000", theme: str = "false") -> dict[str, Any]:
         key = cache_key("datasets", instrument_type, region, delay, universe, theme) + ".json"
