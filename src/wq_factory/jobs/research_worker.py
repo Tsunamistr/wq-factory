@@ -8,6 +8,7 @@ from typing import Any
 
 from ..config import Config
 from ..db.candidates import add_candidates, count_new
+from ..db.leases import acquire_lease, recently_researched, release_lease
 from ..expressions.templates import generate_expressions
 from ..logging import get_logger
 from ..notifications import alert
@@ -22,8 +23,16 @@ logger = get_logger("jobs.research_worker")
 
 
 class ResearchWorker:
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        worker_name: str = "research-a",
+        role: str = "main",
+    ):
         self.config = config
+        self.worker_name = worker_name
+        self.role = role
         self._stop = threading.Event()
         self._used_datasets: set[str] = set()
         self.low_watermark = int(config.get("research.candidate_low_watermark", 40))
@@ -224,7 +233,7 @@ class ResearchWorker:
             if seeded:
                 logger.info("Seeded %s template candidates", seeded)
             current = count_new(self.config)
-        if self._repair_due() and current < self.high_watermark:
+        if self.role == "main" and self._repair_due() and current < self.high_watermark:
             repaired = run_repair(
                 self.config,
                 limit=int(self.config.get("research.repair_limit", 5)),
@@ -237,16 +246,17 @@ class ResearchWorker:
 
         self._cycles += 1
         forced_region: str | None = None
-        if (
-            self._exploration_regions
-            and self._exploration_every > 0
-            and self._cycles % self._exploration_every == 0
-        ):
+        if self.role == "explorer" and self._exploration_regions:
+            # Dedicated exploration worker: every cycle targets a non-active
+            # region in rotation. The main worker no longer forces exploration
+            # cycles, so the two workers do not duplicate each other.
             forced_region = self._exploration_regions[
                 self._exploration_index % len(self._exploration_regions)
             ]
             self._exploration_index += 1
-            logger.info("Exploration cycle: forcing region %s", forced_region)
+            logger.info(
+                "Explorer worker %s: region %s", self.worker_name, forced_region
+            )
 
         if forced_region:
             regions = [forced_region]
@@ -315,7 +325,49 @@ class ResearchWorker:
             added = self._fallback_templates(direction)
             return {"added": added, "source": "template", "reason": "no_matrix_rows"}
 
-        row = candidates[0]
+        cooldown = int(self.config.get("research.dataset_cooldown_minutes", 120))
+        lease_ttl = int(self.config.get("research.lease_ttl_seconds", 1800))
+        row = None
+        for candidate in candidates:
+            if cooldown > 0 and recently_researched(
+                self.config,
+                str(candidate["dataset_id"]),
+                str(candidate["region"]),
+                cooldown,
+            ):
+                logger.info(
+                    "Skipping %s/%s: researched within %s minutes",
+                    candidate["dataset_id"],
+                    candidate["region"],
+                    cooldown,
+                )
+                continue
+            if not acquire_lease(
+                self.config,
+                self.worker_name,
+                str(candidate["dataset_id"]),
+                str(candidate["region"]),
+                candidate.get("delay"),
+                candidate.get("universe"),
+                ttl_seconds=lease_ttl,
+            ):
+                logger.info(
+                    "Skipping %s/%s: leased by another researcher",
+                    candidate["dataset_id"],
+                    candidate["region"],
+                )
+                continue
+            row = candidate
+            break
+        if row is None:
+            return {"skipped": "all_leased", "added": 0}
+
+        lease_key = (
+            str(row["dataset_id"]),
+            str(row["region"]),
+            row.get("delay"),
+            row.get("universe"),
+        )
         self._used_datasets.add(row["dataset_id"])
         dataset_ids = [row["dataset_id"]]
         if bool(self.config.get("research.multi_dataset_enabled", True)):
@@ -337,7 +389,7 @@ class ResearchWorker:
                 max_fields=int(self.config.get("research.brief_max_fields", 20)),
                 max_papers=int(self.config.get("research.brief_max_papers", 3)),
                 agents=True,
-                explore=self._explorer_due(),
+                explore=self.role == "main" and self._explorer_due(),
                 save=True,
                 submit=False,
             )
@@ -368,8 +420,9 @@ class ResearchWorker:
                 },
             )
             hypothesis = variant.get("rationale")
-            if forced_region:
-                hypothesis = f"EXPLORATION REGION {forced_region}: {hypothesis or ''}"
+            if forced_region or self.role == "explorer":
+                tag = forced_region or str(row.get("region") or "")
+                hypothesis = f"EXPLORATION REGION {tag}: {hypothesis or ''}"
             items.append(
                 {
                     "expression": expression,
@@ -385,7 +438,7 @@ class ResearchWorker:
         ]
         candidate_dataset_ids = list(dict.fromkeys(list(dataset_ids) + exploration_ids))
         candidate_direction_id = (direction or {}).get("id")
-        if forced_region:
+        if forced_region or self.role == "explorer":
             # Exploration cycles are not attributed to the active direction.
             candidate_direction_id = None
         added = add_candidates(
@@ -405,13 +458,15 @@ class ResearchWorker:
         if added == 0:
             added = self._fallback_templates(direction)
         logger.info(
-            "Research producer: %s %s D%s %s -> %s candidates",
+            "Research producer %s: %s %s D%s %s -> %s candidates",
+            self.worker_name,
             row["dataset_id"],
             row["region"],
             row["delay"],
             row["universe"],
             added,
         )
+        release_lease(self.config, self.worker_name, *lease_key)
         return {
             "added": added,
             "dataset_id": row["dataset_id"],
@@ -423,23 +478,31 @@ class ResearchWorker:
         }
 
     def run_forever(self) -> None:
-        logger.info("Research producer started")
-        try:
-            if count_new(self.config) == 0:
-                seeded = self.seed_templates(None)
-                logger.info("Research producer seeded %s template candidates", seeded)
-        except Exception:  # noqa: BLE001
-            logger.exception("Template seeding failed")
+        logger.info(
+            "Research producer %s started (role=%s)", self.worker_name, self.role
+        )
+        if self.role == "main":
+            try:
+                if count_new(self.config) == 0:
+                    seeded = self.seed_templates(None)
+                    logger.info("Research producer seeded %s template candidates", seeded)
+            except Exception:  # noqa: BLE001
+                logger.exception("Template seeding failed")
+        else:
+            # Stagger the explorer so both workers do not hit the LLM at once.
+            self._stop.wait(
+                float(self.config.get("research.explorer_start_delay_seconds", 45))
+            )
         while not self._stop.is_set():
             started = time.time()
             try:
                 result = self.run_once()
-                logger.info("Research producer result: %s", result)
+                logger.info("Research producer %s result: %s", self.worker_name, result)
             except Exception as exc:  # noqa: BLE001
-                logger.exception("Research producer failed")
+                logger.exception("Research producer %s failed", self.worker_name)
                 alert(self.config, "ERROR", "research_producer_failed", str(exc))
             # Keep researching continuously: only wait for the part of the
             # interval that the cycle did not already consume.
             elapsed = time.time() - started
             self._stop.wait(max(0.0, self.interval - elapsed))
-        logger.info("Research producer stopped")
+        logger.info("Research producer %s stopped", self.worker_name)

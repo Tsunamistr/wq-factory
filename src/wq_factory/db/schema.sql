@@ -393,3 +393,19 @@ CREATE TABLE IF NOT EXISTS region_profiles (
   notes                TEXT,
   updated_at           TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS research_leases (
+  id           TEXT PRIMARY KEY,
+  worker       TEXT NOT NULL,
+  dataset_id   TEXT NOT NULL,
+  region       TEXT NOT NULL,
+  delay        INTEGER,
+  universe     TEXT,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_research_lease_key
+  ON research_leases(dataset_id, region, delay, universe);
+CREATE INDEX IF NOT EXISTS idx_research_lease_expires
+  ON research_leases(expires_at);

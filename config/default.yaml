@@ -110,6 +110,10 @@ research:
   explorer_enabled: true
   exploration_regions: [EUR, GLB, ASI]
   exploration_every_n_cycles: 5
+  parallel_workers: 2
+  dataset_cooldown_minutes: 60
+  lease_ttl_seconds: 1800
+  explorer_start_delay_seconds: 45
   explorer_interval_seconds: 21600
   brief_enabled: false
   brief_interval_seconds: 3600
