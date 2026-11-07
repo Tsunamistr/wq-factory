@@ -842,7 +842,13 @@ def cmd_research_arxiv(args: argparse.Namespace) -> int:
 
 def cmd_research_papers_search(args: argparse.Namespace) -> int:
     config = _config()
-    print(dumps(search_papers(config, args.query, max_results=args.limit)))
+    if args.network:
+        papers = search_papers(config, args.query, max_results=args.limit)
+    else:
+        from .research.papers import search_local_papers
+
+        papers = search_local_papers(config, args.query, max_results=args.limit)
+    print(dumps(papers))
     return 0
 
 
@@ -1335,9 +1341,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_forum_promote.set_defaults(func=cmd_research_forum_promote)
     p_research_papers = research_sub.add_parser("papers", help="Paper library: arXiv, OpenAlex, local PDFs")
     papers_sub = p_research_papers.add_subparsers(dest="papers_command", required=True)
-    p_papers_search = papers_sub.add_parser("search", help="Search arXiv, OpenAlex and the local library")
+    p_papers_search = papers_sub.add_parser("search", help="Search the local paper library (use --network for arXiv/OpenAlex)")
     p_papers_search.add_argument("query")
     p_papers_search.add_argument("--limit", type=int, default=5)
+    p_papers_search.add_argument("--network", action="store_true", help="Also query arXiv/OpenAlex/CrossRef")
     p_papers_search.set_defaults(func=cmd_research_papers_search)
     p_papers_ingest = papers_sub.add_parser("ingest", help="Ingest a local paper (PDF, DOCX, EPUB, HTML, MD, TXT, RTF) or directory")
     p_papers_ingest.add_argument("path")

@@ -22,7 +22,7 @@ from ..platform.client import PlatformClient
 from ..policies.direction import get_active_direction
 from ..policies.pools import expression_fields
 from ..utils.json import dumps
-from .papers import promote_papers_to_ideas, search_papers
+from .papers import promote_papers_to_ideas, search_local_papers, search_papers
 from .docs import search_documents
 from .feedback import dataset_feedback, exploration_feedback
 from .fields import scan_fields
@@ -101,8 +101,11 @@ def build_context(
         str(field.get("description") or "")[:80] for field in fields[:2]
     )
     paper_query = " ".join(part for part in (search_text, category, subcategory, field_hint) if part)
+    local_only = bool(config.get("research.local_only", True))
     try:
-        papers = search_papers(config, paper_query, max_results=max_papers)
+        papers = search_local_papers(config, paper_query, max_results=max_papers)
+        if not papers and not local_only:
+            papers = search_papers(config, paper_query, max_results=max_papers)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Paper search failed: %s", exc)
         papers = []
@@ -111,7 +114,7 @@ def build_context(
     except Exception as exc:  # noqa: BLE001
         logger.warning("Local forum search failed: %s", exc)
         forum_posts = []
-    if not forum_posts:
+    if not forum_posts and not local_only:
         try:
             forum_posts = search_forum(config, search_text, max_results=5)
         except Exception as exc:  # noqa: BLE001

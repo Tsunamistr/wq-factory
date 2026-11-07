@@ -11,9 +11,9 @@ from ..platform.client import PlatformClient
 from ..research.docs import search_documents
 from ..research.feedback import dataset_feedback
 from ..research.fields import scan_fields
-from ..research.forum import search_forum
+from ..research.forum_local import search_forum_local
 from ..research.history import factor_history
-from ..research.papers import search_papers
+from ..research.papers import search_local_papers
 
 
 def _tool(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -66,13 +66,13 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     ),
     "search_papers": _tool(
         "search_papers",
-        "Search arXiv, OpenAlex and the local paper library; returns title and abstract.",
+        "Search the local paper library only (uploaded PDFs/MD and cached metadata). No network access.",
         {"query": {"type": "string"}, "max_results": {"type": "integer", "default": 5}},
         ["query"],
     ),
     "search_forum": _tool(
         "search_forum",
-        "Search BRAIN forum posts (may be blocked by Cloudflare).",
+        "Search the local BRAIN forum corpus only. No network access.",
         {"query": {"type": "string"}, "max_results": {"type": "integer", "default": 5}},
         ["query"],
     ),
@@ -164,9 +164,9 @@ def execute_tool(config: Config, name: str, arguments: dict[str, Any]) -> Any:
     if name == "search_docs":
         return search_documents(config, str(arguments["query"]), limit=int(arguments.get("limit", 5)))
     if name == "search_papers":
-        return search_papers(config, str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
+        return search_local_papers(config, str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
     if name == "search_forum":
-        return search_forum(config, str(arguments["query"]), max_results=int(arguments.get("max_results", 5)))
+        return search_forum_local(config, str(arguments["query"]), limit=int(arguments.get("max_results", 5)))
     if name == "get_factor_history":
         return factor_history(
             config,

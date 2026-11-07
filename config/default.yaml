@@ -131,6 +131,7 @@ research:
   lease_ttl_seconds: 1800
   explorer_start_delay_seconds: 45
   explorer_interval_seconds: 21600
+  local_only: true
   brief_enabled: false
   brief_interval_seconds: 3600
   brief_regions: [USA, EUR, GLB]

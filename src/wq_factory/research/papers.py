@@ -413,9 +413,14 @@ def ingest_directory(
         return 0
     count = 0
     for path in sorted(root.rglob("*")):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
-            if ingest_document(config, path):
-                count += 1
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            continue
+        relative = path.relative_to(root)
+        if any(part.startswith("forum_") for part in relative.parts):
+            # The forum corpus is imported into forum_posts, not papers.
+            continue
+        if ingest_document(config, path):
+            count += 1
     return count
 
 
@@ -496,6 +501,32 @@ def save_papers(config: Config, papers: list[dict[str, Any]]) -> list[str]:
             )
             saved.append(paper_id)
     return saved
+
+
+def search_local_papers(
+    config: Config,
+    query: str,
+    max_results: int = 5,
+) -> list[dict[str, Any]]:
+    """Search only papers already stored locally. Never touches the network."""
+    combined: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(paper: dict[str, Any]) -> bool:
+        key = _clean(paper.get("title") or "").lower()[:90]
+        if not key or key in seen:
+            return False
+        seen.add(key)
+        combined.append(paper)
+        return len(combined) >= max_results
+
+    for paper in search_library(config, query, max_results, strict=True):
+        if add(paper):
+            return combined
+    for paper in search_library(config, query, max_results, strict=False):
+        if add(paper):
+            break
+    return combined
 
 
 def search_papers(config: Config, query: str, max_results: int = 5) -> list[dict[str, Any]]:
