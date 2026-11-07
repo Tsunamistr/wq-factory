@@ -695,8 +695,11 @@ def _alpha_row(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
-def _dedupe_expressions(rows: Iterable[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+def _dedupe_expressions(
+    rows: Iterable[dict[str, Any]], limit: int, *, dedupe_metrics: bool = False
+) -> list[dict[str, Any]]:
     seen: set[str] = set()
+    seen_metrics: set[tuple[Any, ...]] = set()
     result: list[dict[str, Any]] = []
     for item in rows:
         key = str(
@@ -707,11 +710,27 @@ def _dedupe_expressions(rows: Iterable[dict[str, Any]], limit: int) -> list[dict
         )
         if key in seen:
             continue
+        if dedupe_metrics and item.get("sharpe") is not None:
+            metric_key = (
+                round(num_float(item.get("sharpe")), 2),
+                round(num_float(item.get("fitness")), 2),
+                round(num_float(item.get("turnover")), 3),
+            )
+            if metric_key in seen_metrics:
+                continue
+            seen_metrics.add(metric_key)
         seen.add(key)
         result.append(item)
         if len(result) >= limit:
             break
     return result
+
+
+def num_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 ALPHA_SELECT = """
@@ -782,12 +801,12 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
             ALPHA_SELECT
             + """
             AND e.quality_score IS NOT NULL
-            ORDER BY e.quality_score DESC, e.sharpe DESC
+            ORDER BY e.sharpe DESC, e.fitness DESC, e.quality_score DESC
             LIMIT 40
             """
         ).fetchall()
     ]
-    top = _dedupe_expressions(top_rows, 6)
+    top = _dedupe_expressions(top_rows, 6, dedupe_metrics=True)
 
     eligible_count = int(
         (
@@ -826,6 +845,25 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
         or 0
     )
 
+    eligible_list = [
+        _alpha_row(row)
+        for row in conn.execute(
+            ALPHA_SELECT
+            + """
+            AND e.tier IN ('A', 'B')
+            AND e.hard_gate = 'PASS'
+            AND a.status = 'EVALUATED'
+            AND a.platform_alpha_id IS NOT NULL
+            AND a.id NOT IN (
+                SELECT alpha_id FROM submissions WHERE status IN ('SUBMITTED', 'SUBMITTING')
+            )
+            ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END,
+                     e.quality_score DESC, e.created_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+    ]
+
     return {
         "counts": {
             "tiers": tier_counts,
@@ -834,6 +872,7 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
             "eligible": eligible_count,
             "submitted": submitted_count,
         },
+        "eligible_list": eligible_list,
         "top": top,
         "compliant": compliant,
     }

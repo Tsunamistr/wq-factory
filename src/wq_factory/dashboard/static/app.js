@@ -11,6 +11,7 @@
     summary: boot.summary || null,
     timeseries: boot.timeseries || null,
     research: boot.research || null,
+    alpha: boot.alpha || null,
     superalpha: boot.superalpha || null,
     submission: boot.submission || null,
     health: boot.health || null,
@@ -324,87 +325,104 @@
             <div class="direction-id"><b>${esc(d.id)}</b></div>
             <div class="direction-meta">${esc(d.region)} · D${esc(d.delay)} · ${esc(d.universe)}</div>
           </div>
-          <div class="direction-thesis">${esc(d.thesis || "no thesis recorded")}</div>
+          <div class="direction-thesis wrap2">${esc(d.thesis || "no thesis recorded")}</div>
           <div class="direction-stats">
             <span>DAYS <b>${fmt(d.days_active)}</b></span>
             <span>SUBMITTABLE <b>${fmt(d.submittable_count)}</b></span>
             <span>SIM <b>${fmt(d.sim_count)}</b></span>
-            <span>SUBMITTED <b>${fmt(d.submitted_count)}</b></span>
-            <span>FAMILY <b>${esc(d.dataset_family || "--")}</b></span>
-            <span>UPDATED <b>${esc(d.updated_at_cst || "--")}</b></span>
           </div>
         </div>`
-      : `<div class="empty">no ACTIVE direction</div>`;
+      : `<div class="empty-state"><div class="glyph">[ ]</div><div class="title">NO ACTIVE DIRECTION</div></div>`;
 
-    const sources = (r.sources || [])
-      .map((source) => {
-        const statuses = source.statuses || {};
-        const total = Math.max(1, num(source.total));
-        const segments = ["NEW", "QUEUED", "SIMULATED", "REJECTED", "DEAD"]
-          .map((key) => {
-            const value = num(statuses[key]);
-            if (!value) return "";
-            const cls = key === "NEW" ? "new" : key === "QUEUED" ? "queued" : key === "REJECTED" || key === "DEAD" ? "rejected" : "";
-            return `<i class="${cls}" style="width:${(value / total) * 100}%" title="${key} ${value}"></i>`;
-          })
-          .join("");
-        return `<div class="source-row">
-          <span class="source-name">${esc(source.source)}</span>
-          <span class="source-track">${segments}</span>
-          <span class="source-total">${fmt(source.total)}</span>
+    const st = r.candidate_status || {};
+    const total = Math.max(1, Object.values(st).reduce((sum, value) => sum + num(value), 0));
+    const segments = [
+      ["NEW", "b-new", st.NEW],
+      ["QUEUED", "b-queued", st.QUEUED],
+      ["SIM", "b-sim", st.SIMULATED],
+      ["REJ", "b-rej", num(st.REJECTED) + num(st.DEAD)],
+    ];
+    const buffer = `<div class="buffer-line">
+        <div class="buffer-track">${segments
+          .map(([label, cls, value]) => `<i class="${cls}" style="width:${(num(value) / total) * 100}%" title="${label} ${fmt(value)}"></i>`)
+          .join("")}</div>
+      </div>
+      <div class="buffer-legend">${segments
+        .map(([label, , value]) => `<span>${label} <b>${fmt(value)}</b></span>`)
+        .join("")}</div>`;
+
+    const candidates = (r.candidates || [])
+      .slice(0, 5)
+      .map((c) => {
+        const dataset = c.dataset_id || "--";
+        const tone = toneFor(c.status) === "bad" ? "bad" : toneFor(c.status) === "good" ? "good" : "cyan";
+        return `<div class="feed-row">
+          <span class="feed-time">${esc((c.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-dot ${tone}"></span>
+          <span class="feed-main">
+            <span class="feed-title">${esc(dataset)} <span class="muted">· ${esc(c.source_group || c.source || "?")}</span></span>
+            <span class="feed-sub" title="${esc(c.expression || "")}">${esc(c.expression || "--")}</span>
+          </span>
+          <span class="feed-status">${esc(c.status || "?")}</span>
         </div>`;
       })
       .join("");
 
-    const candidates = (r.candidates || [])
-      .slice(0, 8)
-      .map((c) => {
-        const dataset = c.dataset_id || "--";
-        return `<tr>
-          <td class="muted" style="white-space:nowrap">${esc(c.created_at_cst || "--")}</td>
-          <td>${esc(c.source_group || c.source || "--")}</td>
-          <td class="dim"><span class="ellipsis" style="max-width:110px" title="${esc(dataset)}">${esc(dataset)}</span></td>
-          <td class="muted">${esc(c.region || "--")}</td>
-          <td>${badge(c.status, toneFor(c.status))}</td>
-          <td class="dim"><span class="ellipsis" style="max-width:280px" title="${esc(c.expression)}">${esc(c.expression || "--")}</span></td>
-        </tr>`;
-      })
-      .join("");
-
-    const notes = (r.notes || [])
-      .slice(0, 3)
-      .map(
-        (n) => `<div class="ready-item">
-          <div class="ready-top">
-            <span><b class="cyan">${esc(n.dataset_id)}</b> <span class="muted">${esc(n.region)} · D${esc(n.delay)} · ${esc(n.universe)}</span></span>
-            <span class="ready-score">S ${fmtFloat(n.best_sharpe, 2)} / F ${fmtFloat(n.best_fitness, 2)}</span>
-          </div>
-          <div class="ready-sel wrap2">${esc(n.summary || "--")}</div>
-          <div class="ready-meta">cycle ${fmt(n.cycle_count)} · ${esc(n.worker || "?")} · open questions ${fmt(n.open_questions_count)} · ${esc(n.updated_at_cst || "")}</div>
-        </div>`
-      )
-      .join("");
-
     setHTML(
       "#research-body",
-      `<div class="subhead">DIRECTION</div>
-       ${direction}
-       <div class="subhead">CANDIDATE BUFFER / SOURCE</div>
-       ${sources || `<div class="empty">no candidates</div>`}
-       <div class="subhead">RECENT CANDIDATES</div>
-       <div class="table-wrap"><table class="term-table">
-         <thead><tr><th>TIME</th><th>SRC</th><th>DATASET</th><th>REG</th><th>STATUS</th><th>EXPRESSION</th></tr></thead>
-         <tbody>${candidates || `<tr><td colspan="6" class="empty">no candidates</td></tr>`}</tbody>
-       </table></div>
-       <div class="subhead">RESEARCH NOTES</div>
-       ${notes || `<div class="empty">no research notes</div>`}`
+      `${direction}
+       <div class="subhead">CANDIDATE BUFFER</div>
+       ${buffer}
+       <div class="subhead">LATEST CANDIDATES</div>
+       <div class="feed">${candidates || `<div class="empty">no candidates</div>`}</div>`
     );
 
     const meta = $("#research-meta");
     if (meta) {
-      const candidateTotal = Object.values(r.candidate_status || {}).reduce((total, value) => total + num(value), 0);
-      meta.textContent = `${fmt(candidateTotal)} BUFFERED · LAST CANDIDATE ${r.activity?.last_candidate_at || "--"}`;
+      const candidateTotal = Object.values(r.candidate_status || {}).reduce((sum, value) => sum + num(value), 0);
+      meta.textContent = `${fmt(candidateTotal)} BUFFERED · LAST ${r.activity?.last_candidate_at || "--"}`;
     }
+  }
+
+  // ------------------------------------------------------------- normal alpha
+
+  function alphaCard(a) {
+    return `<div class="alpha-card ready">
+      <div class="alpha-card-top">
+        <span class="alpha-card-id"><b>${esc(a.platform_alpha_id || a.id)}</b>
+          <span class="alpha-card-meta">${esc(a.region || "--")} · ${esc(a.universe || "--")} · ${esc(a.dataset_id || "--")}</span>
+        </span>
+        <span class="alpha-card-score">S ${fmtFloat(a.sharpe)} / F ${fmtFloat(a.fitness)}</span>
+      </div>
+      <div class="alpha-card-expr">${esc(a.expression || "--")}</div>
+      <div class="alpha-card-foot">
+        ${badge(a.tier, toneFor(a.tier))}
+        <span>T ${fmtFloat(a.turnover, 3)}</span>
+        <span>Q ${fmtFloat(a.quality_score, 3)}</span>
+        ${a.pool ? `<span>${esc(a.pool)}</span>` : ""}
+      </div>
+    </div>`;
+  }
+
+  function renderAlpha(a) {
+    if (!a) return;
+    const counts = a.counts || {};
+    const eligible = a.eligible_list && a.eligible_list.length
+      ? a.eligible_list
+      : (a.compliant || []).filter((item) => item.eligible);
+    setHTML(
+      "#alpha-body",
+      eligible.length
+        ? `<div class="alpha-list">${eligible.map(alphaCard).join("")}</div>`
+        : `<div class="empty-state">
+             <div class="glyph">[ ]</div>
+             <div class="title">NO SUBMITTABLE ALPHA</div>
+             <div class="sub">当前没有通过全部提交条件的普通 Alpha</div>
+           </div>`
+    );
+
+    const meta = $("#alpha-meta");
+    if (meta) meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE`;
   }
 
   // -------------------------------------------------------------- superalpha
@@ -412,87 +430,67 @@
   function renderSuperalpha(s) {
     if (!s) return;
     const counts = s.variant_counts || {};
-    const order = ["QUEUED", "RUNNING", "CHECK", "READY", "REJECTED", "SUBMITTED"];
-    const badges = order
-      .map((key) => `<span class="stat" style="border-left:0;padding:0 9px 0 0"><span class="k">${key}</span>${badge(fmt(counts[key] || 0), toneFor(key))}</span>`)
-      .join("");
-
     const ready = (s.ready || [])
-      .slice(0, 5)
+      .slice(0, 3)
       .map(
         (v) => `<div class="ready-item">
           <div class="ready-top">
             <span><b class="cyan">${esc(v.alpha_id || v.id)}</b> <span class="muted">${esc(v.region || "?")} · ${esc(v.universe || "?")}</span></span>
-            <span class="ready-score">SCORE ${fmtFloat(v.score, 3)}</span>
+            <span class="ready-score">${fmtFloat(v.score, 3)}</span>
           </div>
           <div class="ready-sel wrap2">${esc(v.selection || "--")} <span class="muted">// ${esc(v.combo || "--")}</span></div>
-          <div class="ready-meta">${esc(v.reason || "")} · ${esc(v.updated_at_cst || "")}</div>
         </div>`
       )
       .join("");
 
     const active = (s.active || [])
+      .slice(0, 3)
       .map(
-        (a) => `<tr>
-          <td><b>${esc(a.platform_alpha_id || a.id)}</b></td>
-          <td class="num good">${fmtFloat(a.sharpe)}</td>
-          <td class="num">${fmtFloat(a.fitness)}</td>
-          <td class="num muted">${fmtFloat(a.turnover, 3)}</td>
-          <td class="num muted">${fmtFloat(a.returns, 3)}</td>
-        </tr>`
-      )
-      .join("");
-
-    const recent = (s.recent_variants || [])
-      .slice(0, 6)
-      .map(
-        (v) => `<tr>
-          <td class="muted" style="white-space:nowrap">${esc(v.updated_at_cst || "--")}</td>
-          <td><b>${esc(v.alpha_id || v.id)}</b></td>
-          <td>${badge(v.status, toneFor(v.status))}</td>
-          <td class="dim"><span class="ellipsis" style="max-width:230px" title="${esc(v.reason || "")}">${esc(v.reason || "--")}</span></td>
-        </tr>`
-      )
-      .join("");
-
-    const submits = (s.submit_attempts || [])
-      .slice(0, 5)
-      .map(
-        (a) => `<div class="ready-item">
-          <div class="ready-top">
-            <span class="muted">${esc(a.created_at_cst || "--")}</span>
-            ${badge(a.result_status || a.status, toneFor(a.result_status || a.status))}
+        (item) => `<div class="alpha-card ready">
+          <div class="alpha-card-top">
+            <span class="alpha-card-id"><b>${esc(item.platform_alpha_id || item.id)}</b>
+              <span class="alpha-card-meta">${esc(item.combo || "--")}</span>
+            </span>
+            <span class="alpha-card-score">S ${fmtFloat(item.sharpe)} / F ${fmtFloat(item.fitness)}</span>
           </div>
-          <div class="ready-sel">${esc(a.reason || "--")}</div>
+          <div class="alpha-card-foot">
+            <span>T ${fmtFloat(item.turnover, 3)}</span>
+            <span>RET ${fmtFloat(item.returns, 3)}</span>
+            ${badge("ACTIVE", "good")}
+          </div>
         </div>`
       )
       .join("");
 
+    const last = (s.submit_attempts || [])[0];
+    const lastTone = toneFor(last?.result_status || last?.status);
+    const lastText = last?.reason || (lastTone === "good" ? "submitted to platform" : "no reason recorded");
+    const lastSubmit = last
+      ? `<div class="feed-row">
+          <span class="feed-time">${esc((last.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-dot ${lastTone === "good" ? "good" : "bad"}"></span>
+          <span class="feed-main"><span class="feed-title" title="${esc(lastText)}">${esc(lastText)}</span></span>
+          ${badge(last.result_status || last.status, lastTone)}
+        </div>`
+      : `<div class="empty">no submit attempts</div>`;
+
     setHTML(
       "#superalpha-body",
-      `<div class="badge-row">${badges}</div>
-       <div class="ready-meta" style="margin-top:6px">TODAY SIM ${fmt(s.today?.succeeded)} OK · ${fmt(s.today?.failed)} FAIL · ${fmt(s.today?.running)} RUN · ${fmt(s.today?.queued)} QUEUE · ACTIVE ${fmt(s.active_count)}</div>
-       <div class="subhead">READY / TOP SCORE</div>
+      `<div class="stat-rail">
+         <div class="stat-cell"><b class="good">${fmt(counts.READY)}</b><span>READY</span></div>
+         <div class="stat-cell"><b class="good">${fmt(s.active_count)}</b><span>ACTIVE</span></div>
+         <div class="stat-cell"><b class="${num(s.today?.failed) ? "warn" : "good"}">${fmt(s.today?.succeeded)}</b><span>OK / ${fmt(s.today?.failed)} FAIL</span></div>
+       </div>
+       <div class="subhead">READY / TOP 3</div>
        ${ready || `<div class="empty">no READY variants</div>`}
        <div class="subhead">ACTIVE</div>
-       ${
-         active
-           ? `<div class="table-wrap"><table class="term-table">
-               <thead><tr><th>ALPHA</th><th class="num">SHARPE</th><th class="num">FITNESS</th><th class="num">TURN</th><th class="num">RET</th></tr></thead>
-               <tbody>${active}</tbody></table></div>`
-           : `<div class="empty">no ACTIVE superalpha</div>`
-       }
-       <div class="subhead">RECENT VARIANTS</div>
-       <div class="table-wrap"><table class="term-table"><tbody>${recent || `<tr><td class="empty">no variants</td></tr>`}</tbody></table></div>
-       <div class="subhead">SUBMIT ATTEMPTS</div>
-       ${submits || `<div class="empty">no submit attempts</div>`}`
+       ${active ? `<div class="alpha-list">${active}</div>` : `<div class="empty">no ACTIVE superalpha</div>`}
+       <div class="subhead">LAST SUBMIT</div>
+       <div class="feed">${lastSubmit}</div>`
     );
 
     const meta = $("#superalpha-meta");
-    if (meta) {
-      const readyCount = num(counts.READY);
-      meta.textContent = `${fmt(readyCount)} READY · ${fmt(s.active_count)} ACTIVE · ${fmt((s.submit_attempts || []).length)} RECENT ATTEMPTS`;
-    }
+    if (meta) meta.textContent = `${fmt(counts.READY)} READY · ${fmt(s.active_count)} ACTIVE · QUEUE ${fmt(counts.QUEUED)}`;
   }
 
   // --------------------------------------------------------------- submission
@@ -504,28 +502,36 @@
     const dailyMax = num(s.daily_max, 3);
     const percent = dailyMax ? (total / dailyMax) * 100 : 0;
     const tone = total >= dailyMax ? "warn" : "good";
+
     const candidates = (s.candidates || [])
-      .slice(0, 5)
+      .slice(0, 3)
       .map(
-        (c) => `<tr>
-          <td>${badge(c.tier, c.tier === "A" ? "good" : "warn")}</td>
-          <td class="dim"><span class="ellipsis" style="max-width:96px" title="${esc(c.dataset_id || "")}">${esc(c.dataset_id || "--")}</span></td>
-          <td class="num good">${fmtFloat(c.sharpe)}</td>
-          <td class="num">${fmtFloat(c.fitness)}</td>
-          <td class="num muted">${fmtFloat(c.quality_score, 3)}</td>
-        </tr>`
+        (c) => `<div class="feed-row">
+          <span class="feed-time">${badge(c.tier, c.tier === "A" ? "good" : "warn")}</span>
+          <span class="feed-dot cyan"></span>
+          <span class="feed-main">
+            <span class="feed-title">${esc(c.dataset_id || "--")}</span>
+            <span class="feed-sub">S ${fmtFloat(c.sharpe)} · F ${fmtFloat(c.fitness)} · Q ${fmtFloat(c.quality_score, 3)}</span>
+          </span>
+          <span class="feed-status">${esc(c.pool || "")}</span>
+        </div>`
       )
       .join("");
+
     const recent = (s.recent || [])
-      .slice(0, 6)
-      .map(
-        (x) => `<tr>
-          <td class="muted" style="white-space:nowrap">${esc(x.submitted_at_cst || x.created_at_cst || "--")}</td>
-          <td>${badge(x.tier || "?", x.tier === "A" ? "good" : "warn")}</td>
-          <td>${badge(x.status, toneFor(x.status))}</td>
-          <td class="dim"><span class="ellipsis" style="max-width:240px" title="${esc(x.reject_reason || "")}">${esc(x.reject_reason || "--")}</span></td>
-        </tr>`
-      )
+      .slice(0, 3)
+      .map((x) => {
+        const tone = toneFor(x.status);
+        const dot = tone === "good" ? "good" : tone === "warn" ? "warn" : tone === "bad" ? "bad" : "";
+        return `<div class="feed-row">
+          <span class="feed-time">${esc((x.submitted_at_cst || x.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-dot ${dot}"></span>
+          <span class="feed-main">
+            <span class="feed-title">${esc(x.tier || "?")} · ${esc(x.status || "?")}</span>
+            <span class="feed-sub" title="${esc(x.reject_reason || "")}">${esc(x.reject_reason || "no rejection reason")}</span>
+          </span>
+        </div>`;
+      })
       .join("");
 
     const cutoff = s.cutoff_reached === null || s.cutoff_reached === undefined
@@ -539,26 +545,18 @@
       `<div class="big-stat">
          <strong class="${tone}">${fmt(total)}</strong>
          <span>/ ${fmt(dailyMax)} TODAY</span>
-         <span class="limit">MIN ${fmt(s.daily_min)} · A ${fmt(counts.A)} · B ${fmt(counts.B)}</span>
        </div>
        ${bar(percent, total >= dailyMax ? "warn" : "")}
        <div class="kv"><span class="k">CUTOFF</span><span class="v">${esc(s.cutoff_at_cst || "--")} · ${esc(cutoff)}</span></div>
-       <div class="kv"><span class="k">CYCLE RESET</span><span class="v">${esc(s.cycle_end_cst || "--")} · ${esc(duration(s.seconds_to_reset))}</span></div>
-       <div class="kv"><span class="k">AUTO SUBMIT</span><span class="v">${s.auto_submit ? "ON" : "OFF"}</span></div>
+       <div class="kv"><span class="k">RESET</span><span class="v">${esc(s.cycle_end_cst || "--")} · ${esc(duration(s.seconds_to_reset))}</span></div>
        <div class="subhead">CANDIDATES</div>
-       ${
-         candidates
-           ? `<div class="table-wrap"><table class="term-table">
-               <thead><tr><th>TIER</th><th>DATASET</th><th class="num">S</th><th class="num">F</th><th class="num">Q</th></tr></thead>
-               <tbody>${candidates}</tbody></table></div>`
-           : `<div class="empty">no tier A/B candidate right now</div>`
-       }
-       <div class="subhead">RECENT SUBMISSIONS</div>
-       <div class="table-wrap"><table class="term-table"><tbody>${recent || `<tr><td class="empty">no submission records</td></tr>`}</tbody></table></div>`
+       <div class="feed">${candidates || `<div class="empty">no tier A/B candidate right now</div>`}</div>
+       <div class="subhead">RECENT</div>
+       <div class="feed">${recent || `<div class="empty">no submission records</div>`}</div>`
     );
 
     const meta = $("#submission-meta");
-    if (meta) meta.textContent = `TODAY ${fmt(total)}/${fmt(dailyMax)} · CUTOFF ${s.cutoff_at_cst || "--"}`;
+    if (meta) meta.textContent = `TODAY ${fmt(total)}/${fmt(dailyMax)} · ${cutoff}`;
   }
 
   // ----------------------------------------------------------------- health
@@ -780,6 +778,15 @@
     }
   }
 
+  async function refreshAlpha() {
+    try {
+      state.alpha = await getJSON("/api/alpha");
+      renderAlpha(state.alpha);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   async function refreshSubmission() {
     try {
       state.submission = await getJSON("/api/submission");
@@ -889,6 +896,10 @@
     }, 30000);
     window.setInterval(() => {
       if (document.hidden) return;
+      refreshAlpha();
+    }, 30000);
+    window.setInterval(() => {
+      if (document.hidden) return;
       refreshSuperalpha();
     }, 30000);
     window.setInterval(() => {
@@ -910,6 +921,7 @@
     renderPipeline(state.summary, state.timeseries);
     renderThroughput(state.timeseries, state.summary);
     renderResearch(state.research);
+    renderAlpha(state.alpha);
     renderSuperalpha(state.superalpha);
     renderSubmission(state.submission);
     renderHealth(state.health);

@@ -218,6 +218,7 @@ def build_boot(config: Config, cache: TTLCache) -> dict[str, Any]:
         "summary": lambda: build_summary(config, cache),
         "timeseries": lambda: build_timeseries(config, cache),
         "research": lambda: build_research(config, cache),
+        "alpha": lambda: build_alpha(config, cache),
         "superalpha": lambda: build_superalpha(config, cache),
         "submission": lambda: build_submission(config, cache),
         "health": lambda: build_health(config, cache),
@@ -317,6 +318,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/research":
                 self._json(build_research(config, cache))
+                return
+            if path == "/api/alpha":
+                self._json(build_alpha(config, cache))
                 return
             if path == "/api/superalpha":
                 self._json(build_superalpha(config, cache))

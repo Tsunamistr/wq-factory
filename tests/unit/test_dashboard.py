@@ -39,3 +39,14 @@ def test_timeseries_has_24_buckets(config):
     assert len(payload["hours"]) == 24
     assert payload["totals"]["sim_ok"] == 0
     assert "candidates" in payload["hours"][0]
+
+
+def test_alpha_panel_empty_database(config):
+    conn = queries.connect_ro(config.db_path)
+    try:
+        payload = queries.alpha_panel(conn)
+    finally:
+        conn.close()
+    assert payload["counts"]["eligible"] == 0
+    assert payload["top"] == []
+    assert payload["compliant"] == []
