@@ -504,6 +504,45 @@ class PlatformClient:
         write_cache(self.cache_dir, key, data)
         return data
 
+    def _list_alphas(self, params: dict[str, Any], max_pages: int = 5) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        offset = 0
+        for _ in range(max_pages):
+            payload = self.get_json(
+                "/users/self/alphas",
+                params={**params, "limit": 100, "offset": offset},
+            )
+            batch = payload.get("results") or []
+            results.extend(batch)
+            if len(batch) < 100:
+                break
+            offset += 100
+        return results
+
+    def get_submitted_alphas(self) -> list[dict[str, Any]]:
+        """Submitted alphas that make up the self-correlation pool.
+
+        The endpoint has no reliable "submitted" filter, so combine ACTIVE
+        alphas with the PowerPoolSelected tag and keep only rows that actually
+        have a dateSubmitted.
+        """
+        self.ensure_authenticated()
+        seen: dict[str, dict[str, Any]] = {}
+        for params in ({"status": "ACTIVE"}, {"tag": "PowerPoolSelected"}):
+            try:
+                for alpha in self._list_alphas(params):
+                    alpha_id = str(alpha.get("id") or "")
+                    if not alpha_id:
+                        continue
+                    submitted = bool(alpha.get("dateSubmitted")) or str(
+                        alpha.get("status") or ""
+                    ).upper() in {"ACTIVE", "OS", "SUBMITTED"}
+                    if submitted:
+                        seen[alpha_id] = alpha
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Submitted alpha listing failed: %s", exc)
+        return list(seen.values())
+
     def get_operators(self, force: bool = False) -> list[dict[str, Any]]:
         key = "operators.json"
         if not force:

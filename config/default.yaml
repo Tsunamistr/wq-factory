@@ -63,6 +63,7 @@ submission:
   tier_b_max_per_day: 1
   family_dedup: true
   exclude_submitted_families: true
+  family_cache_ttl_seconds: 86400
   max_per_dataset_per_day: 1
   correlation_threshold: 0.7
   power_pool_require_theme: true

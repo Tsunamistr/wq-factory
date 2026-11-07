@@ -8,6 +8,7 @@ from typing import Any
 from ..config import Config
 from ..db.connection import connection, row_to_dict
 from ..expressions.hash import normalize_expression
+from ..platform.cache import read_cache, write_cache
 from ..platform.client import PlatformClient
 from ..research.history import expression_family
 from ..logging import get_logger
@@ -72,6 +73,49 @@ def can_submit(config: Config, tier: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+
+def _submitted_families(config: Config, operators: set[str]) -> set[str]:
+    """Families already in the platform self-correlation pool.
+
+    Local submissions are always included. The platform list is cached for a
+    day because the submitted pool changes slowly and the endpoint is slow.
+    """
+    families: set[str] = set()
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT a.expression FROM submissions s JOIN alphas a ON a.id = s.alpha_id "
+            "WHERE s.status IN ('SUBMITTED','SUBMITTING')"
+        ).fetchall()
+    for row in rows:
+        expression = str(row["expression"] or "")
+        families.add(
+            expression_family(expression, operators)
+            if operators
+            else normalize_expression(expression)
+        )
+    cache_dir = config.data_dir / "cache"
+    ttl = float(config.get("submission.family_cache_ttl_seconds", 86400))
+    cached = read_cache(cache_dir, "submitted_families.json", ttl)
+    if cached is None:
+        remote: set[str] = set()
+        try:
+            client = PlatformClient.from_config(config)
+            for alpha in client.get_submitted_alphas():
+                code = str((alpha.get("regular") or {}).get("code") or "")
+                if code:
+                    remote.add(
+                        expression_family(code, operators)
+                        if operators
+                        else normalize_expression(code)
+                    )
+            write_cache(cache_dir, "submitted_families.json", sorted(remote))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Submitted family refresh failed: %s", exc)
+        cached = sorted(remote)
+    families.update(str(item) for item in cached or [])
+    return families
+
+
 def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
     query = """
         WITH latest AS (
@@ -101,24 +145,14 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         LIMIT ?
     """
     operators = _operator_names(config)
-    submitted_families: set[str] = set()
+    submitted_families = (
+        _submitted_families(config, operators)
+        if bool(config.get("submission.exclude_submitted_families", True))
+        else set()
+    )
     submitted_datasets_today: dict[str, int] = {}
     with connection(config) as conn:
         rows = conn.execute(query, (max(limit * 10, 50),)).fetchall()
-        if bool(config.get("submission.exclude_submitted_families", True)):
-            submitted = conn.execute(
-                "SELECT a.expression, "
-                "(SELECT c.dataset_id FROM expression_candidates c "
-                " WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id "
-                "FROM submissions s JOIN alphas a ON a.id = s.alpha_id "
-                "WHERE s.status IN ('SUBMITTED','SUBMITTING')"
-            ).fetchall()
-            for row in submitted:
-                expression = str(row["expression"] or "")
-                if operators:
-                    submitted_families.add(expression_family(expression, operators))
-                else:
-                    submitted_families.add(normalize_expression(expression))
         if int(config.get("submission.max_per_dataset_per_day", 1)) > 0:
             start = quota.cycle_start(config)
             end = quota.next_reset(config)
