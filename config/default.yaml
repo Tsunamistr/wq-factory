@@ -99,7 +99,7 @@ agents:
   opencode_bin: /home/ubuntu/.opencode/bin/opencode
   opencode_model: opencode-go/deepseek-v4.1-flash
   model: deepseek-v4.1-flash
-  timeout_seconds: 900
+  timeout_seconds: 1200
 
 research:
   active_direction_budget: 0.8
