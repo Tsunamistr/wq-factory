@@ -162,6 +162,19 @@ research:
   # Manual focus list. When non-empty, only these datasets are considered by
   # the research producer. Used to steer away from families that overlap with
   # historical Power Pool alphas.
+  preferred_datasets:
+    - analyst4
+    - analyst9
+    - analyst10
+    - analyst14
+    - analyst15
+    - analyst27
+    - analyst69
+    - analyst_consensus
+    - analyst_revision_horizons
+    - analyst_factor_signals
+    - analyst_earnings_ibes
+  preferred_dataset_boost: 0.5
   dataset_allowlist:
     - sentiment23
     - news_sentiment_dl

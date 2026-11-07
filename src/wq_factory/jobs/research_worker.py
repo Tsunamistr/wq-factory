@@ -323,6 +323,9 @@ class ResearchWorker:
         self._cycles += 1
         regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
+        preferred = {
+            str(item) for item in (self.config.get("research.preferred_datasets") or [])
+        }
         rows = scan_matrix(
             self.config,
             regions=regions,
@@ -345,6 +348,7 @@ class ResearchWorker:
             promising = max_sharpe >= min_best_sharpe or max_fitness >= min_best_fitness
             if (
                 str(row["dataset_id"]) not in allowlist
+                and str(row["dataset_id"]) not in preferred
                 and evaluated >= min_evaluated
                 and not promising
                 and (avg_sharpe < 0.2 or avg_turnover > 0.8)

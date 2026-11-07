@@ -82,6 +82,10 @@ def scan(
 ) -> list[dict[str, Any]]:
     client = PlatformClient.from_config(config)
     pairs = available_pairs(client, regions)[:max_pairs]
+    preferred = {
+        str(item) for item in (config.get("research.preferred_datasets") or [])
+    }
+    preferred_boost = float(config.get("research.preferred_dataset_boost", 0.5))
     rows: list[dict[str, Any]] = []
     for pair in pairs:
         try:
@@ -116,7 +120,8 @@ def scan(
                 "user_count": int(_num(dataset.get("userCount"))),
                 "pyramid_multiplier": _num(dataset.get("pyramidMultiplier"), 1.0),
                 "value_score": _num(dataset.get("valueScore")),
-                "score": opportunity_score(dataset),
+                "score": opportunity_score(dataset)
+                + (preferred_boost if str(dataset.get("id")) in preferred else 0.0),
                 "research_papers": dataset.get("researchPapers") or [],
             }
             rows.append(row)
