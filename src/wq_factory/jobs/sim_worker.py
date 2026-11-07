@@ -71,6 +71,10 @@ class SimWorker:
         self._stop = threading.Event()
         self._local = threading.local()
         self.poll_max_seconds = int(config.get("simulation.poll_max_seconds", 7200))
+        self.python_stuck_seconds = int(
+            config.get("simulation.python_stuck_seconds", 300)
+        )
+        self._python_stuck_since: dict[str, float] = {}
 
     # --- thread-local client -------------------------------------------------
 
@@ -90,6 +94,31 @@ class SimWorker:
         retry_after = _retry_after(response)
         if retry_after <= 0:
             return False
+        payload = self._job_payload(job)
+        language = str(
+            (payload.get("settings") or {}).get("language") or "FASTEXPR"
+        ).upper()
+        if language == "PYTHON":
+            try:
+                progress = float((response.json() or {}).get("progress") or 0)
+            except (TypeError, ValueError):
+                progress = 0.0
+            if abs(progress - 0.35) < 1e-6:
+                first = self._python_stuck_since.setdefault(job["id"], time.time())
+                if time.time() - first >= self.python_stuck_seconds:
+                    location = job.get("platform_location")
+                    if location:
+                        self.client().cancel_simulation(location)
+                    self._python_stuck_since.pop(job["id"], None)
+                    raise SimulationRejected(
+                        "Python simulation timed out at progress=0.35 after "
+                        f"{self.python_stuck_seconds}s; canceled. "
+                        "Simplify the code/lookback, check field types, and try a "
+                        "non-risk neutralization (NONE/INDUSTRY/SECTOR/SUBINDUSTRY) "
+                        "on USA first."
+                    )
+            else:
+                self._python_stuck_since.pop(job["id"], None)
         min_poll = float(self.config.get("simulation.min_poll_seconds", 10))
         retry_after = max(retry_after, min_poll)
         next_poll = (utc_now() + timedelta(seconds=retry_after)).isoformat(timespec="seconds")

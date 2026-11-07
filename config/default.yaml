@@ -49,6 +49,9 @@ simulation:
   poll_max_seconds: 7200
   poll_default_seconds: 10
   min_poll_seconds: 10
+  # Python simulations can sit at progress=0.35 for 7-8 minutes with
+  # lookback 60 and multiple fields. Cancel only after a long grace period.
+  python_stuck_seconds: 900
   max_pending_evaluations: 160
 
 submission:
@@ -122,6 +125,12 @@ agents:
   opencode_model: opencode-go/deepseek-v4.1-flash
   model: deepseek-v4.1-flash
   timeout_seconds: 1200
+
+python:
+  # Python simulations can hang at progress=0.35 with risk-model
+  # neutralizations. Start with a non-risk neutralization on USA.
+  default_neutralization: INDUSTRY
+  risky_neutralizations: [SLOW_AND_FAST, FAST, SLOW, CROWDING, STATISTICAL, REVERSION_AND_MOMENTUM]
 
 research:
   active_direction_budget: 0.8

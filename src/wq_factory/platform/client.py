@@ -309,6 +309,24 @@ class PlatformClient:
     def get_simulation(self, location: str) -> requests.Response:
         return self.get(location)
 
+    def cancel_simulation(self, location: str) -> bool:
+        """Best-effort cancel for a stuck simulation."""
+        self.ensure_authenticated()
+        try:
+            response = self.auth.session.delete(location, timeout=self.timeout)
+        except requests.RequestException:
+            return False
+        if response.status_code in {200, 202, 204, 404}:
+            logger.info("Canceled simulation %s (HTTP %s)", location, response.status_code)
+            return True
+        logger.warning(
+            "Could not cancel simulation %s (HTTP %s): %s",
+            location,
+            response.status_code,
+            response.text[:200],
+        )
+        return False
+
     def _get_once(self, path: str) -> dict[str, Any] | None:
         """Single non-blocking JSON attempt; None means retry later."""
         self.ensure_authenticated()
