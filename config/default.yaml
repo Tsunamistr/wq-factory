@@ -172,6 +172,7 @@ superalpha:
   enabled: true
   auto_submit: true
   daily_max: 1
+  submit_retry_seconds: 900
   max_concurrent: 3
   combined_max_concurrent: 8
   sync_interval_hours: 2

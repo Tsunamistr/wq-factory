@@ -86,7 +86,10 @@ class SuperAlphaWorker:
         daily_max = int(self.config.get("superalpha.daily_max", 1))
         if daily_submission_count(self.config) < daily_max and not self._has_active(JOB_SUPER_SUBMIT):
             last_submit = parse_iso(self._last_job_at(JOB_SUPER_SUBMIT))
-            if last_submit is None or (now - last_submit).total_seconds() >= 3600:
+            retry_seconds = float(
+                self.config.get("superalpha.submit_retry_seconds", 900)
+            )
+            if last_submit is None or (now - last_submit).total_seconds() >= retry_seconds:
                 from ..db.connection import connection
 
                 with connection(self.config) as conn:
