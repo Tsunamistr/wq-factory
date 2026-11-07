@@ -330,8 +330,6 @@ class ResearchWorker:
             min_coverage=0.6,
             limit=max(8, len(allowlist) * 6) if allowlist else 8,
         )
-        if allowlist:
-            rows = [row for row in rows if str(row.get("dataset_id")) in allowlist]
         scored_rows = []
         for row in rows:
             feedback = dataset_feedback(self.config, row["dataset_id"])
@@ -541,6 +539,7 @@ class ResearchWorker:
             )
         while not self._stop.is_set():
             started = time.time()
+            result: dict[str, Any] = {}
             try:
                 result = self.run_once()
                 logger.info("Research producer %s result: %s", self.worker_name, result)
@@ -550,5 +549,10 @@ class ResearchWorker:
             # Keep researching continuously: only wait for the part of the
             # interval that the cycle did not already consume.
             elapsed = time.time() - started
-            self._stop.wait(max(0.0, self.interval - elapsed))
+            wait = max(0.0, self.interval - elapsed)
+            if result.get("skipped") == "all_leased":
+                # Every candidate is leased or in cooldown; back off longer
+                # instead of hammering the matrix scan.
+                wait = max(wait, 300.0)
+            self._stop.wait(wait)
         logger.info("Research producer %s stopped", self.worker_name)
