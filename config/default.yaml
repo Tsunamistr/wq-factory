@@ -165,6 +165,7 @@ research:
   theme_priority_max_bonus: 25
   theme_neutralization_override: true
   theme_min_multiplier: 1.5
+  theme_dataset_boost: 0.5
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 120

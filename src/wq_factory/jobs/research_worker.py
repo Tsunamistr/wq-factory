@@ -18,7 +18,11 @@ from ..research.brief import run_brief
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
 from ..research.repair import run_repair
-from ..research.themes import theme_priority_bonus, themed_neutralization
+from ..research.themes import (
+    active_themes,
+    theme_priority_bonus,
+    themed_neutralization,
+)
 from ..utils.time import utc_now_iso
 
 logger = get_logger("jobs.research_worker")
@@ -335,8 +339,21 @@ class ResearchWorker:
             min_coverage=0.6,
             limit=max(8, len(allowlist) * 6) if allowlist else 8,
         )
+        theme_cache: dict[tuple[str, int], set[str]] = {}
         scored_rows = []
         for row in rows:
+            theme_key = (str(row["region"]), int(row["delay"]))
+            if theme_key not in theme_cache:
+                theme_cache[theme_key] = {
+                    str(dataset_id)
+                    for theme in active_themes(
+                        self.config,
+                        region=row["region"],
+                        delay=row["delay"],
+                    )
+                    for dataset_id in theme.get("recommended_datasets") or []
+                }
+            theme_preferred = theme_cache[theme_key]
             feedback = dataset_feedback(self.config, row["dataset_id"])
             metrics = feedback.get("metrics") or {}
             evaluated = int(metrics.get("evaluated") or 0)
@@ -351,6 +368,7 @@ class ResearchWorker:
             if (
                 str(row["dataset_id"]) not in allowlist
                 and str(row["dataset_id"]) not in preferred
+                and str(row["dataset_id"]) not in theme_preferred
                 and evaluated >= min_evaluated
                 and not promising
                 and (avg_sharpe < 0.2 or avg_turnover > 0.8)
@@ -366,8 +384,18 @@ class ResearchWorker:
                 continue
             row = dict(row)
             row["_feedback_score"] = avg_sharpe
+            row["_theme_score"] = (
+                float(self.config.get("research.theme_dataset_boost", 0.5))
+                if str(row["dataset_id"]) in theme_preferred
+                else 0.0
+            )
             scored_rows.append(row)
-        scored_rows.sort(key=lambda item: item.get("score", 0) + 0.1 * item.get("_feedback_score", 0), reverse=True)
+        scored_rows.sort(
+            key=lambda item: item.get("score", 0)
+            + 0.1 * item.get("_feedback_score", 0)
+            + item.get("_theme_score", 0),
+            reverse=True,
+        )
         candidates = [row for row in scored_rows if row["dataset_id"] not in self._used_datasets]
         if not candidates:
             candidates = scored_rows

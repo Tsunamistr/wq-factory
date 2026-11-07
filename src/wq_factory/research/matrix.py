@@ -14,6 +14,7 @@ from ..config import Config
 from ..db.knowledge import add_idea
 from ..logging import get_logger
 from ..platform.client import PlatformClient
+from .themes import active_themes
 
 logger = get_logger("research.matrix")
 
@@ -86,6 +87,19 @@ def scan(
         str(item) for item in (config.get("research.preferred_datasets") or [])
     }
     preferred_boost = float(config.get("research.preferred_dataset_boost", 0.5))
+    theme_boost = float(config.get("research.theme_dataset_boost", 0.5))
+    theme_datasets: dict[tuple[str, int], dict[str, float]] = {}
+    for pair in pairs:
+        boosts: dict[str, float] = {}
+        for theme in active_themes(config, region=pair["region"], delay=pair["delay"]):
+            try:
+                multiplier = max(1.0, float(theme.get("multiplier") or 1.0))
+            except (TypeError, ValueError):
+                multiplier = 1.0
+            for dataset_id in theme.get("recommended_datasets") or []:
+                key = str(dataset_id)
+                boosts[key] = max(boosts.get(key, 0.0), theme_boost * multiplier)
+        theme_datasets[(str(pair["region"]), int(pair["delay"]))] = boosts
     rows: list[dict[str, Any]] = []
     for pair in pairs:
         try:
@@ -121,7 +135,10 @@ def scan(
                 "pyramid_multiplier": _num(dataset.get("pyramidMultiplier"), 1.0),
                 "value_score": _num(dataset.get("valueScore")),
                 "score": opportunity_score(dataset)
-                + (preferred_boost if str(dataset.get("id")) in preferred else 0.0),
+                + (preferred_boost if str(dataset.get("id")) in preferred else 0.0)
+                + theme_datasets.get(
+                    (str(pair["region"]), int(pair["delay"])), {}
+                ).get(str(dataset.get("id")), 0.0),
                 "research_papers": dataset.get("researchPapers") or [],
             }
             rows.append(row)
