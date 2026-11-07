@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import json
 import threading
 import time
 from pathlib import Path
@@ -56,6 +57,47 @@ def _wait_check_slot(rate_per_minute: float) -> None:
         _last_check_request = time.time()
 
 
+_platform_429_lock = threading.Lock()
+
+
+def _read_platform_429(path: Path) -> list[float]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [float(item) for item in data if isinstance(item, (int, float))]
+
+
+def record_platform_429(path: Path | None = None) -> None:
+    """Record a platform 429 separately from LLM 429s.
+
+    The LLM concurrency controller must never react to platform rate limits,
+    so these timestamps live in their own file.
+    """
+    if path is None:
+        return
+    with _platform_429_lock:
+        events = _read_platform_429(path)
+        events.append(time.time())
+        if len(events) > 2000:
+            events = events[-1000:]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(events), encoding="utf-8")
+        except OSError:
+            logger.debug("Could not write platform 429 log", exc_info=True)
+
+
+def recent_platform_429(window_seconds: float, path: Path | None = None) -> int:
+    if path is None:
+        return 0
+    cutoff = time.time() - max(1.0, float(window_seconds))
+    with _platform_429_lock:
+        return sum(1 for timestamp in _read_platform_429(path) if timestamp >= cutoff)
+
+
 class PlatformError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, body: str | None = None, url: str | None = None):
         self.status = status
@@ -99,6 +141,9 @@ class PlatformClient:
         self.check_rate_per_minute = check_rate_per_minute
         self.cache_dir = cache_dir
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.platform_429_path = (
+            cache_dir.parent / "platform_429.json" if cache_dir else None
+        )
         self.auth = Authenticator(self.base_url, credentials, timeout=timeout)
         self.last_quota: dict[str, Any] | None = None
 
@@ -174,6 +219,7 @@ class PlatformClient:
                     )
                 delay = _retry_after_seconds(response, backoff_delay(attempt))
                 if response.status_code == 429:
+                    record_platform_429(self.platform_429_path)
                     delay *= random.uniform(0.8, 1.2)
                 logger.warning(
                     "HTTP %s on %s %s; retrying in %.1fs",
@@ -275,6 +321,8 @@ class PlatformClient:
             self.auth.login(force=True)
             return None
         if response.status_code == 429 or 500 <= response.status_code < 600:
+            if response.status_code == 429:
+                record_platform_429(self.platform_429_path)
             return None
         if response.status_code != 200:
             raise PlatformError(
@@ -327,6 +375,8 @@ class PlatformClient:
                 self.auth.login(force=True)
                 continue
             if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code == 429:
+                    record_platform_429(self.platform_429_path)
                 if time.time() > deadline:
                     raise PlatformError(f"Correlation rate-limited out for {alpha_id} ({kind})")
                 retry_after = response.headers.get("Retry-After")
@@ -389,6 +439,8 @@ class PlatformClient:
             self.auth.login(force=True)
             return None
         if response.status_code == 429 or 500 <= response.status_code < 600:
+            if response.status_code == 429:
+                record_platform_429(self.platform_429_path)
             return None
         if response.status_code != 200:
             raise PlatformError(
