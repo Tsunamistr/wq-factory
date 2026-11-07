@@ -14,7 +14,7 @@ import yaml
 
 from .agents.runner import AgentRunner
 from .config import Config, load_config
-from .db.alphas import get_alpha_by_platform_id, list_alphas
+from .db.alphas import get_alpha, get_alpha_by_platform_id, list_alphas
 from .db.checks import get_latest_evaluation
 from .db.connection import connection, init_db
 from .db.knowledge import (
@@ -31,7 +31,7 @@ from .db.quota import latest_quota, quota_history
 from .health import health_check
 from .jobs.check_worker import CheckWorker
 from .jobs.queue import JOB_CHECK, JOB_SUBMIT, JobQueue
-from .jobs.service import submit_batch, submit_expression
+from .jobs.service import submit_batch, submit_expression, submit_python_alpha
 from .jobs.sim_worker import SimWorker
 from .jobs.submit_worker import SubmitWorker
 from .notifications import list_alerts
@@ -48,6 +48,8 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
+from .python_alphas.generator import generate_python_alpha
+from .python_alphas.validate import validate_python_alpha
 from .research.themes import (
     active_themes,
     combined_multiplier,
@@ -85,7 +87,7 @@ from .policies.direction import (
 from .scheduler import Scheduler
 from .logging import setup_logging
 from .platform.client import PlatformClient, PlatformError
-from .utils.json import dumps
+from .utils.json import dumps, loads
 from .utils.redact import redact
 
 
@@ -889,6 +891,132 @@ def cmd_research_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_python_code(args: argparse.Namespace) -> str:
+    if getattr(args, "code", None):
+        return str(args.code)
+    path = getattr(args, "file", None)
+    if path:
+        return Path(path).expanduser().read_text(encoding="utf-8")
+    raise SystemExit("provide --file or --code")
+
+
+def cmd_python_validate(args: argparse.Namespace) -> int:
+    config = _config()
+    code = _read_python_code(args)
+    result = validate_python_alpha(
+        code,
+        lookback=args.lookback,
+        run_smoke=not args.no_smoke,
+    )
+    print(dumps(result))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_python_generate(args: argparse.Namespace) -> int:
+    config = _config()
+    fields: list[dict[str, Any]] = []
+    if args.dataset_id:
+        fields = scan_fields(
+            config,
+            dataset_id=args.dataset_id,
+            region=args.region,
+            delay=args.delay,
+            universe=args.universe,
+            limit=args.max_fields,
+        )
+    source_expression = args.source_expression
+    settings: dict[str, Any] = {}
+    if args.source_alpha_id:
+        alpha = get_alpha_by_platform_id(config, args.source_alpha_id) or get_alpha(
+            config, args.source_alpha_id
+        )
+        if alpha:
+            source_expression = alpha.get("expression")
+            settings = loads(alpha.get("settings_json"), {}) or {}
+        else:
+            raise SystemExit(f"alpha not found: {args.source_alpha_id}")
+    result = generate_python_alpha(
+        config,
+        idea=args.idea,
+        fields=fields,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        source_expression=source_expression,
+        extra_context={"settings": settings} if settings else None,
+        max_attempts=args.max_attempts,
+    )
+    output: dict[str, Any] = {
+        "ok": result.get("ok"),
+        "attempts": result.get("attempts"),
+        "fields": result.get("fields"),
+        "lookback": result.get("lookback"),
+        "validation": result.get("validation"),
+        "notes": result.get("notes"),
+    }
+    if not result.get("ok"):
+        output["errors"] = result.get("errors")
+        print(dumps(output))
+        return 1
+    code = str(result.get("code") or "")
+    output["code"] = code
+    if args.submit:
+        job_id, alpha = submit_python_alpha(
+            config,
+            code,
+            {
+                "region": args.region,
+                "delay": args.delay,
+                "universe": args.universe,
+                "neutralization": args.neutralization,
+                "lookback": result.get("lookback") or 0,
+                "decay": args.decay,
+                "truncation": args.truncation,
+            },
+        )
+        output["job_id"] = job_id
+        output["alpha_id"] = (alpha or {}).get("id")
+    print(dumps(output))
+    return 0
+
+
+def cmd_python_submit(args: argparse.Namespace) -> int:
+    config = _config()
+    code = _read_python_code(args)
+    validation = validate_python_alpha(
+        code, lookback=args.lookback, run_smoke=not args.no_smoke
+    )
+    if not validation.get("ok"):
+        print(dumps({"ok": False, "validation": validation}))
+        return 1
+    job_id, alpha = submit_python_alpha(
+        config,
+        code,
+        {
+            "region": args.region,
+            "delay": args.delay,
+            "universe": args.universe,
+            "neutralization": args.neutralization,
+            "lookback": args.lookback
+            if args.lookback is not None
+            else validation.get("suggested_lookback", 0),
+            "decay": args.decay,
+            "truncation": args.truncation,
+        },
+    )
+    print(
+        dumps(
+            {
+                "ok": True,
+                "job_id": job_id,
+                "alpha_id": (alpha or {}).get("id"),
+                "validation": validation,
+            }
+        )
+    )
+    return 0
+
+
 def _theme_row(theme: dict[str, Any]) -> dict[str, Any]:
     row = dict(theme)
     for key in ("starts", "ends"):
@@ -1561,6 +1689,45 @@ def build_parser() -> argparse.ArgumentParser:
             p_note_item.add_argument("--rationale")
             p_note_item.add_argument("--priority", type=int, default=100)
         p_note_item.set_defaults(func=func)
+
+    p_python = sub.add_parser("python", help="Generate, validate and submit Python alphas")
+    python_sub = p_python.add_subparsers(dest="python_command", required=True)
+
+    p_python_validate = python_sub.add_parser("validate", help="Validate a Python @alpha module")
+    p_python_validate.add_argument("--file")
+    p_python_validate.add_argument("--code")
+    p_python_validate.add_argument("--lookback", type=int)
+    p_python_validate.add_argument("--no-smoke", action="store_true")
+    p_python_validate.set_defaults(func=cmd_python_validate)
+
+    p_python_generate = python_sub.add_parser("generate", help="Generate a Python alpha from an idea")
+    p_python_generate.add_argument("--idea", required=True)
+    p_python_generate.add_argument("--dataset-id")
+    p_python_generate.add_argument("--region", default="USA")
+    p_python_generate.add_argument("--delay", type=int, default=1)
+    p_python_generate.add_argument("--universe", default="TOP3000")
+    p_python_generate.add_argument("--neutralization", default="SLOW_AND_FAST")
+    p_python_generate.add_argument("--decay", type=int, default=0)
+    p_python_generate.add_argument("--truncation", type=float, default=0.08)
+    p_python_generate.add_argument("--max-fields", type=int, default=20)
+    p_python_generate.add_argument("--max-attempts", type=int, default=2)
+    p_python_generate.add_argument("--source-alpha-id")
+    p_python_generate.add_argument("--source-expression")
+    p_python_generate.add_argument("--submit", action="store_true")
+    p_python_generate.set_defaults(func=cmd_python_generate)
+
+    p_python_submit = python_sub.add_parser("submit", help="Submit a validated Python alpha")
+    p_python_submit.add_argument("--file")
+    p_python_submit.add_argument("--code")
+    p_python_submit.add_argument("--region", default="USA")
+    p_python_submit.add_argument("--delay", type=int, default=1)
+    p_python_submit.add_argument("--universe", default="TOP3000")
+    p_python_submit.add_argument("--neutralization", default="SLOW_AND_FAST")
+    p_python_submit.add_argument("--decay", type=int, default=0)
+    p_python_submit.add_argument("--truncation", type=float, default=0.08)
+    p_python_submit.add_argument("--lookback", type=int)
+    p_python_submit.add_argument("--no-smoke", action="store_true")
+    p_python_submit.set_defaults(func=cmd_python_submit)
 
     p_themes = sub.add_parser("themes", help="Active BRAIN themes and matching")
     themes_sub = p_themes.add_subparsers(dest="themes_command", required=True)

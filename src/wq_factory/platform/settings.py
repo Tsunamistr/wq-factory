@@ -19,6 +19,7 @@ _CAMEL_MAP = {
     "nan_handling": "nanHandling",
     "max_trade": "maxTrade",
     "language": "language",
+    "lookback": "lookback",
     "visualization": "visualization",
     "test_period": "testPeriod",
     "selection_handling": "selectionHandling",
@@ -37,6 +38,23 @@ def canonical_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
         if camel in _CAMEL_KEYS or camel in _CAMEL_MAP.values():
             result[camel] = value
     return {key: value for key, value in result.items() if value is not None}
+
+
+def python_settings(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return platform settings for a Python alpha.
+
+    Python simulations reject ``unitHandling`` and ``nanHandling`` entirely
+    (the keys must be absent, not set to OFF), and require ``lookback``.
+    """
+    result = canonical_settings(settings)
+    result["language"] = "PYTHON"
+    for key in ("unitHandling", "nanHandling", "testPeriod"):
+        result.pop(key, None)
+    try:
+        result["lookback"] = max(0, int(result.get("lookback") or 0))
+    except (TypeError, ValueError):
+        result["lookback"] = 0
+    return result
 
 
 def merge_settings(config: Config, overrides: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -18,7 +18,7 @@ from .tools import execute_tool, tools_for_agent
 
 logger = get_logger("agents.direct")
 
-RESEARCH_AGENTS = {"wq-scout", "wq-hypothesis", "wq-engineer"}
+RESEARCH_AGENTS = {"wq-scout", "wq-hypothesis", "wq-engineer", "wq-python-engineer"}
 
 
 def _system_prompt(config: Config, agent_name: str) -> str:

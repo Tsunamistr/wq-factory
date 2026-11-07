@@ -11,7 +11,7 @@ from ..expressions.arity import normalize_known_named_params
 from ..expressions.hash import expression_hash
 from ..utils.json import canonical_json
 from .queue import JOB_SIMULATE_BATCH, JOB_SIMULATE_SINGLE, JobQueue
-from ..platform.settings import merge_settings
+from ..platform.settings import merge_settings, python_settings
 
 _COMPLETED = {"SIMULATED", "EVALUATED", "CANDIDATE", "SUBMITTED"}
 
@@ -47,6 +47,45 @@ def submit_expression(
         {
             "alpha_id": alpha["id"],
             "expression": expression,
+            "settings": resolved,
+        },
+        idempotency_key=key,
+    )
+    set_alpha_status(config, alpha["id"], "QUEUED")
+    return job_id, alpha
+
+
+def submit_python_alpha(
+    config: Config,
+    code: str,
+    settings: dict[str, Any] | None = None,
+    *,
+    direction_id: str | None = None,
+    hypothesis_id: str | None = None,
+    parent_alpha_id: str | None = None,
+    is_exploration: bool = False,
+) -> tuple[str | None, dict[str, Any]]:
+    """Create and enqueue a single Python-alpha simulation."""
+    resolved = python_settings(merge_settings(config, {"language": "PYTHON", **(settings or {})}))
+    alpha = create_alpha(
+        config,
+        code,
+        resolved,
+        direction_id=direction_id,
+        hypothesis_id=hypothesis_id,
+        parent_alpha_id=parent_alpha_id,
+        is_exploration=is_exploration,
+        status="QUEUED",
+    )
+    if alpha.get("status") in _COMPLETED or alpha.get("platform_alpha_id"):
+        return None, alpha
+    queue = JobQueue(config)
+    key = "pysim:" + expression_hash("PYTHON\n" + code.strip(), resolved)
+    job_id = queue.enqueue(
+        JOB_SIMULATE_SINGLE,
+        {
+            "alpha_id": alpha["id"],
+            "expression": code,
             "settings": resolved,
         },
         idempotency_key=key,

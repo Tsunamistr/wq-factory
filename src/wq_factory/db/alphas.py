@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import uuid
 from typing import Any
 
@@ -9,6 +10,7 @@ from ..config import Config
 from ..db.connection import connection, row_to_dict, transaction
 from ..expressions.hash import canonical_settings, expression_hash, normalize_expression
 from ..expressions.lint import ensure_valid
+from ..platform.settings import python_settings
 from ..utils.json import dumps, loads
 from ..utils.time import utc_now, utc_now_iso
 
@@ -28,10 +30,23 @@ def create_alpha(
     is_exploration: bool = False,
     status: str = "LINTED",
 ) -> dict[str, Any]:
-    ensure_valid(expression)
-    normalized = normalize_expression(expression)
-    settings_json = canonical_settings(settings)
-    key = expression_hash(normalized, settings)
+    language = str(settings.get("language") or "FASTEXPR").upper()
+    if language == "PYTHON":
+        # Python code must keep its indentation and must not go through the
+        # FASTEXPR linter. Only a syntax check is safe at this layer.
+        try:
+            ast.parse(expression)
+        except SyntaxError as exc:
+            raise ValueError(f"Invalid Python alpha: {exc}") from exc
+        normalized = expression.strip()
+        resolved = python_settings(settings)
+        settings_json = canonical_settings(resolved)
+        key = expression_hash("PYTHON\n" + normalized, resolved)
+    else:
+        ensure_valid(expression)
+        normalized = normalize_expression(expression)
+        settings_json = canonical_settings(settings)
+        key = expression_hash(normalized, settings)
     now = utc_now_iso()
 
     with transaction(config) as conn:

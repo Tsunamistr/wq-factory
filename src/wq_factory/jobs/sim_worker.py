@@ -16,7 +16,7 @@ from ..expressions.hash import expression_hash, simulation_idempotency_key
 from ..expressions.lint import ensure_valid
 from ..logging import get_logger
 from ..platform.client import PlatformClient, PlatformError
-from ..platform.settings import canonical_settings
+from ..platform.settings import canonical_settings, python_settings
 from ..utils.json import loads
 from ..utils.time import parse_iso, utc_now
 from .queue import JOB_SIMULATE_BATCH, JOB_SIMULATE_SINGLE, JobQueue
@@ -33,9 +33,11 @@ class SimulationRejected(RuntimeError):
 
 
 def build_single_payload(expression: str, settings: dict[str, Any]) -> dict[str, Any]:
+    language = str((settings or {}).get("language") or "FASTEXPR").upper()
+    resolved = python_settings(settings) if language == "PYTHON" else canonical_settings(settings)
     return {
         "type": "REGULAR",
-        "settings": canonical_settings(settings),
+        "settings": resolved,
         "regular": expression,
     }
 
@@ -152,7 +154,11 @@ class SimWorker:
         payload = self._job_payload(job)
         if job["job_type"] == JOB_SIMULATE_SINGLE:
             expression = payload.get("expression") or ""
-            ensure_valid(expression)
+            language = str(
+                (payload.get("settings") or {}).get("language") or "FASTEXPR"
+            ).upper()
+            if language != "PYTHON":
+                ensure_valid(expression)
             payload_data = build_single_payload(expression, payload.get("settings", {}))
             location = self.client().create_simulation(payload_data)
             save_quota(self.config, self.client().last_quota, source="single")
@@ -162,6 +168,11 @@ class SimWorker:
             items = payload.get("items") or []
             if not items:
                 raise ValueError("Batch job has no items")
+            language = str(
+                (payload.get("settings") or {}).get("language") or "FASTEXPR"
+            ).upper()
+            if language == "PYTHON":
+                raise ValueError("Python alphas do not support multi-simulation")
             expressions = [item["expression"] for item in items]
             for expression in expressions:
                 ensure_valid(expression)
