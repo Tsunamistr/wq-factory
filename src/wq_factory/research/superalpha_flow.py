@@ -108,7 +108,7 @@ def variant_hash(
 def generate_variants(config: Config) -> list[dict[str, Any]]:
     from .superalpha import list_components
 
-    variants: list[dict[str, Any]] = []
+    valid_specs: list[tuple[dict[str, Any], int]] = []
     for spec in _region_specs(config):
         components = list_components(
             config,
@@ -125,45 +125,54 @@ def generate_variants(config: Config) -> list[dict[str, Any]]:
                 len(components),
             )
             continue
-        for combo in COMBOS[:4]:
-            for selection in SELECTIONS[:8]:
-                settings = {
-                    "instrumentType": "EQUITY",
+        valid_specs.append((spec, len(components)))
+    variants: list[dict[str, Any]] = []
+    if not valid_specs:
+        return variants
+    combos = COMBOS[:4]
+    for selection in SELECTIONS[:8]:
+        # Round-robin combos and regions so each selection contributes a
+        # different combo/region mix to the batch.
+        for index in range(max(len(combos), len(valid_specs))):
+            combo = combos[index % len(combos)]
+            spec, component_count = valid_specs[index % len(valid_specs)]
+            settings = {
+                "instrumentType": "EQUITY",
+                "region": spec["region"],
+                "universe": spec["universe"],
+                "delay": spec["delay"],
+                "decay": 6,
+                "neutralization": "SECTOR",
+                "truncation": 0.01,
+                "pasteurization": "ON",
+                "unitHandling": "VERIFY",
+                "nanHandling": "OFF",
+                "selectionHandling": "POSITIVE",
+                "selectionLimit": 12,
+                "maxTrade": "OFF",
+                "maxPosition": "OFF",
+                "language": "FASTEXPR",
+                "visualization": False,
+                "testPeriod": "P2Y",
+                "componentActivation": "IS",
+                "simulationMode": "FULL",
+            }
+            digest = variant_hash(
+                spec["region"], spec["delay"], spec["universe"], selection, combo, settings
+            )
+            variants.append(
+                {
+                    "id": f"SAV-{digest[:12]}",
+                    "hash": digest,
                     "region": spec["region"],
-                    "universe": spec["universe"],
                     "delay": spec["delay"],
-                    "decay": 6,
-                    "neutralization": "SECTOR",
-                    "truncation": 0.01,
-                    "pasteurization": "ON",
-                    "unitHandling": "VERIFY",
-                    "nanHandling": "OFF",
-                    "selectionHandling": "POSITIVE",
-                    "selectionLimit": 12,
-                    "maxTrade": "OFF",
-                    "maxPosition": "OFF",
-                    "language": "FASTEXPR",
-                    "visualization": False,
-                    "testPeriod": "P2Y",
-                    "componentActivation": "IS",
-                    "simulationMode": "FULL",
+                    "universe": spec["universe"],
+                    "selection": selection,
+                    "combo": combo,
+                    "settings": settings,
+                    "components": component_count,
                 }
-                digest = variant_hash(
-                    spec["region"], spec["delay"], spec["universe"], selection, combo, settings
-                )
-                variants.append(
-                    {
-                        "id": f"SAV-{digest[:12]}",
-                        "hash": digest,
-                        "region": spec["region"],
-                        "delay": spec["delay"],
-                        "universe": spec["universe"],
-                        "selection": selection,
-                        "combo": combo,
-                        "settings": settings,
-                        "components": len(components),
-                    }
-                )
+            )
     return variants
 
 
