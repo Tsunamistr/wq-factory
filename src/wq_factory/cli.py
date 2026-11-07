@@ -47,6 +47,7 @@ from .reporting.generate import (
 from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
+from .research.batch import generate_batch
 from .research.papers import ingest_directory, ingest_document, list_papers, promote_papers_to_ideas, search_papers
 from .research.superalpha_flow import daily_submission_count, enqueue_variants, generate_variants
 from .research.superalpha import (
@@ -474,19 +475,32 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_concurrency_status(args: argparse.Namespace) -> int:
+    from .platform.client import recent_platform_429
+
     config = _config()
     path = config.data_dir / "llm_concurrency.json"
+    payload: dict[str, Any] = {}
     if path.exists():
-        print(path.read_text(encoding="utf-8"))
-        return 0
-    print(
-        dumps(
-            {
-                "limit": config.get("agents.max_concurrent_requests", 2),
-                "state": "controller not started",
-            }
-        )
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            payload = {"state": "unreadable"}
+    else:
+        payload = {
+            "limit": config.get("agents.max_concurrent_requests", 2),
+            "state": "controller not started",
+        }
+    # Platform 429s are tracked separately and never feed the LLM pool.
+    platform_path = config.data_dir / "platform_429.json"
+    payload["platform_429_short"] = recent_platform_429(
+        float(config.get("agents.dynamic_concurrency.decrease_window_seconds", 600)),
+        platform_path,
     )
+    payload["platform_429_long"] = recent_platform_429(
+        float(config.get("agents.dynamic_concurrency.increase_after_seconds", 1800)),
+        platform_path,
+    )
+    print(dumps(payload))
     return 0
 
 
@@ -863,6 +877,66 @@ def cmd_research_brief(args: argparse.Namespace) -> int:
         neutralization=args.neutralization,
     )
     print(dumps(result))
+    return 0
+
+
+def cmd_research_batch(args: argparse.Namespace) -> int:
+    from .db.candidates import add_candidates
+    from .platform.client import PlatformClient
+    from .research.brief import build_context
+    from .research.history import factor_history
+
+    config = _config()
+    context = build_context(
+        config,
+        dataset_id=args.dataset_id,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        max_fields=max(args.max_fields, 30),
+    )
+    operators: set[str] = set()
+    try:
+        operators = {
+            str(item.get("name"))
+            for item in PlatformClient.from_config(config).get_operators()
+            if item.get("name")
+        }
+    except Exception:  # noqa: BLE001
+        operators = set(context.get("known_operators") or [])
+    history = factor_history(config, operators, limit=15, dataset_id=args.dataset_id)
+    items = generate_batch(
+        config,
+        fields=list(context.get("fields") or []),
+        settings={
+            "region": args.region,
+            "delay": args.delay,
+            "universe": args.universe,
+            "neutralization": args.neutralization,
+            "decay": 0,
+            "truncation": config.simulation_defaults.get("truncation", 0.08),
+        },
+        known_operators=operators,
+        history=history,
+        limit=args.limit,
+        pool_size=args.pool_size,
+        per_field=args.per_field,
+        per_family=args.per_family,
+        per_pattern=args.per_pattern,
+    )
+    added = 0
+    if args.save and items:
+        added = add_candidates(
+            config,
+            items,
+            source="batch",
+            dataset_id=args.dataset_id,
+            region=args.region,
+            delay=args.delay,
+            universe=args.universe,
+            priority=55,
+        )
+    print(dumps({"generated": len(items), "added": added, "items": items}))
     return 0
 
 
@@ -1377,6 +1451,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_brief.add_argument("--max-submit", type=int, default=8)
     p_research_brief.add_argument("--neutralization", default="NONE")
     p_research_brief.set_defaults(func=cmd_research_brief)
+
+    p_research_batch = research_sub.add_parser(
+        "batch", help="Generate and prune a deterministic batch of expressions"
+    )
+    p_research_batch.add_argument("--dataset-id", required=True)
+    p_research_batch.add_argument("--region", default="USA")
+    p_research_batch.add_argument("--delay", type=int, default=1)
+    p_research_batch.add_argument("--universe", default="TOP3000")
+    p_research_batch.add_argument("--neutralization", default="SLOW_AND_FAST")
+    p_research_batch.add_argument("--max-fields", type=int, default=30)
+    p_research_batch.add_argument("--limit", type=int, default=10)
+    p_research_batch.add_argument("--pool-size", type=int, default=240)
+    p_research_batch.add_argument("--per-field", type=int, default=4)
+    p_research_batch.add_argument("--per-family", type=int, default=3)
+    p_research_batch.add_argument("--per-pattern", type=int, default=2)
+    p_research_batch.add_argument("--save", action="store_true", help="Add the batch as candidates")
+    p_research_batch.set_defaults(func=cmd_research_batch)
 
     p_research_forum = research_sub.add_parser("forum", help="Search BRAIN forum ideas")
     p_research_forum.add_argument("--query", required=True)

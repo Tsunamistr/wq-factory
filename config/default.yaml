@@ -151,6 +151,15 @@ research:
   brief_all_fields_limit: 80
   brief_max_papers: 5
   multi_dataset_enabled: true
+  batch_generation_enabled: true
+  batch_low_watermark: 60
+  batch_target: 8
+  batch_pool_size: 240
+  batch_per_field: 4
+  batch_per_family: 3
+  batch_per_pattern: 2
+  batch_max_operators: 8
+  batch_max_fields: 3
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 120

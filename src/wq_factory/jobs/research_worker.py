@@ -13,6 +13,7 @@ from ..expressions.templates import generate_expressions
 from ..logging import get_logger
 from ..notifications import alert
 from ..platform.settings import merge_settings
+from ..research.batch import generate_batch
 from ..research.brief import run_brief
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
@@ -481,12 +482,62 @@ class ResearchWorker:
                 }
             )
 
+        context = result.get("context") or {}
         exploration_ids = [
-            str(item)
-            for item in (result.get("context") or {}).get("exploration_dataset_ids") or []
+            str(item) for item in context.get("exploration_dataset_ids") or []
         ]
         candidate_dataset_ids = list(dict.fromkeys(list(dataset_ids) + exploration_ids))
         candidate_direction_id = (direction or {}).get("id")
+        batch_added = 0
+        batch_floor = int(self.config.get("research.batch_low_watermark", 60))
+        if (
+            bool(self.config.get("research.batch_generation_enabled", True))
+            and current < batch_floor
+        ):
+            try:
+                batch_items = generate_batch(
+                    self.config,
+                    fields=list(context.get("fields") or []),
+                    settings={
+                        "region": row["region"],
+                        "delay": row["delay"],
+                        "universe": row["universe"],
+                        "neutralization": str(
+                            self.config.get("research.brief_neutralization", "SLOW_AND_FAST")
+                        ),
+                        "decay": 0,
+                        "truncation": defaults.get("truncation", 0.08),
+                    },
+                    known_operators=set(context.get("known_operators") or []),
+                    history=list(context.get("factor_history") or []),
+                    limit=int(self.config.get("research.batch_target", 8)),
+                    pool_size=int(self.config.get("research.batch_pool_size", 240)),
+                    per_field=int(self.config.get("research.batch_per_field", 4)),
+                    per_family=int(self.config.get("research.batch_per_family", 3)),
+                    per_pattern=int(self.config.get("research.batch_per_pattern", 2)),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("Batch generation failed")
+                batch_items = []
+            if batch_items:
+                batch_added = add_candidates(
+                    self.config,
+                    batch_items,
+                    source="batch",
+                    direction_id=candidate_direction_id,
+                    dataset_id=row["dataset_id"],
+                    dataset_ids=candidate_dataset_ids,
+                    region=row["region"],
+                    delay=row["delay"],
+                    universe=row["universe"],
+                    priority=55,
+                )
+                logger.info(
+                    "Batch producer %s: %s generated, %s added",
+                    self.worker_name,
+                    len(batch_items),
+                    batch_added,
+                )
         added = add_candidates(
             self.config,
             items,
@@ -499,6 +550,7 @@ class ResearchWorker:
             universe=row["universe"],
             priority=50,
         )
+        added += batch_added
         if added == 0:
             added = self._fallback_from_fields(row, result, direction)
         if added == 0:
@@ -524,6 +576,7 @@ class ResearchWorker:
             "delay": row["delay"],
             "universe": row["universe"],
             "variants": len(variants),
+            "batch_added": batch_added,
             "new_buffer": count_new(self.config),
         }
 
