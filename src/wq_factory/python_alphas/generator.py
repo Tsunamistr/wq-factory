@@ -72,13 +72,13 @@ def generate_python_alpha(
             lookback = None
         validation = validate_python_alpha(code, lookback=lookback, run_smoke=True)
         if validation.get("ok"):
+            suggested = int(validation.get("suggested_lookback") or 0)
+            effective_lookback = max(int(lookback or 0), suggested)
             return {
                 "ok": True,
                 "code": code,
                 "fields": validation.get("fields") or result.get("fields") or [],
-                "lookback": lookback
-                if lookback is not None
-                else validation.get("suggested_lookback", 0),
+                "lookback": effective_lookback,
                 "validation": validation,
                 "notes": result.get("notes"),
                 "attempts": attempt,
