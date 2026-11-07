@@ -164,7 +164,8 @@ wq-factory/
 │   ├── 10-project-structure.md # 目标代码结构
 │   ├── 11-progress.md        # 实际开发进度与已知缺口
 │   ├── 12-deployment.md      # 手动/systemd 部署与安全开关
-│   └── 13-pools.md           # 平台池子（Power Pool / ATOM / Pyramid）规则
+│   ├── 13-pools.md           # 平台池子（Power Pool / ATOM / Pyramid）规则
+│   └── 14-dashboard-handoff.md # 只读系统面板的需求、数据源与实现交接
 ├── reports/                  # 自动生成的报告（打开文件夹即可阅读）
 │   ├── README.md             # 报告目录说明与索引
 │   ├── daily/                # 日报 YYYY-MM-DD.md
