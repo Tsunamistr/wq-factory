@@ -28,67 +28,32 @@ class ResearchWorker:
         config: Config,
         *,
         worker_name: str = "research-a",
-        role: str = "main",
     ):
         self.config = config
         self.worker_name = worker_name
-        self.role = role
         self._stop = threading.Event()
         self._used_datasets: set[str] = set()
         self.low_watermark = int(config.get("research.candidate_low_watermark", 40))
         self.high_watermark = int(config.get("research.candidate_high_watermark", 160))
         self.interval = int(config.get("research.producer_interval_seconds", 300))
-        self._last_explorer_at = 0.0
-        self._explorer_state = config.data_dir / "last_explorer_at"
-        self._last_repair_at = 0.0
-        self._repair_state = config.data_dir / "last_repair_at"
         self._cycles = 0
-        self._exploration_index = 0
-        self._exploration_regions = [
-            str(item).upper()
-            for item in (config.get("research.exploration_regions") or ["EUR", "GLB", "ASI"])
-        ]
-        self._exploration_every = int(
-            config.get("research.exploration_every_n_cycles", 5)
+
+    def _claim_maintenance(self, task: str, ttl_seconds: int) -> bool:
+        """Claim a global maintenance task for one interval.
+
+        Both research workers share repair and the Explorer agent. The lease
+        is not released explicitly: it expires after ttl_seconds, so exactly
+        one worker runs the task per interval.
+        """
+        return acquire_lease(
+            self.config,
+            self.worker_name,
+            f"__{task}__",
+            "GLOBAL",
+            0,
+            "",
+            ttl_seconds=ttl_seconds,
         )
-
-    def _explorer_due(self) -> bool:
-        if not bool(self.config.get("research.explorer_enabled", True)):
-            return False
-        interval = float(self.config.get("research.explorer_interval_seconds", 21600))
-        now = time.time()
-        last = self._last_explorer_at
-        try:
-            last = max(last, float(self._explorer_state.read_text().strip()))
-        except (OSError, ValueError):
-            pass
-        if now - last >= interval:
-            self._last_explorer_at = now
-            try:
-                self._explorer_state.write_text(str(now))
-            except OSError:
-                pass
-            return True
-        return False
-
-    def _repair_due(self) -> bool:
-        if not bool(self.config.get("research.repair_enabled", True)):
-            return False
-        interval = float(self.config.get("research.repair_interval_seconds", 1800))
-        now = time.time()
-        last = self._last_repair_at
-        try:
-            last = max(last, float(self._repair_state.read_text().strip()))
-        except (OSError, ValueError):
-            pass
-        if now - last >= interval:
-            self._last_repair_at = now
-            try:
-                self._repair_state.write_text(str(now))
-            except OSError:
-                pass
-            return True
-        return False
 
     def paused(self) -> bool:
         return (self.config.data_dir / "PAUSED").exists()
@@ -233,7 +198,9 @@ class ResearchWorker:
             if seeded:
                 logger.info("Seeded %s template candidates", seeded)
             current = count_new(self.config)
-        if self.role == "main" and self._repair_due() and current < self.high_watermark:
+        if current < self.high_watermark and self._claim_maintenance(
+            "repair", int(self.config.get("research.repair_interval_seconds", 1800))
+        ):
             repaired = run_repair(
                 self.config,
                 limit=int(self.config.get("research.repair_limit", 5)),
@@ -245,23 +212,7 @@ class ResearchWorker:
             return {"skipped": "buffer_full", "new": current, "added": 0}
 
         self._cycles += 1
-        forced_region: str | None = None
-        if self.role == "explorer" and self._exploration_regions:
-            # Dedicated exploration worker: every cycle targets a non-active
-            # region in rotation. The main worker no longer forces exploration
-            # cycles, so the two workers do not duplicate each other.
-            forced_region = self._exploration_regions[
-                self._exploration_index % len(self._exploration_regions)
-            ]
-            self._exploration_index += 1
-            logger.info(
-                "Explorer worker %s: region %s", self.worker_name, forced_region
-            )
-
-        if forced_region:
-            regions = [forced_region]
-        else:
-            regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
+        regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
         rows = scan_matrix(
             self.config,
@@ -272,19 +223,6 @@ class ResearchWorker:
         )
         if allowlist:
             rows = [row for row in rows if str(row.get("dataset_id")) in allowlist]
-        if forced_region:
-            region_rows = [
-                row for row in rows
-                if str(row.get("region") or "").upper() == forced_region
-            ]
-            if region_rows:
-                rows = region_rows
-            else:
-                logger.info(
-                    "No %s datasets available; falling back to the normal region mix",
-                    forced_region,
-                )
-                forced_region = None
         scored_rows = []
         for row in rows:
             feedback = dataset_feedback(self.config, row["dataset_id"])
@@ -389,7 +327,10 @@ class ResearchWorker:
                 max_fields=int(self.config.get("research.brief_max_fields", 20)),
                 max_papers=int(self.config.get("research.brief_max_papers", 3)),
                 agents=True,
-                explore=self.role == "main" and self._explorer_due(),
+                explore=self._claim_maintenance(
+                    "explorer",
+                    int(self.config.get("research.explorer_interval_seconds", 21600)),
+                ),
                 save=True,
                 submit=False,
             )
@@ -420,9 +361,6 @@ class ResearchWorker:
                 },
             )
             hypothesis = variant.get("rationale")
-            if forced_region or self.role == "explorer":
-                tag = forced_region or str(row.get("region") or "")
-                hypothesis = f"EXPLORATION REGION {tag}: {hypothesis or ''}"
             items.append(
                 {
                     "expression": expression,
@@ -438,9 +376,6 @@ class ResearchWorker:
         ]
         candidate_dataset_ids = list(dict.fromkeys(list(dataset_ids) + exploration_ids))
         candidate_direction_id = (direction or {}).get("id")
-        if forced_region or self.role == "explorer":
-            # Exploration cycles are not attributed to the active direction.
-            candidate_direction_id = None
         added = add_candidates(
             self.config,
             items,
@@ -478,10 +413,8 @@ class ResearchWorker:
         }
 
     def run_forever(self) -> None:
-        logger.info(
-            "Research producer %s started (role=%s)", self.worker_name, self.role
-        )
-        if self.role == "main":
+        logger.info("Research producer %s started", self.worker_name)
+        if self.worker_name == "research-a":
             try:
                 if count_new(self.config) == 0:
                     seeded = self.seed_templates(None)
@@ -489,7 +422,7 @@ class ResearchWorker:
             except Exception:  # noqa: BLE001
                 logger.exception("Template seeding failed")
         else:
-            # Stagger the explorer so both workers do not hit the LLM at once.
+            # Stagger the second worker so both do not hit the LLM at once.
             self._stop.wait(
                 float(self.config.get("research.explorer_start_delay_seconds", 45))
             )

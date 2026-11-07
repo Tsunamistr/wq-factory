@@ -842,7 +842,7 @@ class Scheduler:
         threads: list[threading.Thread] = []
         if with_workers:
             workers = [
-                ("research", ResearchWorker(self.config, worker_name="research-a", role="main")),
+                ("research-a", ResearchWorker(self.config, worker_name="research-a")),
                 ("sim", SimWorker(self.config, concurrency=int(self.config.get("simulation.worker_threads", 6)))),
                 ("check", CheckWorker(self.config, concurrency=int(self.config.get("checks.concurrency", 3)))),
                 ("submit", SubmitWorker(self.config)),
@@ -851,11 +851,7 @@ class Scheduler:
                 workers.append(
                     (
                         "research-b",
-                        ResearchWorker(
-                            self.config,
-                            worker_name="research-b",
-                            role="explorer",
-                        ),
+                        ResearchWorker(self.config, worker_name="research-b"),
                     )
                 )
             if bool(self.config.get("superalpha.enabled", True)):
