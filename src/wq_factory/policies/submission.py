@@ -10,8 +10,11 @@ from ..db.connection import connection, row_to_dict
 from ..expressions.hash import normalize_expression
 from ..platform.client import PlatformClient
 from ..research.history import expression_family
+from ..logging import get_logger
 from ..utils.time import local_now, parse_iso
 from . import quota
+
+logger = get_logger("policies.submission")
 
 _OPERATOR_CACHE: dict[str, set[str]] = {}
 
@@ -77,7 +80,10 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
             FROM evaluations e
         )
         SELECT a.id AS local_alpha_id, a.platform_alpha_id, a.expression, a.direction_id,
-               a.pool, e.tier, e.quality_score, e.sharpe, e.fitness, e.turnover, e.created_at AS evaluated_at
+               a.pool, e.tier, e.quality_score, e.sharpe, e.fitness, e.turnover,
+               e.created_at AS evaluated_at,
+               (SELECT c.dataset_id FROM expression_candidates c
+                WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id
         FROM latest e
         JOIN alphas a ON a.id = e.alpha_id
         WHERE e.rn = 1
@@ -94,28 +100,80 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END, e.quality_score DESC
         LIMIT ?
     """
+    operators = _operator_names(config)
+    submitted_families: set[str] = set()
+    submitted_datasets_today: dict[str, int] = {}
     with connection(config) as conn:
         rows = conn.execute(query, (max(limit * 10, 50),)).fetchall()
+        if bool(config.get("submission.exclude_submitted_families", True)):
+            submitted = conn.execute(
+                "SELECT a.expression, "
+                "(SELECT c.dataset_id FROM expression_candidates c "
+                " WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id "
+                "FROM submissions s JOIN alphas a ON a.id = s.alpha_id "
+                "WHERE s.status IN ('SUBMITTED','SUBMITTING')"
+            ).fetchall()
+            for row in submitted:
+                expression = str(row["expression"] or "")
+                if operators:
+                    submitted_families.add(expression_family(expression, operators))
+                else:
+                    submitted_families.add(normalize_expression(expression))
+        if int(config.get("submission.max_per_dataset_per_day", 1)) > 0:
+            start = quota.cycle_start(config)
+            end = quota.next_reset(config)
+            today = conn.execute(
+                "SELECT (SELECT c.dataset_id FROM expression_candidates c "
+                "        WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id "
+                "FROM submissions s JOIN alphas a ON a.id = s.alpha_id "
+                "WHERE s.status IN ('SUBMITTED','SUBMITTING') "
+                "AND s.submitted_at >= ? AND s.submitted_at < ?",
+                (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+            ).fetchall()
+            for row in today:
+                dataset = str(row["dataset_id"] or "")
+                if dataset:
+                    submitted_datasets_today[dataset] = (
+                        submitted_datasets_today.get(dataset, 0) + 1
+                    )
 
     if not bool(config.get("submission.family_dedup", True)):
         return [row_to_dict(row) for row in rows[:limit]]
 
-    operators = _operator_names(config)
+    max_per_dataset = int(config.get("submission.max_per_dataset_per_day", 1))
+    dataset_counts = dict(submitted_datasets_today)
     seen_families: set[str] = set()
     seen_expressions: set[str] = set()
     selected: list[dict[str, Any]] = []
+    blocked_family = 0
+    blocked_dataset = 0
     for row in rows:
         item = row_to_dict(row) or {}
         expression = str(item.get("expression") or "")
         normalized = normalize_expression(expression)
         family = expression_family(expression, operators) if operators else normalized
+        if family in submitted_families:
+            blocked_family += 1
+            continue
         if family in seen_families or normalized in seen_expressions:
+            continue
+        dataset = str(item.get("dataset_id") or "")
+        if max_per_dataset > 0 and dataset and dataset_counts.get(dataset, 0) >= max_per_dataset:
+            blocked_dataset += 1
             continue
         seen_families.add(family)
         seen_expressions.add(normalized)
+        if dataset:
+            dataset_counts[dataset] = dataset_counts.get(dataset, 0) + 1
         selected.append(item)
         if len(selected) >= limit:
             break
+    if blocked_family or blocked_dataset:
+        logger.info(
+            "Submission diversity: excluded %s submitted-family and %s same-dataset candidates",
+            blocked_family,
+            blocked_dataset,
+        )
     return selected
 
 
