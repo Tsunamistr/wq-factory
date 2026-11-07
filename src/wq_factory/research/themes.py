@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any
 
 import yaml
@@ -27,6 +28,14 @@ logger = get_logger("research.themes")
 
 def themes_path(config: Config) -> Path:
     return config.root / "config" / "themes.yaml"
+
+
+_THEME_TZ = ZoneInfo("America/New_York")
+
+
+def _theme_today() -> date:
+    """Theme dates are announced in US Eastern time."""
+    return datetime.now(_THEME_TZ).date()
 
 
 def _as_date(value: Any) -> date | None:
@@ -80,7 +89,7 @@ def active_themes(
     delay: int | None = None,
     on: date | datetime | str | None = None,
 ) -> list[dict[str, Any]]:
-    today = _as_date(on) or date.today()
+    today = _as_date(on) or _theme_today()
     themes = []
     for theme in load_themes(config):
         starts = theme.get("starts")

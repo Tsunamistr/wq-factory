@@ -29,7 +29,7 @@ from .fields import scan_fields
 from .forum import search_forum
 from .forum_local import forum_stats, search_forum_local
 from .history import factor_history, saturated_families
-from .themes import theme_context
+from .themes import theme_context, themed_neutralization
 from .operators import operator_reference
 
 logger = get_logger("research.brief")
@@ -212,6 +212,23 @@ def build_context(
             region=region,
             delay=delay,
             universe=universe,
+            settings={
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "neutralization": (
+                    themed_neutralization(
+                        config,
+                        region,
+                        delay,
+                        universe,
+                        current=str(
+                            config.get("research.brief_neutralization", "SLOW_AND_FAST")
+                        ),
+                    )
+                    or str(config.get("research.brief_neutralization", "SLOW_AND_FAST"))
+                ),
+            },
             dataset_id=dataset_id,
         ),
         "theme_guidance": [
