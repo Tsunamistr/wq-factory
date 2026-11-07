@@ -86,12 +86,17 @@ class Authenticator:
             # others reuse it instead of logging in again.
             cache_window = 5.0 if force else self._cache_seconds
             if self._cookie_cache and (time.time() - self._last_login) < cache_window:
+                # Clear first: repeatedly setting the same cookie name on a
+                # session that already has it creates duplicates, and requests
+                # then raises "There are multiple cookies with name, 't'".
+                self.session.cookies.clear()
                 for name, value in self._cookie_cache.items():
                     self.session.cookies.set(name, value)
                 return
 
             url = f"{self.base_url}/authentication"
             logger.info("Authenticating as %s", self.credentials.email)
+            self.session.cookies.clear()
             response = self.session.post(
                 url,
                 headers={"Authorization": self._basic_header()},
@@ -142,5 +147,10 @@ class Authenticator:
             return False
 
     def ensure_authenticated(self) -> None:
-        if not self.is_authenticated():
-            self.login()
+        try:
+            if not self.is_authenticated():
+                self.login()
+        except requests.exceptions.CookieConflictError:
+            # A corrupted cookie jar must be rebuilt, not reused.
+            self.session.cookies.clear()
+            self.login(force=True)
