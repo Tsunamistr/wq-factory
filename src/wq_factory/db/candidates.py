@@ -84,12 +84,34 @@ def count_new(config: Config) -> int:
 
 def claim_batches(config: Config, batch_size: int = 8, max_batches: int = 6) -> list[dict[str, Any]]:
     """Claim NEW candidates grouped by settings; return one dict per batch."""
+    min_children = int(config.get("simulation.batch_min_children", 1) or 1)
+    max_wait = int(config.get("simulation.batch_max_wait_seconds", 0) or 0)
     with transaction(config) as conn:
-        settings_rows = conn.execute(
-            "SELECT settings_json, COUNT(*) AS n FROM expression_candidates "
-            "WHERE status = 'NEW' GROUP BY settings_json ORDER BY MIN(priority), MIN(created_at) LIMIT ?",
-            (max_batches,),
-        ).fetchall()
+        if max_wait > 0 and min_children > 1:
+            # Wait for a group to fill, but do not hold the oldest candidate
+            # longer than max_wait. This keeps multi-simulation slots full
+            # without starving small settings groups forever.
+            from datetime import timedelta
+
+            cutoff = (utc_now() - timedelta(seconds=max_wait)).isoformat(
+                timespec="seconds"
+            )
+            settings_rows = conn.execute(
+                "SELECT settings_json, COUNT(*) AS n, MIN(created_at) AS oldest "
+                "FROM expression_candidates WHERE status = 'NEW' "
+                "GROUP BY settings_json "
+                "HAVING n >= ? OR oldest <= ? "
+                "ORDER BY MIN(priority), MIN(created_at) LIMIT ?",
+                (min_children, cutoff, max_batches),
+            ).fetchall()
+        else:
+            settings_rows = conn.execute(
+                "SELECT settings_json, COUNT(*) AS n, MIN(created_at) AS oldest "
+                "FROM expression_candidates WHERE status = 'NEW' "
+                "GROUP BY settings_json "
+                "ORDER BY MIN(priority), MIN(created_at) LIMIT ?",
+                (max_batches,),
+            ).fetchall()
         batches = []
         for settings_row in settings_rows:
             settings_json = settings_row["settings_json"]

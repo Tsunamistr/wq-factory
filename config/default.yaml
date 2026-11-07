@@ -41,12 +41,14 @@ simulation:
   batch_concurrency: 6
   worker_threads: 6
   batch_size: 10
+  batch_min_children: 6
+  batch_max_wait_seconds: 180
   priority_slots: 1
   fallback_to_single: true
   poll_max_seconds: 7200
   poll_default_seconds: 10
   min_poll_seconds: 10
-  max_pending_evaluations: 80
+  max_pending_evaluations: 160
 
 submission:
   auto_submit: true
@@ -119,14 +121,15 @@ research:
   multi_dataset_enabled: true
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
-  producer_interval_seconds: 300
+  producer_interval_seconds: 120
   candidate_low_watermark: 20
-  candidate_high_watermark: 80
+  candidate_high_watermark: 160
   candidate_requeue_minutes: 60
   gating_min_best_sharpe: 1.0
   gating_min_best_fitness: 0.8
   gating_min_evaluated: 10
   repair_enabled: true
+  repair_interval_seconds: 1800
   repair_min_sharpe: 1.0
   repair_min_fitness: 0.4
   repair_limit: 8

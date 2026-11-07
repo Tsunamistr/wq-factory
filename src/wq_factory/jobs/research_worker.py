@@ -31,6 +31,8 @@ class ResearchWorker:
         self.interval = int(config.get("research.producer_interval_seconds", 300))
         self._last_explorer_at = 0.0
         self._explorer_state = config.data_dir / "last_explorer_at"
+        self._last_repair_at = 0.0
+        self._repair_state = config.data_dir / "last_repair_at"
         self._cycles = 0
         self._exploration_index = 0
         self._exploration_regions = [
@@ -55,6 +57,25 @@ class ResearchWorker:
             self._last_explorer_at = now
             try:
                 self._explorer_state.write_text(str(now))
+            except OSError:
+                pass
+            return True
+        return False
+
+    def _repair_due(self) -> bool:
+        if not bool(self.config.get("research.repair_enabled", True)):
+            return False
+        interval = float(self.config.get("research.repair_interval_seconds", 1800))
+        now = time.time()
+        last = self._last_repair_at
+        try:
+            last = max(last, float(self._repair_state.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+        if now - last >= interval:
+            self._last_repair_at = now
+            try:
+                self._repair_state.write_text(str(now))
             except OSError:
                 pass
             return True
@@ -203,7 +224,7 @@ class ResearchWorker:
             if seeded:
                 logger.info("Seeded %s template candidates", seeded)
             current = count_new(self.config)
-        if current < self.low_watermark:
+        if self._repair_due() and current < self.high_watermark:
             repaired = run_repair(
                 self.config,
                 limit=int(self.config.get("research.repair_limit", 5)),
@@ -410,11 +431,15 @@ class ResearchWorker:
         except Exception:  # noqa: BLE001
             logger.exception("Template seeding failed")
         while not self._stop.is_set():
+            started = time.time()
             try:
                 result = self.run_once()
                 logger.info("Research producer result: %s", result)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Research producer failed")
                 alert(self.config, "ERROR", "research_producer_failed", str(exc))
-            self._stop.wait(self.interval)
+            # Keep researching continuously: only wait for the part of the
+            # interval that the cycle did not already consume.
+            elapsed = time.time() - started
+            self._stop.wait(max(0.0, self.interval - elapsed))
         logger.info("Research producer stopped")
