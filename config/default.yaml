@@ -58,7 +58,7 @@ submission:
   daily_max: 3
   # Primary cutoff is derived from X-Ratelimit-Reset (quota reset time).
   cutoff_mode: quota_reset
-  cutoff_lead_seconds: 3600
+  cutoff_lead_seconds: 21600
   cutoff_time: "20:00"   # fallback only when no quota snapshot exists
   tier_b_max_per_day: 1
   family_dedup: true
