@@ -158,6 +158,12 @@ class ChatClient:
                 return response.json()
             body = response.text[:1000]
             if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code == 429:
+                    logger.warning(
+                        "LLM 429 body=%s retry_after=%s",
+                        body[:240],
+                        response.headers.get("Retry-After"),
+                    )
                 last_error = LLMError(f"LLM HTTP {response.status_code}", response.status_code, body)
                 if deadline is not None:
                     if deadline - time.time() <= 1:
