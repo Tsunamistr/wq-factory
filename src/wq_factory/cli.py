@@ -861,6 +861,40 @@ def cmd_research_papers_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_forum_import(args: argparse.Namespace) -> int:
+    config = _config()
+    from .research.forum_local import import_corpus
+
+    result = import_corpus(config, args.path, limit=args.limit)
+    print(dumps(result))
+    return 0
+
+
+def cmd_research_forum_search(args: argparse.Namespace) -> int:
+    config = _config()
+    from .research.forum_local import search_forum_local
+
+    print(dumps(search_forum_local(config, args.query, limit=args.limit)))
+    return 0
+
+
+def cmd_research_forum_stats(args: argparse.Namespace) -> int:
+    config = _config()
+    from .research.forum_local import forum_stats
+
+    print(dumps(forum_stats(config)))
+    return 0
+
+
+def cmd_research_forum_promote(args: argparse.Namespace) -> int:
+    config = _config()
+    from .research.forum_local import promote_forum_posts
+
+    ids = promote_forum_posts(config, args.query, limit=args.limit)
+    print(dumps({"promoted": ids}))
+    return 0
+
+
 def cmd_research_papers_list(args: argparse.Namespace) -> int:
     config = _config()
     print(dumps(list_papers(config, limit=args.limit, source=args.source)))
@@ -1283,6 +1317,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_arxiv.add_argument("--priority", type=int, default=50)
     p_research_arxiv.set_defaults(func=cmd_research_arxiv)
 
+    p_research_forum_local = research_sub.add_parser("forum-local", help="Local BRAIN forum corpus")
+    forum_sub = p_research_forum_local.add_subparsers(dest="forum_command", required=True)
+    p_forum_import = forum_sub.add_parser("import", help="Import a forum corpus directory with index.jsonl")
+    p_forum_import.add_argument("path")
+    p_forum_import.add_argument("--limit", type=int)
+    p_forum_import.set_defaults(func=cmd_research_forum_import)
+    p_forum_search = forum_sub.add_parser("search", help="Search local forum posts")
+    p_forum_search.add_argument("query")
+    p_forum_search.add_argument("--limit", type=int, default=5)
+    p_forum_search.set_defaults(func=cmd_research_forum_search)
+    p_forum_stats = forum_sub.add_parser("stats", help="Show local forum corpus stats")
+    p_forum_stats.set_defaults(func=cmd_research_forum_stats)
+    p_forum_promote = forum_sub.add_parser("promote", help="Promote relevant forum posts to ideas")
+    p_forum_promote.add_argument("query")
+    p_forum_promote.add_argument("--limit", type=int, default=3)
+    p_forum_promote.set_defaults(func=cmd_research_forum_promote)
     p_research_papers = research_sub.add_parser("papers", help="Paper library: arXiv, OpenAlex, local PDFs")
     papers_sub = p_research_papers.add_subparsers(dest="papers_command", required=True)
     p_papers_search = papers_sub.add_parser("search", help="Search arXiv, OpenAlex and the local library")

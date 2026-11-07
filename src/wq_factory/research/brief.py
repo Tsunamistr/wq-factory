@@ -27,6 +27,7 @@ from .docs import search_documents
 from .feedback import dataset_feedback, exploration_feedback
 from .fields import scan_fields
 from .forum import search_forum
+from .forum_local import forum_stats, search_forum_local
 from .history import factor_history, saturated_families
 from .operators import operator_reference
 
@@ -106,10 +107,16 @@ def build_context(
         logger.warning("Paper search failed: %s", exc)
         papers = []
     try:
-        forum_posts = search_forum(config, search_text, max_results=5)
+        forum_posts = search_forum_local(config, search_text, limit=5)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Forum search failed: %s", exc)
+        logger.warning("Local forum search failed: %s", exc)
         forum_posts = []
+    if not forum_posts:
+        try:
+            forum_posts = search_forum(config, search_text, max_results=5)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Forum search failed: %s", exc)
+            forum_posts = []
     operators: list[str] = []
     operator_catalog: list[dict[str, Any]] = []
     try:
@@ -162,6 +169,7 @@ def build_context(
         "platform_docs": docs,
         "papers": papers,
         "forum_posts": forum_posts,
+        "forum_corpus": forum_stats(config),
         "known_operators": operators or [
             "rank",
             "ts_rank",

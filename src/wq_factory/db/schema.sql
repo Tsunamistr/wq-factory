@@ -433,3 +433,48 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_research_notes_key
   ON research_notes(dataset_id, region, delay, universe);
 CREATE INDEX IF NOT EXISTS idx_research_notes_updated
   ON research_notes(updated_at);
+
+CREATE TABLE IF NOT EXISTS forum_posts (
+  id          TEXT PRIMARY KEY,
+  source_id   TEXT,
+  title       TEXT NOT NULL,
+  topic       TEXT,
+  created_at  TEXT,
+  updated_at  TEXT,
+  votes       INTEGER,
+  comments    INTEGER,
+  relevance   INTEGER,
+  url         TEXT,
+  file_path   TEXT,
+  content     TEXT NOT NULL,
+  imported_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_forum_posts_topic ON forum_posts(topic);
+CREATE INDEX IF NOT EXISTS idx_forum_posts_created ON forum_posts(created_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS forum_posts_fts USING fts5(
+  title,
+  topic,
+  content,
+  content='forum_posts',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS forum_posts_ai AFTER INSERT ON forum_posts BEGIN
+  INSERT INTO forum_posts_fts(rowid, title, topic, content)
+  VALUES (new.rowid, new.title, new.topic, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS forum_posts_ad AFTER DELETE ON forum_posts BEGIN
+  INSERT INTO forum_posts_fts(forum_posts_fts, rowid, title, topic, content)
+  VALUES ('delete', old.rowid, old.title, old.topic, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS forum_posts_au AFTER UPDATE ON forum_posts BEGIN
+  INSERT INTO forum_posts_fts(forum_posts_fts, rowid, title, topic, content)
+  VALUES ('delete', old.rowid, old.title, old.topic, old.content);
+  INSERT INTO forum_posts_fts(rowid, title, topic, content)
+  VALUES (new.rowid, new.title, new.topic, new.content);
+END;
