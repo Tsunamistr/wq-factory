@@ -16,7 +16,9 @@ import json
 import re
 import subprocess
 import time
+import zipfile
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -256,42 +258,165 @@ def papers_dir(config: Config) -> Path:
     return Path(str(configured)).expanduser() if configured else config.root / "papers"
 
 
-def ingest_pdf(config: Config, path: str | Path) -> dict[str, Any] | None:
-    pdf = Path(path).expanduser()
-    if not pdf.exists() or pdf.suffix.lower() != ".pdf":
-        logger.warning("Not a PDF: %s", pdf)
+SUPPORTED_SUFFIXES = {
+    ".pdf",
+    ".txt",
+    ".md",
+    ".markdown",
+    ".rst",
+    ".html",
+    ".htm",
+    ".docx",
+    ".epub",
+    ".rtf",
+}
+
+
+class _HTMLText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            self._skip = True
+        if tag in {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style"}:
+            self._skip = False
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def _html_to_text(html: str) -> str:
+    parser = _HTMLText()
+    try:
+        parser.feed(html)
+    except Exception:  # noqa: BLE001
+        return html
+    return parser.text()
+
+
+def _pdf_to_text(path: Path) -> str:
+    completed = subprocess.run(
+        ["pdftotext", "-layout", str(path), "-"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr[-300:])
+    return completed.stdout
+
+
+def _docx_to_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        xml = archive.read("word/document.xml")
+    root = ET.fromstring(xml)
+    namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paragraphs: list[str] = []
+    for paragraph in root.findall(".//w:p", namespace):
+        texts = [node.text or "" for node in paragraph.findall(".//w:t", namespace)]
+        if texts:
+            paragraphs.append("".join(texts))
+    return "\n".join(paragraphs)
+
+
+def _epub_to_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        names = [
+            name
+            for name in archive.namelist()
+            if name.lower().endswith((".xhtml", ".html", ".htm"))
+        ]
+        parts: list[str] = []
+        for name in sorted(names):
+            try:
+                parts.append(
+                    _html_to_text(archive.read(name).decode("utf-8", errors="ignore"))
+                )
+            except Exception:  # noqa: BLE001
+                continue
+    return "\n".join(parts)
+
+
+def _rtf_to_text(text: str) -> str:
+    text = re.sub(r"\\'[0-9a-fA-F]{2}", " ", text)
+    text = re.sub(r"\\[a-zA-Z]+-?\d* ?", " ", text)
+    return text.replace("{", " ").replace("}", " ")
+
+
+def ingest_document(config: Config, path: str | Path) -> dict[str, Any] | None:
+    source = Path(path).expanduser()
+    if not source.exists() or not source.is_file():
+        logger.warning("Not a file: %s", source)
+        return None
+    suffix = source.suffix.lower()
+    if suffix not in SUPPORTED_SUFFIXES:
+        logger.warning("Unsupported file type %s: %s", suffix, source)
         return None
     try:
-        completed = subprocess.run(
-            ["pdftotext", "-layout", str(pdf), "-"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        if suffix == ".pdf":
+            raw = _pdf_to_text(source)
+        elif suffix in {".html", ".htm"}:
+            raw = _html_to_text(source.read_text(encoding="utf-8", errors="ignore"))
+        elif suffix == ".docx":
+            raw = _docx_to_text(source)
+        elif suffix == ".epub":
+            raw = _epub_to_text(source)
+        elif suffix == ".rtf":
+            raw = _rtf_to_text(source.read_text(encoding="utf-8", errors="ignore"))
+        else:
+            raw = source.read_text(encoding="utf-8", errors="ignore")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("pdftotext failed for %s: %s", pdf, exc)
+        logger.warning("Extraction failed for %s: %s", source, exc)
         return None
-    if completed.returncode != 0:
-        logger.warning("pdftotext error for %s: %s", pdf, completed.stderr[-300:])
-        return None
-    text = _clean(completed.stdout)
+    text = _clean(raw)
     if len(text) < 200:
-        logger.warning("PDF text too short: %s", pdf)
+        logger.warning("Extracted text too short: %s", source)
         return None
-    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    title = lines[0][:200] if lines else pdf.stem
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    title = lines[0][:200] if lines else source.stem
     paper = {
         "source": "local",
-        "external_id": str(pdf.resolve()),
+        "external_id": str(source.resolve()),
         "title": title,
         "abstract": text[:1200],
         "authors": [],
         "year": None,
-        "url": str(pdf.resolve()),
+        "url": str(source.resolve()),
         "text": text,
     }
     save_papers(config, [paper])
     return paper
+
+
+def ingest_pdf(config: Config, path: str | Path) -> dict[str, Any] | None:
+    """Backward-compatible alias; PDFs are one of several supported formats."""
+    return ingest_document(config, path)
+
+
+def ingest_directory(
+    config: Config,
+    directory: str | Path | None = None,
+) -> int:
+    root = Path(directory).expanduser() if directory else papers_dir(config)
+    if not root.exists():
+        return 0
+    count = 0
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+            if ingest_document(config, path):
+                count += 1
+    return count
 
 
 def search_library(config: Config, query: str, limit: int = 5, strict: bool = False) -> list[dict[str, Any]]:

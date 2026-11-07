@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from .agents.runner import AgentRunner
@@ -43,7 +44,7 @@ from .reporting.generate import (
 from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
-from .research.papers import ingest_pdf, list_papers, promote_papers_to_ideas, search_papers
+from .research.papers import ingest_directory, ingest_document, list_papers, promote_papers_to_ideas, search_papers
 from .research.superalpha_flow import daily_submission_count, enqueue_variants, generate_variants
 from .research.superalpha import (
     build_payload as build_superalpha_payload,
@@ -847,7 +848,12 @@ def cmd_research_papers_search(args: argparse.Namespace) -> int:
 
 def cmd_research_papers_ingest(args: argparse.Namespace) -> int:
     config = _config()
-    result = ingest_pdf(config, args.path)
+    path = Path(args.path).expanduser()
+    if path.is_dir():
+        count = ingest_directory(config, path)
+        print(dumps({"directory": str(path), "ingested": count}))
+        return 0
+    result = ingest_document(config, args.path)
     if result is None:
         print(dumps({"error": f"could not ingest {args.path}"}))
         return 1
@@ -1283,7 +1289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_papers_search.add_argument("query")
     p_papers_search.add_argument("--limit", type=int, default=5)
     p_papers_search.set_defaults(func=cmd_research_papers_search)
-    p_papers_ingest = papers_sub.add_parser("ingest", help="Ingest a local PDF")
+    p_papers_ingest = papers_sub.add_parser("ingest", help="Ingest a local paper (PDF, DOCX, EPUB, HTML, MD, TXT, RTF) or directory")
     p_papers_ingest.add_argument("path")
     p_papers_ingest.set_defaults(func=cmd_research_papers_ingest)
     p_papers_list = papers_sub.add_parser("list", help="List stored papers")
