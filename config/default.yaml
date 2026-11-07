@@ -93,7 +93,7 @@ agents:
   max_steps: 0
   loop_repeat_limit: 3
   max_tokens: 32768
-  max_concurrent_requests: 1
+  max_concurrent_requests: 3
   reasoning_effort: max
   llm_max_retries: 8
   fallback_to_opencode: false
