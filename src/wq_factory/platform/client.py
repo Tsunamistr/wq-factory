@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -13,6 +14,7 @@ from ..config import Config
 from ..logging import get_logger
 from ..utils.retry import backoff_delay
 from .auth import Authenticator, Credentials, load_credentials
+from .cache import cache_key, read_cache, write_cache
 
 logger = get_logger("platform.client")
 
@@ -87,12 +89,16 @@ class PlatformClient:
         max_retries: int = 5,
         correlation_rate_per_minute: float = 30.0,
         check_rate_per_minute: float = 20.0,
+        cache_dir: Path | None = None,
+        cache_ttl_seconds: float = 604800.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
         self.correlation_rate_per_minute = correlation_rate_per_minute
         self.check_rate_per_minute = check_rate_per_minute
+        self.cache_dir = cache_dir
+        self.cache_ttl_seconds = cache_ttl_seconds
         self.auth = Authenticator(self.base_url, credentials, timeout=timeout)
         self.last_quota: dict[str, Any] | None = None
 
@@ -106,6 +112,8 @@ class PlatformClient:
             max_retries=int(config.get("platform.max_retries", 5)),
             correlation_rate_per_minute=float(config.get("platform.correlation_rate_per_minute", 30)),
             check_rate_per_minute=float(config.get("platform.check_rate_per_minute", 20)),
+            cache_dir=config.data_dir / "cache",
+            cache_ttl_seconds=float(config.get("platform.cache_ttl_seconds", 604800)),
         )
 
     def _url(self, path: str) -> str:
@@ -432,8 +440,12 @@ class PlatformClient:
         return response.json()
 
     def get_datasets(self, instrument_type: str = "EQUITY", region: str = "USA", delay: int = 1, universe: str = "TOP3000", theme: str = "false") -> dict[str, Any]:
+        key = cache_key("datasets", instrument_type, region, delay, universe, theme) + ".json"
+        cached = read_cache(self.cache_dir, key, min(self.cache_ttl_seconds, 86400))
+        if cached is not None:
+            return cached
         self.ensure_authenticated()
-        return self.get_json(
+        data = self.get_json(
             "/data-sets",
             params={
                 "instrumentType": instrument_type,
@@ -443,6 +455,8 @@ class PlatformClient:
                 "theme": theme,
             },
         )
+        write_cache(self.cache_dir, key, data)
+        return data
 
     def get_datafields(
         self,
@@ -471,8 +485,32 @@ class PlatformClient:
             params["type"] = data_type
         if search:
             params["search"] = search
-        return self.get_json("/data-fields", params=params)
+        key = cache_key(
+            "fields",
+            instrument_type,
+            region,
+            delay,
+            universe,
+            dataset_id,
+            data_type,
+            search,
+            limit,
+            offset,
+        ) + ".json"
+        cached = read_cache(self.cache_dir, key, self.cache_ttl_seconds)
+        if cached is not None:
+            return cached
+        data = self.get_json("/data-fields", params=params)
+        write_cache(self.cache_dir, key, data)
+        return data
 
-    def get_operators(self) -> list[dict[str, Any]]:
+    def get_operators(self, force: bool = False) -> list[dict[str, Any]]:
+        key = "operators.json"
+        if not force:
+            cached = read_cache(self.cache_dir, key, self.cache_ttl_seconds)
+            if cached is not None:
+                return cached
         self.ensure_authenticated()
-        return self.get_json("/operators")
+        data = self.get_json("/operators")
+        write_cache(self.cache_dir, key, data)
+        return data

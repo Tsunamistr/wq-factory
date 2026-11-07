@@ -60,12 +60,14 @@ class ChatClient:
         timeout: float = 120.0,
         max_retries: int = 8,
         max_concurrent: int = 2,
+        reasoning_effort: str | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.max_retries = max_retries
+        self.reasoning_effort = reasoning_effort
         _request_semaphore(max_concurrent)
         # Reuse one session id so the gateway can route consistently and keep
         # prompt caching / concurrency accounting stable.
@@ -81,6 +83,7 @@ class ChatClient:
             timeout=float(config.get("agents.timeout_seconds", 120)),
             max_retries=int(config.get("agents.llm_max_retries", 8)),
             max_concurrent=int(config.get("agents.max_concurrent_requests", 2)),
+            reasoning_effort=str(config.get("agents.reasoning_effort", "max") or ""),
         )
 
     def chat(
@@ -110,6 +113,8 @@ class ChatClient:
             payload["response_format"] = response_format
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         request_timeout = timeout if timeout is not None else self.timeout
         last_error: Exception | None = None

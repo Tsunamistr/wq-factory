@@ -93,12 +93,13 @@ agents:
   loop_repeat_limit: 3
   max_tokens: 32768
   max_concurrent_requests: 1
+  reasoning_effort: max
   llm_max_retries: 8
   fallback_to_opencode: false
   opencode_bin: /home/ubuntu/.opencode/bin/opencode
   opencode_model: opencode-go/deepseek-v4.1-flash
   model: deepseek-v4.1-flash
-  timeout_seconds: 600
+  timeout_seconds: 900
 
 research:
   active_direction_budget: 0.8
