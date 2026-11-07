@@ -92,6 +92,8 @@ agents:
   max_steps: 0
   loop_repeat_limit: 3
   max_tokens: 32768
+  max_concurrent_requests: 2
+  llm_max_retries: 8
   fallback_to_opencode: false
   opencode_bin: /home/ubuntu/.opencode/bin/opencode
   opencode_model: opencode-go/deepseek-v4.1-flash

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -13,6 +14,23 @@ import requests
 from ..logging import get_logger
 
 logger = get_logger("llm.client")
+
+# The gateway enforces a per-account concurrency limit. Two parallel research
+# workers plus Explorer/SuperAlpha/curator can easily exceed it, so every POST
+# goes through this shared semaphore. A slot is held only for the HTTP call,
+# never during the 429 backoff sleep.
+_llm_semaphore: threading.Semaphore | None = None
+_llm_semaphore_limit = 2
+
+
+def _request_semaphore(limit: int | None = None) -> threading.Semaphore:
+    global _llm_semaphore, _llm_semaphore_limit
+    if limit is not None and int(limit) > 0 and int(limit) != _llm_semaphore_limit:
+        _llm_semaphore_limit = int(limit)
+        _llm_semaphore = threading.Semaphore(_llm_semaphore_limit)
+    if _llm_semaphore is None:
+        _llm_semaphore = threading.Semaphore(_llm_semaphore_limit)
+    return _llm_semaphore
 
 
 class LLMError(RuntimeError):
@@ -40,13 +58,15 @@ class ChatClient:
         model: str = "deepseek-v4.1-flash",
         *,
         timeout: float = 120.0,
-        max_retries: int = 5,
+        max_retries: int = 8,
+        max_concurrent: int = 2,
     ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.max_retries = max_retries
+        _request_semaphore(max_concurrent)
         # Reuse one session id so the gateway can route consistently and keep
         # prompt caching / concurrency accounting stable.
         self.session_id = str(uuid.uuid4())
@@ -59,6 +79,8 @@ class ChatClient:
             api_key=str(data["api_key"]),
             model=str(config.get("agents.model", data.get("model", "deepseek-v4.1-flash"))),
             timeout=float(config.get("agents.timeout_seconds", 120)),
+            max_retries=int(config.get("agents.llm_max_retries", 8)),
+            max_concurrent=int(config.get("agents.max_concurrent_requests", 2)),
         )
 
     def chat(
@@ -98,17 +120,27 @@ class ChatClient:
                     raise LLMError(f"LLM deadline exceeded after {attempt - 1} attempts: {last_error}")
                 request_timeout = min(request_timeout, remaining)
             try:
-                response = requests.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "wq-factory/0.1",
-                        "x-opencode-session": session_id or self.session_id,
-                    },
-                    json=payload,
-                    timeout=request_timeout,
-                )
+                semaphore = _request_semaphore()
+                wait = None
+                if deadline is not None:
+                    wait = max(1.0, deadline - time.time())
+                acquired = semaphore.acquire(timeout=wait) if wait is not None else semaphore.acquire()
+                if not acquired:
+                    raise LLMError("LLM concurrency slot timeout")
+                try:
+                    response = requests.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Content-Type": "application/json",
+                            "User-Agent": "wq-factory/0.1",
+                            "x-opencode-session": session_id or self.session_id,
+                        },
+                        json=payload,
+                        timeout=request_timeout,
+                    )
+                finally:
+                    semaphore.release()
             except requests.RequestException as exc:
                 last_error = exc
                 if deadline is not None:
@@ -125,7 +157,7 @@ class ChatClient:
                 if deadline is not None:
                     if deadline - time.time() <= 1:
                         raise LLMError(f"LLM deadline exceeded: {last_error}") from last_error
-                time.sleep(min(2 ** attempt, 10))
+                time.sleep(min(2 ** attempt, 30))
                 continue
             raise LLMError(
                 f"LLM HTTP {response.status_code}: {body}",
