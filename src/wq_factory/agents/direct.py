@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -16,6 +17,8 @@ from .runner import extract_json
 from .tools import execute_tool, tools_for_agent
 
 logger = get_logger("agents.direct")
+
+RESEARCH_AGENTS = {"wq-scout", "wq-hypothesis", "wq-engineer"}
 
 
 def _system_prompt(config: Config, agent_name: str) -> str:
@@ -41,7 +44,10 @@ class DirectAgentRunner:
         self.reasoning_overrides = config.get("agents.reasoning_effort_overrides") or {}
         self.max_tool_calls_default = int(config.get("agents.max_tool_calls", 16))
         self.max_tool_calls_overrides = config.get("agents.max_tool_calls_overrides") or {}
-        self.state_path = config.data_dir / f"agent_state-{os.getpid()}.json"
+        thread_name = threading.current_thread().name.replace(" ", "_")
+        self.state_path = (
+            config.data_dir / f"agent_state-{os.getpid()}-{thread_name}.json"
+        )
 
     # --- heartbeat ----------------------------------------------------------
 
@@ -52,9 +58,20 @@ class DirectAgentRunner:
         except Exception:  # noqa: BLE001
             logger.debug("Could not write agent state", exc_info=True)
 
-    def _clear_state(self) -> None:
+    def _clear_state(self, agent_name: str | None = None) -> None:
         try:
-            self.state_path.unlink(missing_ok=True)
+            self._write_state(
+                agent=agent_name,
+                status="idle",
+                started_at=None,
+                updated_at=utc_now_iso(),
+                deadline_at=None,
+                steps=0,
+                tool_calls=0,
+                last_tool="",
+                repeat_count=0,
+                max_steps=self.max_steps,
+            )
         except Exception:  # noqa: BLE001
             logger.debug("Could not clear agent state", exc_info=True)
 
@@ -70,6 +87,7 @@ class DirectAgentRunner:
                 "content": "Return ONLY the JSON object. INPUT JSON:\n" + dumps(payload),
             },
         ]
+        priority = 0 if agent_name in RESEARCH_AGENTS else 1
         effort = str(
             self.reasoning_overrides.get(
                 agent_name, self.config.get("agents.reasoning_effort", "max")
@@ -132,6 +150,7 @@ class DirectAgentRunner:
                         max_tokens=max_tokens,
                         deadline=deadline,
                         reasoning_effort=effort or None,
+                        priority=priority,
                     )
                 except LLMError as exc:
                     logger.warning("Direct LLM failed for %s: %s", agent_name, exc)
@@ -249,4 +268,4 @@ class DirectAgentRunner:
                     continue
                 return None
         finally:
-            self._clear_state()
+            self._clear_state(agent_name)

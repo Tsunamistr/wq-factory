@@ -99,7 +99,7 @@ agents:
   max_concurrent_requests: 2
   dynamic_concurrency:
     enabled: true
-    min: 1
+    min: 2
     max: 6
     interval_seconds: 60
     increase_after_seconds: 1800

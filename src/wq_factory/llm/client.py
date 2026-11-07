@@ -21,6 +21,7 @@ class DynamicLimiter:
     def __init__(self, limit: int = 2):
         self._limit = max(1, int(limit))
         self._active = 0
+        self._research_waiting = 0
         self._cond = threading.Condition()
 
     @property
@@ -39,20 +40,32 @@ class DynamicLimiter:
             self._cond.notify_all()
             return self._limit
 
-    def acquire(self, timeout: float | None = None) -> bool:
+    def acquire(self, timeout: float | None = None, priority: int = 0) -> bool:
+        """Acquire a slot.
+
+        priority=0 is a research agent and is served before auxiliary agents
+        (priority=1) whenever both are waiting.
+        """
         with self._cond:
-            if timeout is None:
-                while self._active >= self._limit:
-                    self._cond.wait()
-            else:
-                deadline = time.time() + timeout
-                while self._active >= self._limit:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        return False
-                    self._cond.wait(remaining)
-            self._active += 1
-            return True
+            if priority <= 0:
+                self._research_waiting += 1
+            try:
+                deadline = None if timeout is None else time.time() + timeout
+                while self._active >= self._limit or (
+                    priority > 0 and self._research_waiting > 0
+                ):
+                    if deadline is None:
+                        self._cond.wait()
+                    else:
+                        remaining = deadline - time.time()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(remaining)
+                self._active += 1
+                return True
+            finally:
+                if priority <= 0:
+                    self._research_waiting = max(0, self._research_waiting - 1)
 
     def release(self) -> None:
         with self._cond:
@@ -175,6 +188,7 @@ class ChatClient:
         timeout: float | None = None,
         deadline: float | None = None,
         reasoning_effort: str | None = None,
+        priority: int = 0,
     ) -> dict[str, Any]:
         # The base URL is the OpenAI-compatible Go endpoint:
         # https://opencode.ai/inference/go/openai/v1
@@ -208,7 +222,11 @@ class ChatClient:
                 wait = None
                 if deadline is not None:
                     wait = max(1.0, deadline - time.time())
-                acquired = semaphore.acquire(timeout=wait) if wait is not None else semaphore.acquire()
+                acquired = (
+                    semaphore.acquire(timeout=wait, priority=priority)
+                    if wait is not None
+                    else semaphore.acquire(priority=priority)
+                )
                 if not acquired:
                     raise LLMError("LLM concurrency slot timeout")
                 try:
