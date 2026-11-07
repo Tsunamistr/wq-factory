@@ -18,7 +18,7 @@ from ..research.docs import search_documents
 from ..research.papers import search_papers
 from ..utils.json import dumps, loads
 from .superalpha import list_components
-from .superalpha_flow import COMBOS, SELECTIONS, generate_variants, variant_hash
+from .superalpha_flow import COMBOS, SELECTIONS, _region_specs, generate_variants, variant_hash
 
 logger = get_logger("research.superalpha_research")
 
@@ -170,9 +170,26 @@ def build_context(config: Config) -> dict[str, Any]:
     }
 
 
+def _universe_size(universe: str) -> float | None:
+    match = re.match(r"TOP(\d+)", str(universe or "").upper())
+    if match:
+        return float(match.group(1))
+    if str(universe or "").upper().startswith("MINVOL"):
+        return 1_000_000.0
+    return None
+
+
 def _parse_numeric_filters(selection: str) -> dict[str, tuple[str, float]]:
     filters: dict[str, tuple[str, float]] = {}
-    for field in ("turnover", "prod_correlation", "self_correlation", "operator_count"):
+    for field in (
+        "turnover",
+        "prod_correlation",
+        "self_correlation",
+        "operator_count",
+        "universe_size",
+        "long_count",
+        "short_count",
+    ):
         match = re.search(rf"{field}\s*(<=|<|>=|>)\s*([0-9.]+)", selection)
         if match:
             filters[field] = (match.group(1), float(match.group(2)))
@@ -188,13 +205,17 @@ def _selection_component_count(
 ) -> int:
     with connection(config) as conn:
         rows = conn.execute(
-            "SELECT tags_json, categories_json, raw_json FROM platform_alphas "
+            "SELECT tags_json, categories_json, raw_json, neutralization, universe "
+            "FROM platform_alphas "
             "WHERE type = 'REGULAR' AND status = 'ACTIVE' "
             "AND region = ? AND delay = ? AND universe = ?",
             (region, delay, universe),
         ).fetchall()
     classifications = re.findall(r'in\(\s*classifications\s*,\s*"([^"]+)"\s*\)', selection)
     tags = re.findall(r'in\(\s*tags\s*,\s*"([^"]+)"\s*\)', selection)
+    neutralization_match = re.search(
+        r"neutralization\s*(==|!=)\s*['\"]([^'\"]+)['\"]", selection
+    )
     numeric = _parse_numeric_filters(selection)
     count = 0
     for row in rows:
@@ -206,6 +227,9 @@ def _selection_component_count(
             "prod_correlation": metrics.get("prodCorrelation"),
             "self_correlation": metrics.get("selfCorrelation"),
             "operator_count": regular.get("operatorCount"),
+            "universe_size": _universe_size(str(row["universe"] or "")),
+            "long_count": metrics.get("longCount"),
+            "short_count": metrics.get("shortCount"),
         }
         ok = True
         for field, (operator, threshold) in numeric.items():
@@ -231,6 +255,17 @@ def _selection_component_count(
                 break
         if not ok:
             continue
+        if neutralization_match:
+            operator, expected = neutralization_match.groups()
+            current = str(
+                row["neutralization"]
+                or (raw.get("settings") or {}).get("neutralization")
+                or ""
+            ).upper()
+            if operator == "==" and current != expected.upper():
+                continue
+            if operator == "!=" and current == expected.upper():
+                continue
         if classifications:
             try:
                 entries = json.loads(row["categories_json"] or "[]")
@@ -364,49 +399,142 @@ def mutate_variants(config: Config) -> list[dict[str, Any]]:
             for row in conn.execute(
                 "SELECT * FROM superalpha_variants "
                 "WHERE status IN ('READY','REJECTED','SUBMITTED') "
-                "ORDER BY score DESC, updated_at DESC LIMIT 5"
+                "ORDER BY score DESC, updated_at DESC LIMIT 6"
             ).fetchall()
         ]
     existing = _existing_hashes(config)
     variants: list[dict[str, Any]] = []
+    region_specs = _region_specs(config)
+
+    def add(
+        region: str,
+        delay: int,
+        universe: str,
+        selection: str,
+        combo: str,
+        settings: dict[str, Any],
+        note: str,
+        source: str,
+    ) -> None:
+        digest = variant_hash(region, delay, universe, selection, combo, settings)
+        if digest in existing:
+            return
+        existing.add(digest)
+        variants.append(
+            {
+                "id": f"SAV-{digest[:12]}",
+                "hash": digest,
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "selection": selection,
+                "combo": combo,
+                "settings": settings,
+                "rationale": note,
+                "expected": "Improve robustness or reduce correlation",
+                "source": source,
+            }
+        )
+
     for base in bases:
         settings = loads(base.get("settings_json"), {}) or {}
         region = str(base.get("region"))
         delay = int(base.get("delay") or 1)
         universe = str(base.get("universe"))
         selection = str(base.get("selection"))
-        for neutralization in NEUTRALIZATIONS:
-            for decay in DECAYS:
-                mutated = dict(settings)
-                mutated.update(
-                    {
-                        "neutralization": neutralization,
-                        "decay": decay,
-                        "truncation": TRUNCATIONS[0],
-                        "selectionLimit": SELECTION_LIMITS[1],
-                    }
+        combo = str(base.get("combo"))
+        # Structural mutations first: new selection, new combo, new region.
+        for alt in SELECTIONS[:4]:
+            if alt == selection:
+                continue
+            add(
+                region,
+                delay,
+                universe,
+                alt,
+                combo,
+                dict(settings),
+                f"Selection mutation of {base.get('id')}: {alt[:90]}",
+                "selection_mutation",
+            )
+            if len(variants) >= 24:
+                return variants
+        for alt in COMBOS[:3]:
+            if alt == combo:
+                continue
+            add(
+                region,
+                delay,
+                universe,
+                selection,
+                alt,
+                dict(settings),
+                f"Combo mutation of {base.get('id')}: {alt[:90]}",
+                "combo_mutation",
+            )
+            if len(variants) >= 24:
+                return variants
+        for spec in region_specs:
+            if (spec["region"], spec["delay"], spec["universe"]) == (
+                region,
+                delay,
+                universe,
+            ):
+                continue
+            if (
+                len(
+                    list_components(
+                        config,
+                        region=spec["region"],
+                        delay=spec["delay"],
+                        universe=spec["universe"],
+                    )
                 )
-                digest = variant_hash(region, delay, universe, selection, base.get("combo"), mutated)
-                if digest in existing:
-                    continue
-                existing.add(digest)
-                variants.append(
-                    {
-                        "id": f"SAV-{digest[:12]}",
-                        "hash": digest,
-                        "region": region,
-                        "delay": delay,
-                        "universe": universe,
-                        "selection": selection,
-                        "combo": base.get("combo"),
-                        "settings": mutated,
-                        "rationale": f"Mutation of {base.get('id')}: neutralization={neutralization}, decay={decay}",
-                        "expected": "Improve robustness or reduce correlation",
-                        "source": "mutation",
-                    }
-                )
-                if len(variants) >= 12:
-                    return variants
+                < 10
+            ):
+                continue
+            mutated = dict(settings)
+            mutated.update(
+                {
+                    "region": spec["region"],
+                    "delay": spec["delay"],
+                    "universe": spec["universe"],
+                }
+            )
+            add(
+                spec["region"],
+                spec["delay"],
+                spec["universe"],
+                selection,
+                combo,
+                mutated,
+                f"Region mutation of {base.get('id')}: {spec['region']}/{spec['universe']}",
+                "region_mutation",
+            )
+            if len(variants) >= 24:
+                return variants
+        for neutralization in NEUTRALIZATIONS[:2]:
+            mutated = dict(settings)
+            mutated.update(
+                {
+                    "neutralization": neutralization,
+                    "decay": DECAYS[0],
+                    "truncation": TRUNCATIONS[0],
+                    "selectionLimit": SELECTION_LIMITS[1],
+                }
+            )
+            add(
+                region,
+                delay,
+                universe,
+                selection,
+                combo,
+                mutated,
+                f"Parameter mutation of {base.get('id')}: {neutralization}",
+                "mutation",
+            )
+            if len(variants) >= 24:
+                return variants
     if not variants:
         variants = generate_variants(config)
     return variants

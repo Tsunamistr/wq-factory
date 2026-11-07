@@ -19,13 +19,41 @@ from ..utils.time import date_local, parse_iso, utc_now_iso
 logger = get_logger("research.superalpha_flow")
 
 SELECTIONS = (
-    "own && (turnover < 0.3) && (operator_count < 10)",
-    "own && (turnover < 0.5) && (operator_count < 20) && (self_correlation <= 0.3)",
-    "own && (turnover < 0.5) && (prod_correlation < 0.7)",
-    "own && (self_correlation <= 0.4) && (operator_count < 20)",
+    "own && (turnover < 0.15)",
+    "own && (turnover < 0.3)",
+    "own && (turnover < 0.5)",
+    "own && (operator_count < 8)",
+    "own && (operator_count < 15)",
+    "own && (operator_count < 20)",
+    "own && (self_correlation <= 0.2)",
+    "own && (self_correlation <= 0.4)",
+    "own && (prod_correlation <= 0.3)",
+    "own && (prod_correlation < 0.7)",
     "own && (neutralization != 'CROWDING')",
+    "own && (neutralization == 'SECTOR')",
+    "own && (neutralization == 'INDUSTRY')",
+    "own && (neutralization == 'STATISTICAL')",
+    'own && (in(tags, "PowerPoolSelected"))',
+    'own && (in(classifications, "POWER_POOL"))',
+    'own && (in(datacategories, "pv"))',
+    'own && (in(datacategories, "analyst"))',
+    'own && (in(datacategories, "news"))',
+    'own && (in(datacategories, "option"))',
+    'own && (in(datacategories, "fundamental"))',
+    "own && (universe_size >= 1000)",
 )
-COMBOS = ("1", "combo_a(alpha)", "combo_a(alpha,mode='algo2')")
+COMBOS = (
+    "1",
+    "combo_a(alpha)",
+    "combo_a(alpha,mode='algo2')",
+    "reduce_avg(alpha)",
+    "reduce_choose(alpha, nth=1)",
+    "reduce_ir(alpha)",
+    "reduce_max(alpha)",
+    "reduce_min(alpha)",
+    "reduce_norm(alpha)",
+    "reduce_stddev(alpha)",
+)
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -97,8 +125,8 @@ def generate_variants(config: Config) -> list[dict[str, Any]]:
                 len(components),
             )
             continue
-        for selection in SELECTIONS[:3]:
-            for combo in COMBOS[:2]:
+        for combo in COMBOS[:4]:
+            for selection in SELECTIONS[:8]:
                 settings = {
                     "instrumentType": "EQUITY",
                     "region": spec["region"],
@@ -141,10 +169,12 @@ def generate_variants(config: Config) -> list[dict[str, Any]]:
 
 def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int = 6) -> int:
     max_pending = int(config.get("superalpha.max_pending", 9))
+    max_per_selection = int(config.get("superalpha.max_per_selection_family", 4))
     queue = JobQueue(config)
     enqueued = 0
     now = utc_now_iso()
     jobs: list[dict[str, Any]] = []
+    selection_counts: dict[str, int] = {}
     with transaction(config) as conn:
         pending = conn.execute(
             "SELECT COUNT(*) AS n FROM superalpha_variants WHERE status IN ('QUEUED','RUNNING')"
@@ -152,11 +182,15 @@ def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int 
         for variant in variants:
             if enqueued >= limit or int(pending) >= max_pending:
                 break
+            selection = str(variant.get("selection") or "")
+            if max_per_selection > 0 and selection_counts.get(selection, 0) >= max_per_selection:
+                continue
             existing = conn.execute(
                 "SELECT 1 FROM superalpha_variants WHERE hash = ?", (variant["hash"],)
             ).fetchone()
             if existing:
                 continue
+            selection_counts[selection] = selection_counts.get(selection, 0) + 1
             conn.execute(
                 """
                 INSERT INTO superalpha_variants(

@@ -166,15 +166,16 @@ superalpha:
   daily_max: 1
   max_concurrent: 3
   combined_max_concurrent: 8
-  sync_interval_hours: 6
+  sync_interval_hours: 2
   monitor_interval_hours: 6
-  plan_interval_hours: 6
-  max_variants_per_plan: 6
+  plan_interval_hours: 2
+  max_variants_per_plan: 18
+  max_per_selection_family: 4
   researcher_enabled: true
   check_concurrency: 1
   check_interval_seconds: 10
   check_timeout_seconds: 3600
-  max_pending: 9
+  max_pending: 24
   simulation_timeout_seconds: 900
   min_is_sharpe: 1.8
   min_is_fitness: 1.0
