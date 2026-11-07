@@ -97,6 +97,7 @@ class ChatClient:
         session_id: str | None = None,
         timeout: float | None = None,
         deadline: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         # The base URL is the OpenAI-compatible Go endpoint:
         # https://opencode.ai/inference/go/openai/v1
@@ -113,8 +114,9 @@ class ChatClient:
             payload["response_format"] = response_format
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
+        effort = reasoning_effort or self.reasoning_effort
+        if effort:
+            payload["reasoning_effort"] = effort
 
         request_timeout = timeout if timeout is not None else self.timeout
         last_error: Exception | None = None

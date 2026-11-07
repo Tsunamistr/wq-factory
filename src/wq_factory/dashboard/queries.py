@@ -1,0 +1,846 @@
+"""Read-only SQLite queries for the dashboard.
+
+Every helper returns plain dicts/lists so the same payload can be rendered by
+Jinja2 or serialized as JSON.  The connection is opened with SQLite's
+``mode=ro`` URI so the dashboard can never write to the live database.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from wq_factory.config import Config
+from wq_factory.utils.time import DEFAULT_TZ, parse_iso, utc_now
+
+SIM_TYPES = ("SIMULATE_BATCH", "SIMULATE_SINGLE")
+ACTIVE_JOB_STATUSES = ("QUEUED", "RUNNING", "WAITING_PLATFORM", "RETRY")
+
+
+# ---------------------------------------------------------------------------
+# connection / generic helpers
+
+
+def connect_ro(db_path: Path | str) -> sqlite3.Connection:
+    """Open a strictly read-only SQLite connection."""
+    path = Path(db_path).expanduser().resolve()
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {key: row[key] for key in row.keys()}
+
+
+def cst(value: str | datetime | None, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """Convert a stored UTC timestamp to an Asia/Shanghai display string."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        parsed = parse_iso(value)
+        if parsed is None:
+            return value
+        value = parsed
+    return value.astimezone(DEFAULT_TZ).strftime(fmt)
+
+
+def _since_utc(hours: int) -> str:
+    return (utc_now() - timedelta(hours=hours)).astimezone(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+def _truncate(value: Any, limit: int = 300) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _json_loads(value: Any) -> Any:
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# counters
+
+
+def job_counts(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    rows = conn.execute(
+        "SELECT job_type, status, COUNT(*) AS n FROM jobs GROUP BY job_type, status"
+    ).fetchall()
+    result: dict[str, dict[str, int]] = {}
+    for row in rows:
+        result.setdefault(str(row["job_type"]), {})[str(row["status"])] = int(row["n"])
+    return result
+
+
+def _active_jobs(conn: sqlite3.Connection, job_type: str) -> int:
+    placeholders = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM jobs WHERE job_type = ? AND status IN ({placeholders})",
+        (job_type, *ACTIVE_JOB_STATUSES),
+    ).fetchone()
+    return int(row["n"] or 0)
+
+
+def pipeline_counts(conn: sqlite3.Connection) -> dict[str, Any]:
+    candidates = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM expression_candidates GROUP BY status"
+        ).fetchall()
+    }
+    alphas = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute("SELECT status, COUNT(*) AS n FROM alphas GROUP BY status").fetchall()
+    }
+    tiers = {
+        str(row["tier"] or "UNKNOWN"): int(row["n"])
+        for row in conn.execute(
+            """
+            WITH latest AS (
+                SELECT tier, ROW_NUMBER() OVER (
+                    PARTITION BY alpha_id ORDER BY created_at DESC, id DESC
+                ) AS rn
+                FROM evaluations
+            )
+            SELECT tier, COUNT(*) AS n FROM latest WHERE rn = 1 GROUP BY tier
+            """
+        ).fetchall()
+    }
+    sim_active = sum(_active_jobs(conn, job_type) for job_type in SIM_TYPES)
+    check_active = _active_jobs(conn, "CHECK")
+    check_queue = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE job_type = 'CHECK' AND status = 'QUEUED'"
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    since = _since_utc(24)
+    check_failed_24h = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs "
+                "WHERE job_type = 'CHECK' AND status = 'FAILED' AND created_at >= ?",
+                (since,),
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    dead_letter_24h = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM jobs WHERE status = 'DEAD_LETTER' AND created_at >= ?",
+                (since,),
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    simulated_without_eval = int(
+        (
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM alphas a
+                WHERE a.status = 'SIMULATED'
+                  AND NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id)
+                """
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    return {
+        "candidates": candidates,
+        "alphas": alphas,
+        "tiers": tiers,
+        "sim_active": sim_active,
+        "check_active": check_active,
+        "check_queue": check_queue,
+        "check_failed_24h": check_failed_24h,
+        "dead_letter_24h": dead_letter_24h,
+        "simulated_without_eval": simulated_without_eval,
+    }
+
+
+# ---------------------------------------------------------------------------
+# timeseries
+
+
+def _hour_buckets(hours: int) -> list[datetime]:
+    end = utc_now().astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
+    return [end - timedelta(hours=offset) for offset in range(hours - 1, -1, -1)]
+
+
+def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
+    buckets = _hour_buckets(hours)
+    index = {bucket: i for i, bucket in enumerate(buckets)}
+    series = [
+        {
+            "ts": bucket.isoformat(timespec="seconds"),
+            "label": bucket.strftime("%H:00"),
+            "sim_ok": 0,
+            "sim_fail": 0,
+            "batches": 0,
+            "batch_items": 0,
+            "checks": 0,
+            "check_fail": 0,
+            "super_ok": 0,
+            "super_fail": 0,
+            "candidates": 0,
+            "evaluations": 0,
+            "alphas_rejected": 0,
+            "tier_a": 0,
+            "tier_b": 0,
+            "tier_c": 0,
+        }
+        for bucket in buckets
+    ]
+    since = _since_utc(hours)
+    rows = conn.execute(
+        "SELECT job_type, status, created_at, payload_json FROM jobs WHERE created_at >= ?",
+        (since,),
+    ).fetchall()
+    totals = {
+        "sim_ok": 0,
+        "sim_fail": 0,
+        "batches": 0,
+        "batch_items": 0,
+        "batch_samples": 0,
+        "checks": 0,
+        "check_fail": 0,
+        "super_ok": 0,
+        "super_fail": 0,
+        "candidates": 0,
+        "evaluations": 0,
+        "alphas_rejected": 0,
+    }
+    for row in rows:
+        created = parse_iso(row["created_at"])
+        if created is None:
+            continue
+        local = created.astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
+        idx = index.get(local)
+        if idx is None:
+            continue
+        item = series[idx]
+        job_type = str(row["job_type"])
+        status = str(row["status"])
+        if job_type in SIM_TYPES:
+            if status == "SUCCEEDED":
+                item["sim_ok"] += 1
+                totals["sim_ok"] += 1
+            elif status in ("FAILED", "DEAD_LETTER"):
+                item["sim_fail"] += 1
+                totals["sim_fail"] += 1
+        if job_type == "SIMULATE_BATCH":
+            item["batches"] += 1
+            totals["batches"] += 1
+            payload = _json_loads(row["payload_json"])
+            if isinstance(payload, dict):
+                size = len(payload.get("items") or [])
+                if size:
+                    item["batch_items"] += size
+                    totals["batch_items"] += size
+                    if status == "SUCCEEDED":
+                        totals["batch_samples"] += 1
+        elif job_type == "CHECK":
+            item["checks"] += 1
+            totals["checks"] += 1
+            if status == "FAILED":
+                item["check_fail"] += 1
+                totals["check_fail"] += 1
+        elif job_type == "SUPER_SIMULATE":
+            if status == "SUCCEEDED":
+                item["super_ok"] += 1
+                totals["super_ok"] += 1
+            elif status in ("FAILED", "DEAD_LETTER"):
+                item["super_fail"] += 1
+                totals["super_fail"] += 1
+
+    for row in conn.execute(
+        "SELECT created_at FROM expression_candidates WHERE created_at >= ?", (since,)
+    ).fetchall():
+        created = parse_iso(row["created_at"])
+        if created is None:
+            continue
+        local = created.astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
+        idx = index.get(local)
+        if idx is not None:
+            series[idx]["candidates"] += 1
+            totals["candidates"] += 1
+
+    for row in conn.execute(
+        "SELECT created_at, tier FROM evaluations WHERE created_at >= ?", (since,)
+    ).fetchall():
+        created = parse_iso(row["created_at"])
+        if created is None:
+            continue
+        local = created.astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
+        idx = index.get(local)
+        if idx is None:
+            continue
+        series[idx]["evaluations"] += 1
+        totals["evaluations"] += 1
+        tier = str(row["tier"] or "").upper()
+        if tier in ("A", "B", "C"):
+            series[idx][f"tier_{tier.lower()}"] += 1
+
+    for row in conn.execute(
+        "SELECT created_at FROM alphas WHERE status = 'REJECTED' AND created_at >= ?",
+        (since,),
+    ).fetchall():
+        created = parse_iso(row["created_at"])
+        if created is None:
+            continue
+        local = created.astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
+        idx = index.get(local)
+        if idx is not None:
+            series[idx]["alphas_rejected"] += 1
+            totals["alphas_rejected"] += 1
+
+    avg_batch_size = (
+        totals["batch_items"] / totals["batch_samples"] if totals["batch_samples"] else 0.0
+    )
+    peak = max(
+        [item["sim_ok"] + item["sim_fail"] for item in series] or [0]
+    )
+    return {
+        "hours": series,
+        "totals": totals,
+        "avg_batch_size": round(avg_batch_size, 1),
+        "peak": peak,
+    }
+
+
+# ---------------------------------------------------------------------------
+# research
+
+
+def research(conn: sqlite3.Connection, *, note_limit: int = 12, candidate_limit: int = 16) -> dict[str, Any]:
+    direction = _dict(
+        conn.execute(
+            "SELECT * FROM directions WHERE status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+    )
+    if direction:
+        direction["started_at_cst"] = cst(direction.get("started_at"), "%m-%d %H:%M")
+        direction["updated_at_cst"] = cst(direction.get("updated_at"), "%m-%d %H:%M")
+        direction["thesis"] = _truncate(direction.get("thesis"), 520)
+
+    candidate_status = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM expression_candidates GROUP BY status"
+        ).fetchall()
+    }
+    source_rows = conn.execute(
+        "SELECT source, status, COUNT(*) AS n FROM expression_candidates "
+        "GROUP BY source, status"
+    ).fetchall()
+    sources: dict[str, dict[str, int]] = {}
+    for row in source_rows:
+        raw = str(row["source"] or "unknown")
+        group = "repair" if raw.startswith("repair") else raw
+        sources.setdefault(group, {})
+        sources[group][str(row["status"])] = sources[group].get(str(row["status"]), 0) + int(
+            row["n"]
+        )
+    source_list = []
+    for name, statuses in sources.items():
+        source_list.append(
+            {
+                "source": name,
+                "total": sum(statuses.values()),
+                "statuses": statuses,
+            }
+        )
+    source_list.sort(key=lambda item: item["total"], reverse=True)
+
+    candidates = []
+    for row in conn.execute(
+        """
+        SELECT id, source, dataset_id, dataset_ids, region, delay, universe, expression,
+               hypothesis, priority, status, alpha_id, created_at, updated_at
+        FROM expression_candidates
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (candidate_limit,),
+    ).fetchall():
+        item = _dict(row) or {}
+        item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        item["updated_at_cst"] = cst(item.get("updated_at"), "%m-%d %H:%M")
+        item["expression"] = _truncate(item.get("expression"), 150)
+        item["hypothesis"] = _truncate(item.get("hypothesis"), 160)
+        item["source_group"] = (
+            "repair" if str(item.get("source") or "").startswith("repair") else item.get("source")
+        )
+        candidates.append(item)
+
+    notes = []
+    for row in conn.execute(
+        """
+        SELECT id, dataset_id, region, delay, universe, worker, cycle_count,
+               summary, open_questions, best_sharpe, best_fitness, created_at, updated_at
+        FROM research_notes
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (note_limit,),
+    ).fetchall():
+        item = _dict(row) or {}
+        questions = _json_loads(item.get("open_questions"))
+        item["open_questions_count"] = len(questions) if isinstance(questions, list) else 0
+        item["summary"] = _truncate(item.get("summary"), 260)
+        item["updated_at_cst"] = cst(item.get("updated_at"), "%m-%d %H:%M")
+        notes.append(item)
+
+    activity = {
+        "last_candidate_at": cst(
+            (
+                conn.execute("SELECT MAX(created_at) AS t FROM expression_candidates").fetchone()
+            )["t"],
+            "%m-%d %H:%M",
+        ),
+        "last_note_at": cst(
+            (conn.execute("SELECT MAX(updated_at) AS t FROM research_notes").fetchone())["t"],
+            "%m-%d %H:%M",
+        ),
+        "workers": sorted(
+            {
+                str(row["worker"])
+                for row in conn.execute(
+                    "SELECT DISTINCT worker FROM research_notes WHERE worker IS NOT NULL"
+                ).fetchall()
+            }
+        ),
+    }
+    return {
+        "direction": direction,
+        "candidate_status": candidate_status,
+        "sources": source_list[:6],
+        "candidates": candidates,
+        "notes": notes,
+        "activity": activity,
+    }
+
+
+# ---------------------------------------------------------------------------
+# superalpha
+
+
+def _parse_super_result(value: Any) -> dict[str, Any]:
+    payload = _json_loads(value)
+    if not isinstance(payload, dict):
+        return {}
+    reason = str(payload.get("reason") or "") or _truncate(payload.get("body"), 160)
+    return {
+        "status": payload.get("status") or "",
+        "reason": _truncate(reason, 240),
+    }
+
+
+def superalpha(conn: sqlite3.Connection) -> dict[str, Any]:
+    variant_counts = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM superalpha_variants GROUP BY status"
+        ).fetchall()
+    }
+    ready = []
+    for row in conn.execute(
+        """
+        SELECT id, alpha_id, region, delay, universe, selection, combo, score, status,
+               reason, source, updated_at
+        FROM superalpha_variants
+        WHERE status = 'READY'
+        ORDER BY score DESC
+        LIMIT 5
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        item["selection"] = _truncate(item.get("selection"), 110)
+        item["combo"] = _truncate(item.get("combo"), 60)
+        item["reason"] = _truncate(item.get("reason"), 90)
+        item["updated_at_cst"] = cst(item.get("updated_at"), "%m-%d %H:%M")
+        ready.append(item)
+
+    recent_variants = []
+    for row in conn.execute(
+        """
+        SELECT id, alpha_id, region, universe, selection, combo, score, status, reason,
+               source, created_at, updated_at
+        FROM superalpha_variants
+        ORDER BY updated_at DESC
+        LIMIT 12
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        item["selection"] = _truncate(item.get("selection"), 90)
+        item["combo"] = _truncate(item.get("combo"), 50)
+        item["reason"] = _truncate(item.get("reason"), 120)
+        item["updated_at_cst"] = cst(item.get("updated_at"), "%m-%d %H:%M")
+        recent_variants.append(item)
+
+    active = []
+    for row in conn.execute(
+        """
+        SELECT id, platform_alpha_id, selection, combo, status, sharpe, fitness,
+               turnover, returns, drawdown, submitted_at, updated_at
+        FROM superalphas
+        WHERE status = 'ACTIVE'
+        ORDER BY updated_at DESC
+        LIMIT 8
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        item["selection"] = _truncate(item.get("selection"), 100)
+        item["combo"] = _truncate(item.get("combo"), 50)
+        item["submitted_at_cst"] = cst(item.get("submitted_at"), "%m-%d %H:%M")
+        active.append(item)
+
+    submit_attempts = []
+    for row in conn.execute(
+        """
+        SELECT id, status, result_json, error_message, created_at, finished_at
+        FROM jobs WHERE job_type = 'SUPER_SUBMIT'
+        ORDER BY created_at DESC LIMIT 8
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        parsed = _parse_super_result(item.pop("result_json", None))
+        item["result_status"] = parsed.get("status", "")
+        item["reason"] = parsed.get("reason") or _truncate(item.get("error_message"), 200)
+        item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        submit_attempts.append(item)
+
+    today_start = (
+        utc_now()
+        .astimezone(DEFAULT_TZ)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+        .isoformat(timespec="seconds")
+    )
+    today_rows = conn.execute(
+        "SELECT status, COUNT(*) AS n FROM jobs "
+        "WHERE job_type = 'SUPER_SIMULATE' AND created_at >= ? GROUP BY status",
+        (today_start,),
+    ).fetchall()
+    today_counts = {str(row["status"]): int(row["n"]) for row in today_rows}
+    today = {
+        "succeeded": today_counts.get("SUCCEEDED", 0),
+        "failed": today_counts.get("FAILED", 0) + today_counts.get("DEAD_LETTER", 0),
+        "queued": today_counts.get("QUEUED", 0),
+        "running": today_counts.get("RUNNING", 0)
+        + today_counts.get("WAITING_PLATFORM", 0)
+        + today_counts.get("RETRY", 0),
+    }
+
+    active_count = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM superalphas WHERE status = 'ACTIVE'"
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    return {
+        "variant_counts": variant_counts,
+        "ready": ready,
+        "recent_variants": recent_variants,
+        "active": active,
+        "submit_attempts": submit_attempts,
+        "today": today,
+        "active_count": active_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# submission
+
+
+def _candidate_rows(conn: sqlite3.Connection, limit: int = 5) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        WITH latest AS (
+            SELECT e.*, ROW_NUMBER() OVER (
+                PARTITION BY e.alpha_id ORDER BY e.created_at DESC, e.id DESC
+            ) AS rn
+            FROM evaluations e
+        )
+        SELECT a.id AS local_alpha_id, a.platform_alpha_id, a.expression, a.pool,
+               e.tier, e.quality_score, e.sharpe, e.fitness, e.turnover,
+               e.created_at AS evaluated_at,
+               (SELECT c.dataset_id FROM expression_candidates c
+                WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id,
+               (SELECT c.source FROM expression_candidates c
+                WHERE c.alpha_id = a.id LIMIT 1) AS source
+        FROM latest e
+        JOIN alphas a ON a.id = e.alpha_id
+        WHERE e.rn = 1
+          AND e.tier IN ('A', 'B')
+          AND e.hard_gate = 'PASS'
+          AND a.status = 'EVALUATED'
+          AND a.platform_alpha_id IS NOT NULL
+          AND a.id NOT IN (
+              SELECT alpha_id FROM submissions WHERE status IN ('SUBMITTED', 'SUBMITTING')
+          )
+        ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END, e.quality_score DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = _dict(row) or {}
+        item["expression"] = _truncate(item.get("expression"), 120)
+        item["evaluated_at_cst"] = cst(item.get("evaluated_at"), "%m-%d %H:%M")
+        result.append(item)
+    return result
+
+
+def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
+    counts = {"A": 0, "B": 0, "total": 0}
+    cycle: dict[str, Any] = {}
+    cutoff_reached = None
+    try:
+        from wq_factory.policies import quota
+        from wq_factory.policies.submission import daily_counts
+
+        counts = daily_counts(config)
+        cycle = quota.status(config)
+        cutoff_reached = bool(cycle.get("cutoff_reached"))
+    except Exception:  # noqa: BLE001 - dashboard must never fail on this
+        pass
+
+    recent = []
+    for row in conn.execute(
+        """
+        SELECT id, alpha_id, platform_alpha_id, tier, status, submitted_at,
+               reject_reason, created_at, updated_at
+        FROM submissions
+        ORDER BY created_at DESC
+        LIMIT 12
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        item["submitted_at_cst"] = cst(item.get("submitted_at"), "%m-%d %H:%M")
+        item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        item["reject_reason"] = _truncate(item.get("reject_reason"), 180)
+        recent.append(item)
+
+    by_status = {
+        str(row["status"]): int(row["n"])
+        for row in conn.execute(
+            "SELECT status, COUNT(*) AS n FROM submissions GROUP BY status"
+        ).fetchall()
+    }
+
+    return {
+        "counts": counts,
+        "daily_min": int(config.get("submission.daily_min", 1)),
+        "daily_max": int(config.get("submission.daily_max", 3)),
+        "auto_submit": bool(config.get("submission.auto_submit", True)),
+        "cutoff_reached": cutoff_reached,
+        "cutoff_at_cst": cst(cycle.get("cutoff_at"), "%m-%d %H:%M"),
+        "cycle_end_cst": cst(cycle.get("cycle_end"), "%m-%d %H:%M"),
+        "seconds_to_reset": cycle.get("seconds_to_reset"),
+        "candidates": _candidate_rows(conn),
+        "recent": recent,
+        "by_status": by_status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# quota / operational
+
+
+def quota_latest(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT limit_value, remaining, reset_seconds, source, captured_at "
+        "FROM quota_snapshots ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    item = _dict(row)
+    if not item:
+        return None
+    item["captured_at_cst"] = cst(item.get("captured_at"), "%m-%d %H:%M:%S")
+    captured = parse_iso(item.get("captured_at"))
+    reset_seconds = item.get("reset_seconds")
+    if captured is not None and reset_seconds is not None:
+        try:
+            reset_at = captured + timedelta(seconds=int(reset_seconds))
+        except (TypeError, ValueError):
+            reset_at = None
+        if reset_at is not None:
+            item["reset_at_cst"] = reset_at.astimezone(DEFAULT_TZ).strftime("%m-%d %H:%M")
+            item["seconds_to_reset"] = max(
+                0, int((reset_at - utc_now()).total_seconds())
+            )
+            item["age_seconds"] = max(
+                0, int((utc_now() - captured).total_seconds())
+            )
+    return item
+
+
+def dead_letters(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, job_type, status, error_message, attempt, max_attempts, created_at, finished_at
+        FROM jobs WHERE status = 'DEAD_LETTER'
+        ORDER BY created_at DESC LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = _dict(row) or {}
+        item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        item["error_message"] = _truncate(item.get("error_message"), 200)
+        result.append(item)
+    return result
+
+
+def agent_states(config: Config) -> list[dict[str, Any]]:
+    now = utc_now()
+    states: list[dict[str, Any]] = []
+    for path in sorted(config.data_dir.glob("agent_state-*.json")):
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        started = parse_iso(state.get("started_at"))
+        updated = parse_iso(state.get("updated_at"))
+        state["pid"] = path.stem.rsplit("-", 1)[-1]
+        state["age_seconds"] = (
+            int((now - started).total_seconds()) if started else None
+        )
+        state["idle_seconds"] = (
+            int((now - updated).total_seconds()) if updated else None
+        )
+        state["started_at_cst"] = cst(state.get("started_at"), "%m-%d %H:%M:%S")
+        state["updated_at_cst"] = cst(state.get("updated_at"), "%m-%d %H:%M:%S")
+        states.append(state)
+    return states
+
+
+def storage(config: Config) -> dict[str, Any]:
+    db_size = config.db_path.stat().st_size if config.db_path.exists() else 0
+    cache_size = 0
+    cache_dir = config.data_dir / "cache"
+    if cache_dir.exists():
+        for path in cache_dir.rglob("*"):
+            if path.is_file():
+                try:
+                    cache_size += path.stat().st_size
+                except OSError:
+                    pass
+    try:
+        usage = shutil.disk_usage(config.root)
+        disk = {
+            "total": usage.total,
+            "used": usage.used,
+            "free": usage.free,
+            "percent": round(usage.used / usage.total * 100, 1) if usage.total else 0,
+        }
+    except OSError:
+        disk = {}
+    return {"db_size": db_size, "cache_size": cache_size, "disk": disk}
+
+
+def journal(config: Config, lines: int = 100, filter_name: str = "all") -> dict[str, Any]:
+    lines = max(10, min(int(lines or 100), 500))
+    try:
+        result = subprocess.run(
+            ["journalctl", "-u", "wq-factory", "-n", str(lines), "--no-pager", "-o", "cat"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+        raw = result.stdout.splitlines()
+        error = result.stderr.strip() if result.returncode else ""
+    except Exception as exc:  # noqa: BLE001
+        raw = []
+        error = str(exc)
+
+    key = str(filter_name or "all").lower()
+    patterns = {
+        "error": ("error", "traceback", "exception", "critical", "dead_letter"),
+        "429": ("429", "rate limit", "ratelimit"),
+        "super": ("superalpha", "super_", "super "),
+        "research": ("research", "brief", "repair", "explorer", "candidate"),
+    }
+    if key in patterns:
+        needles = patterns[key]
+        raw = [
+            line
+            for line in raw
+            if any(needle in line.lower() for needle in needles)
+        ]
+    return {
+        "lines": raw,
+        "count": len(raw),
+        "filter": key,
+        "error": error,
+        "generated_at_cst": cst(utc_now(), "%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def latest_issues(config: Config) -> dict[str, Any]:
+    """Health check + local storage facts, cached by the HTTP layer."""
+    from wq_factory.health import health_check
+
+    try:
+        result = health_check(config, use_agent=False, fix=False)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "unknown",
+            "error": str(exc),
+            "issues": [],
+            "facts": {},
+            "storage": storage(config),
+            "agents": agent_states(config),
+            "dead_letters": [],
+        }
+
+    issues = []
+    for issue in result.get("issues") or []:
+        item = dict(issue)
+        code = str(item.get("code") or "")
+        if code == "check_failures":
+            item["historical"] = True
+            item["note"] = "历史累计告警，不代表当前故障"
+        issues.append(item)
+    issues.sort(
+        key=lambda item: {"critical": 0, "warning": 1, "info": 2}.get(
+            str(item.get("severity")), 3
+        )
+    )
+    result = dict(result)
+    result["issues"] = issues
+    result["storage"] = storage(config)
+    result["agents"] = agent_states(config)
+    try:
+        with connect_ro(config.db_path) as conn:
+            result["dead_letters"] = dead_letters(conn, limit=6)
+    except sqlite3.Error:
+        result["dead_letters"] = []
+    return result

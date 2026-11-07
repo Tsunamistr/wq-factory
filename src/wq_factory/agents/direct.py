@@ -38,6 +38,9 @@ class DirectAgentRunner:
         # clock budget expires, or a repeated-tool loop is detected.
         self.max_steps = int(config.get("agents.max_steps", 0))
         self.loop_repeat_limit = int(config.get("agents.loop_repeat_limit", 3))
+        self.reasoning_overrides = config.get("agents.reasoning_effort_overrides") or {}
+        self.max_tool_calls_default = int(config.get("agents.max_tool_calls", 16))
+        self.max_tool_calls_overrides = config.get("agents.max_tool_calls_overrides") or {}
         self.state_path = config.data_dir / f"agent_state-{os.getpid()}.json"
 
     # --- heartbeat ----------------------------------------------------------
@@ -67,6 +70,17 @@ class DirectAgentRunner:
                 "content": "Return ONLY the JSON object. INPUT JSON:\n" + dumps(payload),
             },
         ]
+        effort = str(
+            self.reasoning_overrides.get(
+                agent_name, self.config.get("agents.reasoning_effort", "max")
+            )
+            or ""
+        )
+        max_tool_calls = int(
+            self.max_tool_calls_overrides.get(
+                agent_name, self.max_tool_calls_default
+            )
+        )
         started = time.time()
         budget = float(timeout or self.config.get("agents.timeout_seconds", 600))
         deadline = started + budget
@@ -117,6 +131,7 @@ class DirectAgentRunner:
                         response_format={"type": "json_object"} if (not tools or force_final) else None,
                         max_tokens=max_tokens,
                         deadline=deadline,
+                        reasoning_effort=effort or None,
                     )
                 except LLMError as exc:
                     logger.warning("Direct LLM failed for %s: %s", agent_name, exc)
@@ -144,6 +159,8 @@ class DirectAgentRunner:
                         max_repeat = max(max_repeat, signatures[signature])
                         last_tool = name
                         tool_calls_total += 1
+                        if max_tool_calls > 0 and tool_calls_total >= max_tool_calls:
+                            force_final = True
                         if signatures[signature] >= self.loop_repeat_limit:
                             loop_detected = True
                         try:

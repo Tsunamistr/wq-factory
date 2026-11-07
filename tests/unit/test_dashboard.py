@@ -1,0 +1,41 @@
+"""Tests for the read-only dashboard data layer."""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from wq_factory.dashboard import queries
+
+
+def test_connect_ro_rejects_writes(tmp_path):
+    db_path = tmp_path / "readonly.sqlite3"
+    writable = sqlite3.connect(db_path)
+    writable.execute("CREATE TABLE t (value INTEGER)")
+    writable.execute("INSERT INTO t (value) VALUES (1)")
+    writable.commit()
+    writable.close()
+
+    conn = queries.connect_ro(db_path)
+    try:
+        assert conn.execute("SELECT value FROM t").fetchone()["value"] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO t (value) VALUES (2)")
+    finally:
+        conn.close()
+
+
+def test_cst_conversion():
+    assert queries.cst("2026-11-07T09:30:00+00:00", "%Y-%m-%d %H:%M") == "2026-11-07 17:30"
+
+
+def test_timeseries_has_24_buckets(config):
+    conn = queries.connect_ro(config.db_path)
+    try:
+        payload = queries.timeseries(conn)
+    finally:
+        conn.close()
+    assert len(payload["hours"]) == 24
+    assert payload["totals"]["sim_ok"] == 0
+    assert "candidates" in payload["hours"][0]

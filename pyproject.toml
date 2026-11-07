@@ -23,6 +23,9 @@ wq = "wq_factory.cli:main"
 [tool.setuptools]
 package-dir = {"" = "src"}
 
+[tool.setuptools.package-data]
+"wq_factory.dashboard" = ["templates/*.html", "static/*.css", "static/*.js"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

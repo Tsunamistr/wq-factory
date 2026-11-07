@@ -1,0 +1,20 @@
+[Unit]
+Description=WQ Factory read-only dashboard
+Documentation=file:///home/ubuntu/workspace/worldquant/wq-factory/docs/14-dashboard-handoff.md
+After=network.target wq-factory.service
+Wants=wq-factory.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/workspace/worldquant/wq-factory
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/workspace/worldquant/wq-factory/.venv/bin/python -m wq_factory.dashboard.app --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

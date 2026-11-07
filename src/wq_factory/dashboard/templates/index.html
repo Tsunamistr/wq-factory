@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#070a08">
+  <title>WQ::FACTORY — SYSTEM MONITOR</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="scanlines" aria-hidden="true"></div>
+  <div class="glow" aria-hidden="true"></div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="pixel-mark" aria-hidden="true">
+          <i></i><i></i><i class="on"></i><i></i><i></i><i class="on"></i><i></i>
+          <i></i><i></i><i class="on"></i><i></i><i></i><i class="on"></i><i></i>
+          <i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i>
+          <i class="on"></i><i></i><i class="on"></i><i></i><i></i><i class="on"></i><i class="on"></i>
+          <i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">WQ<span>::</span>FACTORY<span class="cursor">_</span></div>
+          <div class="brand-sub">AUTONOMOUS ALPHA RESEARCH / READ-ONLY MONITOR</div>
+        </div>
+      </div>
+
+      <div class="statusline" id="statusline" aria-live="polite">
+        <span class="stat"><span class="led dim"></span><span class="k">wq-factory</span><span class="v">--</span></span>
+      </div>
+
+      <div class="clockbox">
+        <div class="clock" id="clock">--:--:--</div>
+        <div class="clock-date" id="clock-date">----</div>
+      </div>
+    </header>
+
+    <nav class="jumpbar" aria-label="sections">
+      <div class="jump-links">
+        <a href="#pipeline-panel">01&nbsp;PIPELINE</a>
+        <a href="#throughput-panel">02&nbsp;THROUGHPUT</a>
+        <a href="#health-panel">03&nbsp;HEALTH</a>
+        <a href="#research-panel">04&nbsp;RESEARCH</a>
+        <a href="#superalpha-panel">05&nbsp;SUPERALPHA</a>
+        <a href="#submission-panel">06&nbsp;SUBMISSION</a>
+        <a href="#logs-panel">07&nbsp;LOGS</a>
+      </div>
+      <div class="view-tools">
+        <div class="text-size" title="调整面板字号">
+          <span class="k">TEXT</span>
+          <button class="chip" id="text-down" aria-label="减小字号">A-</button>
+          <button class="text-level" id="text-level" title="点击恢复默认">120%</button>
+          <button class="chip" id="text-up" aria-label="增大字号">A+</button>
+        </div>
+        <div class="refresh"><span class="refresh-dot"></span>LIVE<span class="sep">/</span><span id="countdown">10</span>s</div>
+      </div>
+    </nav>
+
+    <main class="grid">
+      <section class="panel p-12" id="pipeline-panel">
+        <div class="panel-head">
+          <span class="panel-title">01 / PIPELINE</span>
+          <span class="panel-meta" id="pipeline-meta">CANDIDATES → ALPHA → TIER</span>
+        </div>
+        <div class="panel-body">
+          <div class="pipeline" id="pipeline">
+            <div class="pipe-cell"><span class="pipe-label">LOADING</span><span class="pipe-value">--</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel p-8" id="throughput-panel">
+        <div class="panel-head">
+          <span class="panel-title">02 / THROUGHPUT</span>
+          <span class="panel-meta">LAST 24H · CST</span>
+        </div>
+        <div class="panel-body">
+          <div class="metric-strip" id="throughput-metrics"></div>
+          <div class="chart" id="throughput-chart"></div>
+          <div class="legend" id="throughput-legend"></div>
+        </div>
+      </section>
+
+      <section class="panel p-4" id="health-panel">
+        <div class="panel-head">
+          <span class="panel-title">03 / HEALTH</span>
+          <span class="panel-meta" id="health-meta">--</span>
+        </div>
+        <div class="panel-body scroll" id="health-body"></div>
+      </section>
+
+      <section class="panel p-7" id="research-panel">
+        <div class="panel-head">
+          <span class="panel-title">04 / RESEARCH</span>
+          <span class="panel-meta" id="research-meta">DIRECTION + CANDIDATES</span>
+        </div>
+        <div class="panel-body" id="research-body"></div>
+      </section>
+
+      <section class="panel p-5" id="superalpha-panel">
+        <div class="panel-head">
+          <span class="panel-title">05 / SUPERALPHA</span>
+          <span class="panel-meta" id="superalpha-meta">VARIANTS · READY · ACTIVE</span>
+        </div>
+        <div class="panel-body" id="superalpha-body"></div>
+      </section>
+
+      <section class="panel p-5" id="submission-panel">
+        <div class="panel-head">
+          <span class="panel-title">06 / SUBMISSION</span>
+          <span class="panel-meta" id="submission-meta">DAILY CYCLE</span>
+        </div>
+        <div class="panel-body" id="submission-body"></div>
+      </section>
+
+      <section class="panel p-7" id="logs-panel">
+        <div class="panel-head">
+          <span class="panel-title">07 / LOGS</span>
+          <div class="log-tools">
+            <button class="chip active" data-log-filter="all">ALL</button>
+            <button class="chip" data-log-filter="error">ERROR</button>
+            <button class="chip" data-log-filter="429">429</button>
+            <button class="chip" data-log-filter="super">SUPER</button>
+            <button class="chip" data-log-filter="research">RESEARCH</button>
+            <button class="chip ghost" id="log-pause" title="暂停/恢复自动刷新">AUTO: ON</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <pre class="logs" id="log-body">loading journal…</pre>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-left">
+        <span class="tag">READ-ONLY</span>
+        <span>db: mode=ro</span>
+        <span class="sep">/</span>
+        <span>127.0.0.1:8787</span>
+        <span class="sep">/</span>
+        <span>all times CST (UTC+8)</span>
+      </div>
+      <div class="footer-right">
+        <span id="last-update">last update --</span>
+        <span class="sep">/</span>
+        <span>{{ app_name }} {{ version }}</span>
+      </div>
+    </footer>
+  </div>
+
+  <script type="application/json" id="boot">{{ boot_json | safe }}</script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

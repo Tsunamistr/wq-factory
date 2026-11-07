@@ -96,8 +96,16 @@ agents:
   max_steps: 0
   loop_repeat_limit: 3
   max_tokens: 32768
-  max_concurrent_requests: 3
+  max_concurrent_requests: 2
   reasoning_effort: max
+  reasoning_effort_overrides:
+    wq-engineer: high
+    wq-superalpha-researcher: high
+  max_tool_calls: 16
+  max_tool_calls_overrides:
+    wq-engineer: 8
+    wq-scout: 10
+    wq-hypothesis: 8
   llm_max_retries: 8
   fallback_to_opencode: false
   opencode_bin: /home/ubuntu/.opencode/bin/opencode

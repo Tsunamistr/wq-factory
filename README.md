@@ -116,6 +116,24 @@ systemctl list-timers wq-health.timer
 .venv/bin/wq research arxiv "factor investing" --max-results 5 --save
 ```
 
+### 只读系统面板
+
+```bash
+# 本地直接启动（默认 127.0.0.1:8787）
+.venv/bin/python -m wq_factory.dashboard.app
+
+# 用 systemd 常驻
+sudo cp scripts/wq-dashboard.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wq-dashboard
+systemctl status wq-dashboard
+
+# 远程访问走 SSH 隧道
+ssh -L 8787:127.0.0.1:8787 ubuntu@<server>
+```
+
+面板只读：SQLite 使用 `mode=ro`，不写库、不触发模拟/检查/提交。页面为 TUI/像素终端风格，CST 展示时间，10 秒刷新顶部指标、30–60 秒刷新各分区。
+
 WorldQuant 平台连接已经可用：
 
 - OpenCode MCP 服务名：`worldquant`
