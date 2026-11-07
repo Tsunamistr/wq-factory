@@ -245,10 +245,17 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     # dedicated endpoints anyway; when they resolve we can reject a variant
     # before spending a submission attempt.
     thresholds = {
-        "self": float(config.get("superalpha.max_self_correlation", 0.7)),
+        "self": float(config.get("superalpha.max_self_correlation", 0.75)),
         "prod": float(config.get("superalpha.max_prod_correlation", 0.7)),
     }
+    check_results = {
+        str(check.get("name")): str(check.get("result") or "").upper()
+        for check in checks
+    }
     for kind, name in (("self", "SELF_CORRELATION"), ("prod", "PROD_CORRELATION")):
+        if check_results.get(name) == "PASS":
+            # The platform's own verdict wins over our threshold.
+            continue
         try:
             data = client.get_correlation_once(alpha_id, kind)
         except Exception:  # noqa: BLE001

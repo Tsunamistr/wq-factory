@@ -167,7 +167,7 @@ superalpha:
   simulation_timeout_seconds: 900
   min_is_sharpe: 1.8
   min_is_fitness: 1.0
-  max_self_correlation: 0.7
+  max_self_correlation: 0.75
   max_prod_correlation: 0.7
   regions:
     - {region: USA, delay: 1, universe: TOP3000}
