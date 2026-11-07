@@ -9,6 +9,7 @@ from typing import Any
 
 from ..config import Config
 from ..db.connection import connection, transaction
+from ..evaluation.correlation import summarize
 from ..jobs.queue import JOB_SUPER_SIMULATE, JOB_SUPER_SUBMIT, JobQueue
 from ..logging import get_logger
 from ..platform.client import PlatformClient
@@ -240,6 +241,31 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     if response.status_code != 200 or not response.text.strip() or response.headers.get("Retry-After"):
         return {"status": "pending", "alpha_id": alpha_id}
     checks = (response.json().get("is") or {}).get("checks") or []
+    # SuperAlpha correlations often stay PENDING until submission. Try the
+    # dedicated endpoints anyway; when they resolve we can reject a variant
+    # before spending a submission attempt.
+    thresholds = {
+        "self": float(config.get("superalpha.max_self_correlation", 0.7)),
+        "prod": float(config.get("superalpha.max_prod_correlation", 0.7)),
+    }
+    for kind, name in (("self", "SELF_CORRELATION"), ("prod", "PROD_CORRELATION")):
+        try:
+            data = client.get_correlation_once(alpha_id, kind)
+        except Exception:  # noqa: BLE001
+            data = None
+        if data is None:
+            continue
+        summary = summarize(data)
+        value = summary.get("max")
+        try:
+            number = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            number = None
+        threshold = thresholds[kind]
+        if number is not None and number > threshold:
+            reason = f"{name} max {number:.4f} > {threshold}"
+            _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+            return {"status": "rejected", "alpha_id": alpha_id, "reason": reason}
     hard = [
         check
         for check in checks
@@ -391,8 +417,9 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             }:
                 return {"status": "skipped", "reason": f"check {name} is pending"}
     response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
+    body = response.text[:1000]
     if not (200 <= response.status_code < 300):
-        return {"status": "rejected", "http": response.status_code, "body": response.text[:500]}
+        return {"status": "rejected", "http": response.status_code, "body": body}
     deadline = time.time() + 60
     final = details
     while time.time() < deadline:
@@ -411,7 +438,24 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
         "OS",
     }
     if not submitted:
-        return {"status": "rejected", "reason": "platform did not enter OS"}
+        reason = "platform did not enter OS"
+        try:
+            check_response = client.auth.session.get(
+                client._url(f"/alphas/{alpha_id}/check"), timeout=30
+            )
+            if check_response.status_code == 200 and check_response.text.strip():
+                checks = (check_response.json().get("is") or {}).get("checks") or []
+                failures = [
+                    f"{check.get('name')}={check.get('result')} {check.get('value')}"
+                    for check in checks
+                    if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
+                ]
+                if failures:
+                    reason += ": " + ", ".join(failures)
+        except Exception:  # noqa: BLE001
+            pass
+        _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+        return {"status": "rejected", "reason": reason, "body": body}
     with transaction(config) as conn:
         conn.execute(
             "UPDATE superalphas SET submitted_at = ?, updated_at = ? WHERE id = ?",
