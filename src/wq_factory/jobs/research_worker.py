@@ -189,6 +189,115 @@ class ResearchWorker:
         )
         return added
 
+    def _write_research_note(
+        self,
+        row: dict[str, Any],
+        result: dict[str, Any],
+        added: int,
+    ) -> dict[str, Any]:
+        from ..db.research_notes import upsert_note
+        from ..research.history import expression_family
+
+        context = result.get("context") or {}
+        scout = result.get("scout") or {}
+        hypotheses = (result.get("hypotheses") or {}).get("hypotheses") or []
+        engineer = result.get("engineer") or {}
+        variants = engineer.get("variants") or []
+        operators = set(context.get("known_operators") or [])
+        families = sorted(
+            {
+                expression_family(str(variant.get("expression") or ""), operators)
+                for variant in variants
+                if variant.get("expression")
+            }
+        )
+        open_questions = [
+            str(item.get("testable_prediction"))
+            for item in hypotheses
+            if item.get("testable_prediction")
+        ][:5]
+        open_questions.extend(str(item) for item in (engineer.get("warnings") or [])[:3])
+        directions = [
+            str(item.get("thesis"))
+            for item in (scout.get("directions") or [])
+            if item.get("thesis")
+        ][:3]
+        feedback = context.get("feedback") or {}
+        metrics = feedback.get("metrics") or {}
+        best_sharpe = metrics.get("max_sharpe")
+        best_fitness = metrics.get("max_fitness")
+        summary = (
+            f"Cycle {self._cycles} by {self.worker_name}: "
+            f"{row['dataset_id']} {row['region']} D{row['delay']} {row['universe']}. "
+            f"Scout directions={len(scout.get('directions') or [])}, "
+            f"hypotheses={len(hypotheses)}, variants={len(variants)}, added={added}. "
+            f"Best Sharpe={best_sharpe}, best Fitness={best_fitness}. "
+            f"Top directions: {'; '.join(directions) if directions else 'n/a'}."
+        )
+        history_entry = {
+            "at": utc_now_iso(),
+            "worker": self.worker_name,
+            "added": added,
+            "variants": len(variants),
+            "families": families[:10],
+            "best_sharpe": best_sharpe,
+            "best_fitness": best_fitness,
+        }
+        note = upsert_note(
+            self.config,
+            dataset_id=str(row["dataset_id"]),
+            region=str(row["region"]),
+            delay=row.get("delay"),
+            universe=row.get("universe"),
+            worker=self.worker_name,
+            summary=summary,
+            open_questions=open_questions,
+            tried_families=families,
+            best_sharpe=float(best_sharpe) if best_sharpe is not None else None,
+            best_fitness=float(best_fitness) if best_fitness is not None else None,
+            failures=feedback.get("failure_counts") or {},
+            history_entry=history_entry,
+        )
+        self._write_note_markdown(row, note, variants)
+        return note
+
+    def _write_note_markdown(
+        self,
+        row: dict[str, Any],
+        note: dict[str, Any],
+        variants: list[dict[str, Any]],
+    ) -> None:
+        directory = self.config.reports_dir / "research"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (
+            f"{row['dataset_id']}_{row['region']}_D{row['delay']}_{row['universe']}.md"
+        )
+        lines = [
+            f"# {row['dataset_id']} / {row['region']} D{row['delay']} {row['universe']}",
+            "",
+            f"- Updated: {note.get('updated_at')}",
+            f"- Worker: {note.get('worker')}",
+            f"- Cycles: {note.get('cycle_count')}",
+            f"- Best Sharpe: {note.get('best_sharpe')}",
+            f"- Best Fitness: {note.get('best_fitness')}",
+            "",
+            "## Latest summary",
+            "",
+            str(note.get("summary") or ""),
+            "",
+            "## Tried families",
+            "",
+        ]
+        for family in note.get("tried_families") or []:
+            lines.append(f"- `{family}`")
+        lines += ["", "## Open questions", ""]
+        for question in note.get("open_questions") or []:
+            lines.append(f"- {question}")
+        lines += ["", "## Latest variants", ""]
+        for variant in variants[:12]:
+            lines.append(f"- `{variant.get('expression')}`")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.paused():
             return {"paused": True, "added": 0}
@@ -392,6 +501,10 @@ class ResearchWorker:
             added = self._fallback_from_fields(row, result, direction)
         if added == 0:
             added = self._fallback_templates(direction)
+        try:
+            self._write_research_note(row, result, added)
+        except Exception:  # noqa: BLE001
+            logger.exception("Research note write failed")
         logger.info(
             "Research producer %s: %s %s D%s %s -> %s candidates",
             self.worker_name,

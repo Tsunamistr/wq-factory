@@ -409,3 +409,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_research_lease_key
   ON research_leases(dataset_id, region, delay, universe);
 CREATE INDEX IF NOT EXISTS idx_research_lease_expires
   ON research_leases(expires_at);
+
+CREATE TABLE IF NOT EXISTS research_notes (
+  id             TEXT PRIMARY KEY,
+  dataset_id     TEXT NOT NULL,
+  region         TEXT NOT NULL,
+  delay          INTEGER,
+  universe       TEXT,
+  worker         TEXT,
+  cycle_count    INTEGER,
+  summary        TEXT NOT NULL,
+  open_questions TEXT,
+  tried_families TEXT,
+  best_sharpe    REAL,
+  best_fitness   REAL,
+  failures_json  TEXT,
+  history_json   TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_research_notes_key
+  ON research_notes(dataset_id, region, delay, universe);
+CREATE INDEX IF NOT EXISTS idx_research_notes_updated
+  ON research_notes(updated_at);

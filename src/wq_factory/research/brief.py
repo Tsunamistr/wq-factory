@@ -8,6 +8,7 @@ from ..agents.service import run_engineer, run_explorer, run_hypothesis, run_sco
 from ..config import Config
 from ..db.connection import connection, row_to_dict
 from ..db.knowledge import add_idea
+from ..db.research_notes import get_note, recent_notes
 from ..expressions.arity import (
     build_specs,
     normalize_known_named_params,
@@ -131,6 +132,8 @@ def build_context(
         "recent_failures": _recent_failures(config, region, dataset_id),
         "feedback": dataset_feedback(config, dataset_id),
         "exploration_feedback": exploration_feedback(config),
+        "research_note": get_note(config, dataset_id, region, delay, universe),
+        "recent_research_notes": recent_notes(config, limit=5),
         "factor_history": history,
         "saturated_families": saturated,
         "construction_patterns": [

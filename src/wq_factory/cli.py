@@ -743,6 +743,14 @@ def cmd_research_doc(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_notes(args: argparse.Namespace) -> int:
+    config = _config()
+    from .db.research_notes import list_notes
+
+    print(dumps(list_notes(config, limit=args.limit)))
+    return 0
+
+
 def cmd_research_matrix(args: argparse.Namespace) -> int:
     config = _config()
     regions = [part.strip().upper() for part in args.regions.split(",")] if args.regions else None
@@ -1218,6 +1226,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_matrix.add_argument("--limit", type=int, default=30)
     p_research_matrix.add_argument("--save", action="store_true", help="Save top rows as ideas")
     p_research_matrix.set_defaults(func=cmd_research_matrix)
+    p_research_notes = research_sub.add_parser("notes", help="List persistent research notes")
+    p_research_notes.add_argument("--limit", type=int, default=20)
+    p_research_notes.set_defaults(func=cmd_research_notes)
 
     p_research_brief = research_sub.add_parser("brief", help="Build a research brief and optionally run agents")
     p_research_brief.add_argument("--dataset-id", required=True)
