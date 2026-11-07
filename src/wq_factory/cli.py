@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .agents.runner import AgentRunner
 from .config import Config, load_config
@@ -473,6 +476,63 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_config_show(args: argparse.Namespace) -> int:
     config = _config()
     print(dumps(redact(config.data)))
+    return 0
+
+
+def _infer_config_value(value: str) -> Any:
+    lowered = value.lower()
+    if lowered in {"true", "false"}:
+        return lowered == "true"
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    return value
+
+
+def _set_dotted(data: dict[str, Any], key: str, value: Any) -> None:
+    parts = key.split(".")
+    node = data
+    for part in parts[:-1]:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = {}
+            node[part] = child
+        node = child
+    node[parts[-1]] = value
+
+
+def cmd_config_set(args: argparse.Namespace) -> int:
+    config = _config()
+    path = config.root / "config" / "local.yaml"
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError:
+            data = {}
+    value = _infer_config_value(args.value)
+    _set_dotted(data, args.key, value)
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    result = {"path": str(path), "key": args.key, "value": value}
+    if args.restart:
+        completed = subprocess.run(
+            ["sudo", "systemctl", "restart", "wq-factory"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        result["restart"] = completed.returncode == 0
+        if completed.returncode != 0:
+            result["restart_error"] = completed.stderr[-300:]
+    print(dumps(result))
     return 0
 
 
@@ -1134,6 +1194,11 @@ def build_parser() -> argparse.ArgumentParser:
     config_sub = p_config.add_subparsers(dest="config_command", required=True)
     p_config_show = config_sub.add_parser("show", help="Show redacted configuration")
     p_config_show.set_defaults(func=cmd_config_show)
+    p_config_set = config_sub.add_parser("set", help="Set a config value in config/local.yaml")
+    p_config_set.add_argument("key", help="Dotted key, e.g. agents.max_concurrent_requests")
+    p_config_set.add_argument("value")
+    p_config_set.add_argument("--restart", action="store_true", help="Restart wq-factory after writing")
+    p_config_set.set_defaults(func=cmd_config_set)
 
     p_run = sub.add_parser("run", help="Run the autonomy controller")
     p_run.add_argument("--once", action="store_true", help="Run one scheduler tick and exit")

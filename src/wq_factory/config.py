@@ -67,6 +67,7 @@ def _env_overrides() -> dict[str, Any]:
         "WQ_BATCH_SIZE": (("simulation", "batch_size"), int),
         "WQ_BATCH_CONCURRENCY": (("simulation", "batch_concurrency"), int),
         "WQ_AGENTS_ENABLED": (("agents", "enabled"), lambda value: value.lower() in {"1", "true", "yes", "on"}),
+        "WQ_LLM_CONCURRENCY": (("agents", "max_concurrent_requests"), int),
     }
     for env_name, ((section, key), cast) in mapping.items():
         value = os.environ.get(env_name)

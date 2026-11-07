@@ -27,3 +27,6 @@ reports/health/*.md
 !reports/weekly/.gitkeep
 !reports/monthly/.gitkeep
 !data/.gitkeep
+
+# Local config overrides
+config/local.yaml
