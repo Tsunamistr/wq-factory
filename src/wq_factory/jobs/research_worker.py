@@ -19,7 +19,7 @@ from ..policies import quota_feedback, runtime_control
 from ..research.brief import run_brief
 from ..research.dataset_finder import discover_for_direction
 from ..research.feedback import dataset_feedback
-from ..research.matrix import scan as scan_matrix
+from ..research.matrix import dataset_available, scan as scan_matrix
 from ..research.repair import run_repair
 from ..research.themes import (
     active_themes,
@@ -330,6 +330,20 @@ class ResearchWorker:
                     candidate["region"],
                     cooldown,
                 )
+                continue
+            if not dataset_available(
+                self.config,
+                dataset_id=str(candidate["dataset_id"]),
+                region=str(candidate["region"]),
+                delay=int(candidate.get("delay") or 1),
+                universe=str(candidate.get("universe") or ""),
+            ):
+                logger.info(
+                    "Skipping %s/%s: no fields for region/delay/universe",
+                    candidate["dataset_id"],
+                    candidate["region"],
+                )
+                self._used_datasets.add(str(candidate["dataset_id"]))
                 continue
             if not acquire_lease(
                 self.config,

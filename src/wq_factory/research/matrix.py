@@ -14,6 +14,7 @@ from ..config import Config
 from ..db.knowledge import add_idea
 from ..logging import get_logger
 from ..platform.client import PlatformClient
+from .fields import scan_fields
 from .themes import active_themes
 
 logger = get_logger("research.matrix")
@@ -115,6 +116,8 @@ def scan(
         for dataset in payload.get("results") or []:
             coverage = _num(dataset.get("coverage"))
             alpha_count = int(_num(dataset.get("alphaCount")))
+            if _num(dataset.get("fieldCount")) <= 0:
+                continue
             if coverage < min_coverage:
                 continue
             if max_alpha_count is not None and alpha_count > max_alpha_count:
@@ -144,6 +147,34 @@ def scan(
             rows.append(row)
     rows.sort(key=lambda item: item["score"], reverse=True)
     return rows[:limit]
+
+
+def dataset_available(
+    config: Config,
+    *,
+    dataset_id: str,
+    region: str,
+    delay: int,
+    universe: str,
+) -> bool:
+    """Authoritative cheap check that a dataset has usable fields here."""
+    try:
+        return bool(
+            scan_fields(
+                config,
+                dataset_id=dataset_id,
+                region=region,
+                delay=delay,
+                universe=universe,
+                data_type="MATRIX",
+                limit=1,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Field availability check failed for %s/%s: %s", dataset_id, region, exc
+        )
+        return False
 
 
 def save_as_ideas(config: Config, rows: list[dict[str, Any]], priority_start: int = 10) -> list[str]:
