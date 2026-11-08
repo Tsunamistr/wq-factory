@@ -14,6 +14,7 @@ from ..logging import get_logger
 from ..notifications import alert
 from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
+from ..policies.direction import get_active_direction
 from ..research.brief import run_brief
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
@@ -307,6 +308,7 @@ class ResearchWorker:
     def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.paused():
             return {"paused": True, "added": 0}
+        direction = direction or get_active_direction(self.config)
         current = count_new(self.config)
         if current == 0:
             seeded = self.seed_templates(direction)
@@ -327,7 +329,15 @@ class ResearchWorker:
             return {"skipped": "buffer_full", "new": current, "added": 0}
 
         self._cycles += 1
-        regions = [str(item).upper() for item in (self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"])]
+        if direction and direction.get("region"):
+            regions = [str(direction["region"]).upper()]
+        else:
+            regions = [
+                str(item).upper()
+                for item in (
+                    self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"]
+                )
+            ]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
         preferred = {
             str(item) for item in (self.config.get("research.preferred_datasets") or [])
@@ -339,6 +349,36 @@ class ResearchWorker:
             min_coverage=0.6,
             limit=max(8, len(allowlist) * 6) if allowlist else 8,
         )
+        if direction:
+            target_universe = str(direction.get("universe") or "")
+            target_delay = direction.get("delay")
+            target_family = str(direction.get("dataset_family") or "").lower()
+            filtered = []
+            for row in rows:
+                if target_universe and str(row.get("universe") or "") != target_universe:
+                    continue
+                if target_delay is not None:
+                    try:
+                        if int(row.get("delay")) != int(target_delay):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                filtered.append(row)
+            if filtered:
+                rows = filtered
+            if target_family:
+                family_rows = [
+                    row
+                    for row in rows
+                    if target_family
+                    in (
+                        str(row.get("category") or "")
+                        + " "
+                        + str(row.get("subcategory") or "")
+                    ).lower()
+                ]
+                if family_rows:
+                    rows = family_rows
         theme_cache: dict[tuple[str, int], set[str]] = {}
         scored_rows = []
         for row in rows:
@@ -487,6 +527,7 @@ class ResearchWorker:
                 ),
                 save=True,
                 submit=False,
+                direction=direction,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Research brief failed")

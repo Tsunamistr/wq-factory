@@ -109,6 +109,23 @@ def _compact_forum(posts: list[dict[str, Any]], compact: bool) -> list[dict[str,
     ]
 
 
+def _compact_direction(direction: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not direction:
+        return None
+    keys = (
+        "id",
+        "region",
+        "delay",
+        "universe",
+        "dataset_family",
+        "hypothesis_family",
+        "thesis",
+        "target_pyramids",
+        "target_themes",
+    )
+    return {key: direction.get(key) for key in keys if direction.get(key) is not None}
+
+
 def build_context(
     config: Config,
     *,
@@ -120,6 +137,7 @@ def build_context(
     query: str | None = None,
     max_fields: int = 30,
     max_papers: int = 5,
+    direction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     dataset_ids = dataset_ids or [dataset_id]
     compact = bool(config.get("research.context_compact", True))
@@ -187,6 +205,7 @@ def build_context(
     )
     saturated = saturated_families(history)
     return {
+        "direction": _compact_direction(direction),
         "dataset": dataset or {"id": dataset_id},
         "datasets": datasets,
         "dataset_ids": dataset_ids,
@@ -286,6 +305,7 @@ def run_brief(
     submit: bool = False,
     max_submit: int = 8,
     neutralization: str = "NONE",
+    direction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     dataset_ids = dataset_ids or [dataset_id]
     context = build_context(
@@ -298,6 +318,7 @@ def run_brief(
         query=query,
         max_fields=max_fields,
         max_papers=max_papers,
+        direction=direction,
     )
     result: dict[str, Any] = {"context": context}
     if agents:
