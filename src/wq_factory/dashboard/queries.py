@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from wq_factory.agents.state import read_agent_states
 from wq_factory.config import Config
 from wq_factory.utils.time import DEFAULT_TZ, parse_iso, utc_now
 
@@ -928,27 +929,15 @@ def dead_letters(conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, An
 
 
 def agent_states(config: Config) -> list[dict[str, Any]]:
-    now = utc_now()
-    states: list[dict[str, Any]] = []
-    for path in sorted(config.data_dir.glob("agent_state-*.json")):
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        if not isinstance(state, dict):
-            continue
-        started = parse_iso(state.get("started_at"))
-        updated = parse_iso(state.get("updated_at"))
-        state["pid"] = path.stem.rsplit("-", 1)[-1]
-        state["age_seconds"] = (
-            int((now - started).total_seconds()) if started else None
-        )
-        state["idle_seconds"] = (
-            int((now - updated).total_seconds()) if updated else None
-        )
+    """Live agent heartbeats only.
+
+    Orphan files from dead processes are deleted, so the health panel does not
+    accumulate one row per restart or per 30-minute doctor run.
+    """
+    states = read_agent_states(config, live_only=True, cleanup=True)
+    for state in states:
         state["started_at_cst"] = cst(state.get("started_at"), "%m-%d %H:%M:%S")
         state["updated_at_cst"] = cst(state.get("updated_at"), "%m-%d %H:%M:%S")
-        states.append(state)
     return states
 
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents.runner import AgentRunner
+from .agents.state import read_agent_states
 from .config import Config
 from .db.candidates import status_counts as candidate_counts
 from .db.connection import connection, transaction
@@ -40,6 +41,17 @@ def _alpha_counts(config: Config) -> dict[str, int]:
     with connection(config) as conn:
         rows = conn.execute("SELECT status, COUNT(*) AS n FROM alphas GROUP BY status").fetchall()
     return {str(row["status"]): int(row["n"]) for row in rows}
+
+
+def _recent_check_failures(config: Config, hours: int = 24) -> int:
+    cutoff = (utc_now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs "
+            "WHERE job_type = 'CHECK' AND status = 'FAILED' AND created_at >= ?",
+            (cutoff,),
+        ).fetchone()
+    return int(row["n"] or 0)
 
 
 def _last_sim_job_at(config: Config) -> str | None:
@@ -89,49 +101,14 @@ def _tick_age_seconds(config: Config) -> float | None:
     return (utc_now() - last_tick).total_seconds()
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 def _agent_run_states(config: Config) -> list[dict[str, Any]]:
-    """Read the heartbeat files written by the direct agent runner.
+    """Return live agent heartbeats and delete orphan files.
 
-    Each process writes ``agent_state-<pid>.json`` so the service and the
-    health doctor cannot overwrite each other's state. A leftover
-    ``status=running`` file means that process is still inside a run (or died
-    without cleaning up).
+    The direct runner writes ``agent_state-<pid>-<thread>.json``. Files whose
+    PID is dead are leftovers from a killed/restarted process and must not be
+    reported as running agents.
     """
-    now = utc_now()
-    states: list[dict[str, Any]] = []
-    for path in sorted(config.data_dir.glob("agent_state-*.json")):
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        if not isinstance(state, dict):
-            continue
-        started = parse_iso(state.get("started_at"))
-        updated = parse_iso(state.get("updated_at"))
-        state["age_seconds"] = (now - started).total_seconds() if started else None
-        state["idle_seconds"] = (now - updated).total_seconds() if updated else None
-        state["pid"] = path.stem.rsplit("-", 1)[-1]
-        try:
-            pid = int(state["pid"])
-        except (TypeError, ValueError):
-            pid = 0
-        if pid and not _pid_alive(pid):
-            # Orphan heartbeat from a process that was killed before cleanup.
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            continue
-        states.append(state)
-    return states
+    return read_agent_states(config, live_only=True, cleanup=True)
 
 
 def collect_facts(config: Config) -> dict[str, Any]:
@@ -160,6 +137,7 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "jobs": jobs,
         "sim_active": sim_active,
         "check_active": check_active,
+        "check_failures_recent": _recent_check_failures(config, hours=24),
         "candidates": candidates,
         "alphas": alphas,
         "simulated_without_eval": _simulated_without_eval(config),
@@ -217,10 +195,14 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
         issues.append(
             {"severity": "warning", "code": "quota_low", "message": f"only {remaining} simulations remaining"}
         )
-    failed = int((facts.get("jobs") or {}).get("CHECK", {}).get("FAILED", 0))
-    if failed > 50:
+    failed_recent = int(facts.get("check_failures_recent") or 0)
+    if failed_recent > 20:
         issues.append(
-            {"severity": "warning", "code": "check_failures", "message": f"{failed} failed CHECK jobs accumulated"}
+            {
+                "severity": "warning",
+                "code": "check_failures_recent",
+                "message": f"{failed_recent} CHECK jobs failed in the last 24h",
+            }
         )
 
     # Agent loop / stuck detection. Each runner writes a per-PID heartbeat on
@@ -235,6 +217,7 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
         age = run.get("age_seconds")
         idle = run.get("idle_seconds")
         repeat = int(run.get("repeat_count") or 0)
+        stale_emitted = False
         if age is not None and age > budget + 180:
             issues.append(
                 {
@@ -246,6 +229,7 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
                     ),
                 }
             )
+            stale_emitted = True
         elif age is not None and age > budget + 30:
             issues.append(
                 {
@@ -254,7 +238,8 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
                     "message": f"agent {agent} (pid {pid}) exceeded budget: {int(age)}s",
                 }
             )
-        if idle is not None and idle > 600:
+            stale_emitted = True
+        if not stale_emitted and idle is not None and idle > 600:
             issues.append(
                 {
                     "severity": "warning",
@@ -262,7 +247,7 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
                     "message": f"agent {agent} (pid {pid}) made no progress for {int(idle)}s",
                 }
             )
-        if repeat >= repeat_limit:
+        if not stale_emitted and repeat >= repeat_limit:
             issues.append(
                 {
                     "severity": "warning",

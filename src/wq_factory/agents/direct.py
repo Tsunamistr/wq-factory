@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -14,6 +15,7 @@ from ..llm.client import ChatClient, LLMError
 from ..utils.json import dumps
 from ..utils.time import utc_now_iso
 from .runner import extract_json
+from .state import cleanup_pid_states
 from .tools import execute_tool, tools_for_agent
 
 logger = get_logger("agents.direct")
@@ -48,6 +50,9 @@ class DirectAgentRunner:
         self.state_path = (
             config.data_dir / f"agent_state-{os.getpid()}-{thread_name}.json"
         )
+        if not getattr(DirectAgentRunner, "_cleanup_registered", False):
+            atexit.register(cleanup_pid_states, os.getpid(), config.data_dir)
+            DirectAgentRunner._cleanup_registered = True
 
     # --- heartbeat ----------------------------------------------------------
 

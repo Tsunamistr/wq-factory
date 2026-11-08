@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents.service import engineer_expressions
+from .agents.state import cleanup_agent_states
 from .config import Config
 from .db.alphas import get_latest_simulation_result, set_alpha_status
 from .db.candidates import (
@@ -838,6 +839,9 @@ class Scheduler:
 
         # Single-instance daemon: any RUNNING row belongs to a dead process.
         self.queue.recover_stale(stale_after_seconds=0.0)
+        removed = cleanup_agent_states(self.config)
+        if removed:
+            logger.info("Removed %s orphan agent heartbeat files", removed)
 
         threads: list[threading.Thread] = []
         if with_workers:
