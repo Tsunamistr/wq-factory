@@ -387,6 +387,8 @@
   // ------------------------------------------------------------- normal alpha
 
   function alphaCard(a) {
+    const label = a.tier || a.alpha_status || "CHECK";
+    const tone = a.tier ? toneFor(a.tier) : (String(a.alpha_status || "").toUpperCase() === "SIMULATED" ? "warn" : "dim");
     return `<div class="alpha-card ready">
       <div class="alpha-card-top">
         <span class="alpha-card-id"><b>${esc(a.platform_alpha_id || a.id)}</b>
@@ -396,12 +398,17 @@
       </div>
       <div class="alpha-card-expr">${esc(a.expression || "--")}</div>
       <div class="alpha-card-foot">
-        ${badge(a.tier, toneFor(a.tier))}
+        ${badge(label, tone)}
         <span>T ${fmtFloat(a.turnover, 3)}</span>
         <span>Q ${fmtFloat(a.quality_score, 3)}</span>
         ${a.pool ? `<span>${esc(a.pool)}</span>` : ""}
+        ${a.reason ? `<span class="alpha-reason" title="${esc(a.reason)}">${esc(a.reason)}</span>` : ""}
       </div>
     </div>`;
+  }
+
+  function alphaSection(title, rows) {
+    return `<div class="subhead">${title}</div><div class="alpha-list">${rows.map(alphaCard).join("")}</div>`;
   }
 
   function renderAlpha(a) {
@@ -410,19 +417,27 @@
     const eligible = a.eligible_list && a.eligible_list.length
       ? a.eligible_list
       : (a.compliant || []).filter((item) => item.eligible);
+    const checkPool = a.check_pool || [];
+    const top = a.top || [];
+    const blocks = [];
+    if (eligible.length) blocks.push(alphaSection("SUBMITTABLE", eligible));
+    if (checkPool.length) blocks.push(alphaSection("CHECK POOL", checkPool));
+    if (top.length) blocks.push(alphaSection("TOP EVALUATED / NEAR MISS", top));
     setHTML(
       "#alpha-body",
-      eligible.length
-        ? `<div class="alpha-list">${eligible.map(alphaCard).join("")}</div>`
+      blocks.length
+        ? blocks.join("")
         : `<div class="empty-state">
              <div class="glyph">[ ]</div>
-             <div class="title">NO SUBMITTABLE ALPHA</div>
-             <div class="sub">当前没有通过全部提交条件的普通 Alpha</div>
+             <div class="title">NO ALPHA IN PIPELINE</div>
+             <div class="sub">当前没有可提交、待检查或已评估的普通 Alpha</div>
            </div>`
     );
 
     const meta = $("#alpha-meta");
-    if (meta) meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE`;
+    if (meta) {
+      meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE · ${fmt(checkPool.length)} CHECK · ${fmt(top.length)} TOP`;
+    }
   }
 
   // -------------------------------------------------------------- superalpha

@@ -809,6 +809,41 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
     ]
     top = _dedupe_expressions(top_rows, 6, dedupe_metrics=True)
 
+    check_rows = [
+        _alpha_row(row)
+        for row in conn.execute(
+            """
+            SELECT a.id, a.platform_alpha_id, a.status AS alpha_status, a.pool, a.expression,
+                   a.expression_hash, a.tier AS alpha_tier, a.quality_score AS alpha_quality,
+                   e.tier, e.hard_gate, e.quality_score, e.sharpe, e.fitness, e.turnover,
+                   e.returns, e.decision, e.reason, e.created_at AS evaluated_at,
+                   (SELECT c.dataset_id FROM expression_candidates c
+                    WHERE c.alpha_id = a.id LIMIT 1) AS dataset_id,
+                   (SELECT c.dataset_ids FROM expression_candidates c
+                    WHERE c.alpha_id = a.id LIMIT 1) AS dataset_ids,
+                   (SELECT c.region FROM expression_candidates c
+                    WHERE c.alpha_id = a.id LIMIT 1) AS region,
+                   (SELECT c.universe FROM expression_candidates c
+                    WHERE c.alpha_id = a.id LIMIT 1) AS universe,
+                   (SELECT s.status FROM submissions s
+                    WHERE s.alpha_id = a.id ORDER BY s.created_at DESC LIMIT 1) AS submission_status
+            FROM alphas a
+            LEFT JOIN evaluations e ON e.id = (
+                SELECT e2.id FROM evaluations e2
+                WHERE e2.alpha_id = a.id
+                ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1
+            )
+            WHERE a.platform_alpha_id IS NOT NULL
+              AND (a.status = 'SIMULATED' OR e.tier = 'PENDING')
+            ORDER BY COALESCE(e.quality_score, 0) DESC,
+                     COALESCE(e.sharpe, 0) DESC,
+                     a.updated_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+    ]
+    check_pool = _dedupe_expressions(check_rows, 8)
+
     eligible_count = int(
         (
             conn.execute(
@@ -872,8 +907,10 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
             "compliant": len(compliant),
             "eligible": eligible_count,
             "submitted": submitted_count,
+            "check_pool": len(check_pool),
         },
         "eligible_list": eligible_list,
+        "check_pool": check_pool,
         "top": top,
         "compliant": compliant,
     }

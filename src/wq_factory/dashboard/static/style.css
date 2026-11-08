@@ -1276,6 +1276,24 @@ body::before {
   flex: 1;
 }
 
+.alpha-split {
+  grid-column: span 12;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+.alpha-reason {
+  flex-basis: 100%;
+  color: var(--dim);
+  font-size: 8px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .alpha-list {
   display: flex;
   flex-direction: column;
@@ -1575,6 +1593,7 @@ body::before {
 }
 
 @media (max-width: 900px) {
+  .alpha-split { grid-template-columns: 1fr; }
   .app { padding: 12px 12px 18px; }
   .topbar {
     align-items: flex-start;

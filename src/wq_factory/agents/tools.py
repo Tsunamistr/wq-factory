@@ -14,6 +14,7 @@ from ..research.fields import scan_fields
 from ..research.forum_local import search_forum_local
 from ..research.history import factor_history
 from ..research.papers import search_local_papers
+from ..research.dataset_finder import discover_from_text
 from ..python_alphas.validate import validate_python_alpha
 
 
@@ -94,6 +95,18 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         {"expression": {"type": "string"}},
         ["expression"],
     ),
+    "find_datasets_for_idea": _tool(
+        "find_datasets_for_idea",
+        "Find datasets that can implement an idea by searching platform data fields globally.",
+        {
+            "idea": {"type": "string"},
+            "region": {"type": "string", "default": "USA"},
+            "delay": {"type": "integer", "default": 1},
+            "universe": {"type": "string", "default": "TOP3000"},
+            "limit": {"type": "integer", "default": 8},
+        },
+        ["idea"],
+    ),
     "validate_python_alpha": _tool(
         "validate_python_alpha",
         "Check a BRAIN Python @alpha module and run a local synthetic smoke test.",
@@ -103,10 +116,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
 }
 
 ALLOWED_TOOLS: dict[str, list[str]] = {
-    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history"],
+    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "find_datasets_for_idea"],
     "wq-explorer": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "get_feedback"],
-    "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers"],
-    "wq-engineer": ["get_operators", "get_datafields", "validate_expression", "get_factor_history"],
+    "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers", "find_datasets_for_idea"],
+    "wq-engineer": ["get_operators", "get_datafields", "validate_expression", "get_factor_history", "find_datasets_for_idea"],
     "wq-python-engineer": ["get_operators", "get_datafields", "search_docs", "get_factor_history", "validate_python_alpha"],
     "wq-evaluator": [],
     "wq-auditor": ["get_feedback", "get_factor_history"],
@@ -184,6 +197,15 @@ def execute_tool(config: Config, name: str, arguments: dict[str, Any]) -> Any:
         )
     if name == "get_feedback":
         return dataset_feedback(config, str(arguments["dataset_id"]))
+    if name == "find_datasets_for_idea":
+        return discover_from_text(
+            config,
+            str(arguments["idea"]),
+            region=str(arguments.get("region", "USA")),
+            delay=int(arguments.get("delay", 1)),
+            universe=str(arguments.get("universe", "TOP3000")),
+            limit=int(arguments.get("limit", 8)),
+        )
     if name == "validate_python_alpha":
         return validate_python_alpha(str(arguments["code"]), run_smoke=True)
     if name == "validate_expression":
