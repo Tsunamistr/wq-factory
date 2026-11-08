@@ -342,12 +342,20 @@ class ResearchWorker:
         preferred = {
             str(item) for item in (self.config.get("research.preferred_datasets") or [])
         }
+        scan_limit = (
+            max(
+                30,
+                int(self.config.get("research.direction_scan_limit", 40)),
+            )
+            if direction
+            else (max(8, len(allowlist) * 6) if allowlist else 8)
+        )
         rows = scan_matrix(
             self.config,
             regions=regions,
             max_pairs=int(self.config.get("research.brief_max_pairs", 3)),
             min_coverage=0.6,
-            limit=max(8, len(allowlist) * 6) if allowlist else 8,
+            limit=scan_limit,
         )
         if direction:
             target_universe = str(direction.get("universe") or "")
@@ -372,9 +380,10 @@ class ResearchWorker:
                     for row in rows
                     if target_family
                     in (
-                        str(row.get("category") or "")
-                        + " "
-                        + str(row.get("subcategory") or "")
+                        " ".join(
+                            str(row.get(key) or "")
+                            for key in ("dataset_id", "name", "category", "subcategory")
+                        )
                     ).lower()
                 ]
                 if family_rows:
@@ -447,6 +456,8 @@ class ResearchWorker:
         cooldown = int(self.config.get("research.dataset_cooldown_minutes", 120))
         lease_ttl = int(self.config.get("research.lease_ttl_seconds", 1800))
         row = None
+        cooldown_skips = 0
+        lease_skips = 0
         for candidate in candidates:
             if cooldown > 0 and recently_researched(
                 self.config,
@@ -454,6 +465,7 @@ class ResearchWorker:
                 str(candidate["region"]),
                 cooldown,
             ):
+                cooldown_skips += 1
                 logger.info(
                     "Skipping %s/%s: researched within %s minutes",
                     candidate["dataset_id"],
@@ -470,6 +482,7 @@ class ResearchWorker:
                 candidate.get("universe"),
                 ttl_seconds=lease_ttl,
             ):
+                lease_skips += 1
                 logger.info(
                     "Skipping %s/%s: leased by another researcher",
                     candidate["dataset_id"],
@@ -479,7 +492,19 @@ class ResearchWorker:
             row = candidate
             break
         if row is None:
-            return {"skipped": "all_leased", "added": 0}
+            reason = "all_in_cooldown" if cooldown_skips >= lease_skips else "all_leased"
+            logger.info(
+                "Research producer %s: no eligible dataset (%s cooldown, %s leased)",
+                self.worker_name,
+                cooldown_skips,
+                lease_skips,
+            )
+            return {
+                "skipped": reason,
+                "cooldown_skips": cooldown_skips,
+                "lease_skips": lease_skips,
+                "added": 0,
+            }
 
         lease_key = (
             str(row["dataset_id"]),
@@ -712,7 +737,7 @@ class ResearchWorker:
             # interval that the cycle did not already consume.
             elapsed = time.time() - started
             wait = max(0.0, self.interval - elapsed)
-            if result.get("skipped") == "all_leased":
+            if result.get("skipped") in {"all_leased", "all_in_cooldown"}:
                 # Every candidate is leased or in cooldown; back off longer
                 # instead of hammering the matrix scan.
                 wait = max(wait, 300.0)

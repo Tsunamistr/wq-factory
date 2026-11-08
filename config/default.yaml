@@ -156,6 +156,7 @@ research:
   brief_interval_seconds: 3600
   brief_regions: [USA, EUR, GLB]
   brief_max_pairs: 3
+  direction_scan_limit: 40
   brief_max_fields: 12
   brief_all_fields_limit: 80
   brief_max_papers: 5
