@@ -157,6 +157,69 @@ def record_submitted(config: Config, direction_id: str | None, pyramids_lit: int
         )
 
 
+def valid_submittable_stats(
+    config: Config, direction_id: str | None
+) -> tuple[int, str | None]:
+    """Count currently valid A/B alphas for a direction.
+
+    A Tier A/B alpha that was later rejected (for example by Power Pool
+    correlation) must not keep the direction alive forever.
+    """
+    if not direction_id:
+        return 0, None
+    with connection(config) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT a.id) AS n, MAX(e.created_at) AS last
+            FROM alphas a
+            LEFT JOIN evaluations e ON e.alpha_id = a.id
+            WHERE a.direction_id = ?
+              AND a.tier IN ('A', 'B')
+              AND a.status NOT IN ('REJECTED', 'CHECK_FAILED')
+            """,
+            (direction_id,),
+        ).fetchone()
+    return int(row["n"] or 0) if row else 0, (row["last"] if row else None)
+
+
+def recompute_direction_stats(config: Config, direction_id: str | None = None) -> int:
+    """Refresh cached direction counters from the actual alpha state."""
+    with connection(config) as conn:
+        if direction_id:
+            ids = [direction_id]
+        else:
+            ids = [
+                str(row["id"])
+                for row in conn.execute("SELECT id FROM directions").fetchall()
+            ]
+        submitted_by_id: dict[str, int] = {}
+        for row in conn.execute(
+            """
+            SELECT a.direction_id AS direction_id, COUNT(*) AS n
+            FROM submissions s JOIN alphas a ON a.id = s.alpha_id
+            WHERE s.status = 'SUBMITTED' AND a.direction_id IS NOT NULL
+            GROUP BY a.direction_id
+            """
+        ).fetchall():
+            submitted_by_id[str(row["direction_id"])] = int(row["n"])
+    updated = 0
+    for did in ids:
+        count, last = valid_submittable_stats(config, did)
+        submitted = submitted_by_id.get(did, 0)
+        with transaction(config) as conn:
+            conn.execute(
+                """
+                UPDATE directions
+                SET submittable_count = ?, last_submittable_at = ?,
+                    submitted_count = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (count, last, submitted, utc_now_iso(), did),
+            )
+        updated += 1
+    return updated
+
+
 def _days_between(start: str | None, end: datetime) -> float:
     parsed = parse_iso(start)
     if parsed is None:
@@ -174,10 +237,15 @@ def evaluate_switch(
     max_days_without = float(config.get("research.direction_no_submittable_days", 3))
 
     days_active = _days_between(direction.get("started_at") or direction.get("created_at"), now)
-    last_progress = direction.get("last_submittable_at") or direction.get("started_at") or direction.get("created_at")
+    valid_count, valid_last = valid_submittable_stats(config, direction.get("id"))
+    last_progress = (
+        valid_last
+        or direction.get("started_at")
+        or direction.get("created_at")
+    )
     days_without = _days_between(last_progress, now)
     pyramids_lit = int(direction.get("pyramids_lit") or 0)
-    submittable = int(direction.get("submittable_count") or 0)
+    submittable = valid_count
 
     if pyramids_lit >= 1:
         return {

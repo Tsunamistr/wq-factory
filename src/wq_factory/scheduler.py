@@ -41,6 +41,7 @@ from .logging import get_logger
 from .notifications import alert
 from .platform.client import PlatformClient
 from .policies import budget, quota, submission
+from .policies.direction import recompute_direction_stats
 from .reporting.curator import curate_daily
 from .research.brief import run_brief
 from .research.matrix import scan as scan_matrix
@@ -842,6 +843,7 @@ class Scheduler:
         removed = cleanup_agent_states(self.config)
         if removed:
             logger.info("Removed %s orphan agent heartbeat files", removed)
+        recompute_direction_stats(self.config)
 
         threads: list[threading.Thread] = []
         if with_workers:
