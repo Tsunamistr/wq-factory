@@ -200,12 +200,13 @@ research:
   generator_idea_field_pool: 30
   generator_bulk_fill_ratio: 0.25
   generator_bulk_min_families: 8
-  # Automatic per-cycle expansion inside the research worker. This is separate
-  # from the on-demand 300-500 bulk CLI/Agent path.
-  generator_cycle_enabled: true
-  generator_cycle_target: 24
-  generator_cycle_min_new: 40
-  generator_cycle_seed_limit: 8
+  # Automatic pool fill inside the research worker. Fill when NEW falls below
+  # low; add up to generator_pool_batch, capped at generator_pool_high.
+  generator_pool_enabled: true
+  generator_pool_low: 80
+  generator_pool_high: 280
+  generator_pool_batch: 200
+  generator_pool_lease_seconds: 300
   # Idea -> parameterized template -> deterministic expansion.
   idea_template_enabled: true
   idea_template_max: 3
@@ -220,7 +221,7 @@ research:
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 120
   candidate_low_watermark: 20
-  candidate_high_watermark: 160
+  candidate_high_watermark: 300
   candidate_requeue_minutes: 60
   gating_min_best_sharpe: 1.0
   gating_min_best_fitness: 0.8

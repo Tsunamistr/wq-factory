@@ -616,21 +616,25 @@ class ResearchWorker:
             if secondary:
                 dataset_ids.append(secondary["dataset_id"])
 
-        # Deterministic expansion first, before the LLM brief. This keeps the
-        # candidate buffer moving even when scout/hypothesis/engineer take
-        # several minutes.
+        # Deterministic pool fill first, before the LLM brief. The target is a
+        # buffer range, not a fixed per-cycle count: fill to generator_pool_high
+        # when NEW falls below generator_pool_low, then let the simulator drain
+        # the pool over time.
         generator_added = 0
-        generator_target = int(
-            self.config.get("research.generator_cycle_target", 24)
+        pool_low = int(self.config.get("research.generator_pool_low", 80))
+        pool_high = int(self.config.get("research.generator_pool_high", 280))
+        pool_batch = int(self.config.get("research.generator_pool_batch", 200))
+        pool_lease = int(
+            self.config.get("research.generator_pool_lease_seconds", 300)
         )
-        generator_floor = int(
-            self.config.get("research.generator_cycle_min_new", 40)
-        )
+        current_new = count_new(self.config)
         if (
-            bool(self.config.get("research.generator_cycle_enabled", True))
-            and generator_target > 0
-            and count_new(self.config) < generator_floor
+            bool(self.config.get("research.generator_pool_enabled", True))
+            and pool_batch > 0
+            and current_new < pool_low
+            and self._claim_maintenance("generator_pool", pool_lease)
         ):
+            target = min(pool_batch, max(1, pool_high - current_new))
             try:
                 from ..research.generator_service import generate_for_dataset
 
@@ -640,17 +644,19 @@ class ResearchWorker:
                     region=str(row["region"]),
                     delay=int(row["delay"]),
                     universe=str(row["universe"]),
-                    limit=generator_target,
+                    limit=target,
                 )
                 generator_added = int(generated.get("added") or 0)
                 logger.info(
-                    "Generator producer %s: %s generated, %s added (pre-brief)",
+                    "Generator pool %s: %s generated, %s added (target=%s, new_before=%s)",
                     self.worker_name,
                     generated.get("generated", 0),
                     generator_added,
+                    target,
+                    current_new,
                 )
             except Exception:  # noqa: BLE001
-                logger.exception("Pre-brief generator cycle failed")
+                logger.exception("Generator pool fill failed")
 
         try:
             result = run_brief(
