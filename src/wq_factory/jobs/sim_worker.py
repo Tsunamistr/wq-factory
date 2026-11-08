@@ -17,6 +17,7 @@ from ..expressions.lint import ensure_valid
 from ..logging import get_logger
 from ..platform.client import PlatformClient, PlatformError
 from ..platform.settings import canonical_settings, python_settings
+from ..policies import quota_feedback, runtime_control
 from ..utils.json import loads
 from ..utils.time import parse_iso, utc_now
 from .queue import JOB_SIMULATE_BATCH, JOB_SIMULATE_SINGLE, JobQueue
@@ -336,6 +337,10 @@ class SimWorker:
     def run_once(self, max_jobs: int | None = None) -> int:
         processed = 0
         while max_jobs is None or processed < max_jobs:
+            if quota_feedback.hold_active(self.config) or runtime_control.is_hold(
+                self.config
+            ):
+                break
             job = self.queue.claim_next([JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]) or self.queue.claim_next_waiting(
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
             )
@@ -347,6 +352,11 @@ class SimWorker:
 
     def _thread_loop(self) -> None:
         while not self._stop.is_set():
+            if quota_feedback.hold_active(self.config) or runtime_control.is_hold(
+                self.config
+            ):
+                time.sleep(5.0)
+                continue
             job = self.queue.claim_next([JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]) or self.queue.claim_next_waiting(
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
             )

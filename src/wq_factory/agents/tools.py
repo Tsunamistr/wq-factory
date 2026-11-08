@@ -13,6 +13,7 @@ from ..research.feedback import dataset_feedback
 from ..research.fields import scan_fields
 from ..research.forum_local import search_forum_local
 from ..research.history import factor_history
+from ..research.operators import local_operator_catalog
 from ..research.papers import search_local_papers
 from ..research.dataset_finder import discover_from_text
 from ..python_alphas.validate import validate_python_alpha
@@ -113,18 +114,70 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         {"code": {"type": "string"}},
         ["code"],
     ),
+    "generate_factor_candidates": _tool(
+        "generate_factor_candidates",
+        (
+            "Expand research inputs into deterministic FASTEXPR candidates and enqueue "
+            "them for simulation. If `idea` is provided, the tool discovers platform "
+            "datasets and compiles the idea into a parameterized template; pass a "
+            "natural-language hypothesis when you do not yet have concrete expressions. "
+            "If you already have expressions, pass `seed_expressions` from hypotheses or "
+            "near-miss variants, plus `focus_fields`. Do not generate random permutations. "
+            "Fixed generators: first_order, first_order_param, group, trade_when, pair, "
+            "group_compare, vector. The call is idempotent and records its source."
+        ),
+        {
+            "dataset_id": {"type": "string"},
+            "datasets": {"type": "array", "items": {"type": "string"}},
+            "idea": {"type": "string"},
+            "dataset_limit": {"type": "integer", "default": 3},
+            "region": {"type": "string", "default": "USA"},
+            "delay": {"type": "integer", "default": 1},
+            "universe": {"type": "string", "default": "TOP3000"},
+            "generators": {"type": "array", "items": {"type": "string"}},
+            "limit": {"type": "integer", "default": 8},
+            "focus_fields": {"type": "array", "items": {"type": "string"}},
+            "seed_expressions": {"type": "array", "items": {"type": "string"}},
+            "rationale": {"type": "string"},
+            "extended_groups": {"type": "boolean", "default": False},
+            "no_llm": {"type": "boolean", "default": False},
+        },
+        [],
+    ),
+    "get_quota_status": _tool(
+        "get_quota_status",
+        (
+            "Return current simulation quota feedback: daily limit, used, remaining, "
+            "platform remaining, cycle reset time, hold state and recommendation. "
+            "Use this before bulk generation; if recommendation is hold/exhausted, do "
+            "not enqueue more simulations."
+        ),
+        {},
+        [],
+    ),
 }
 
 ALLOWED_TOOLS: dict[str, list[str]] = {
-    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "find_datasets_for_idea"],
-    "wq-explorer": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "get_feedback"],
-    "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers", "find_datasets_for_idea"],
-    "wq-engineer": ["get_operators", "get_datafields", "validate_expression", "get_factor_history", "find_datasets_for_idea"],
-    "wq-python-engineer": ["get_operators", "get_datafields", "search_docs", "get_factor_history", "validate_python_alpha"],
+    "wq-scout": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "find_datasets_for_idea", "get_quota_status"],
+    "wq-explorer": ["get_datasets", "get_datafields", "get_operators", "search_docs", "search_forum", "search_papers", "get_factor_history", "get_feedback", "get_quota_status"],
+    "wq-hypothesis": ["get_factor_history", "get_feedback", "search_docs", "search_papers", "find_datasets_for_idea", "get_quota_status"],
+    "wq-engineer": [
+        "get_operators",
+        "get_datafields",
+        "validate_expression",
+        "get_factor_history",
+        "find_datasets_for_idea",
+        "generate_factor_candidates",
+        "get_quota_status",
+    ],
+    "wq-template": [],
+    "wq-idea-keywords": [],
+    "wq-director": ["get_quota_status", "get_factor_history"],
+    "wq-python-engineer": ["get_operators", "get_datafields", "search_docs", "get_factor_history", "validate_python_alpha", "get_quota_status"],
     "wq-evaluator": [],
     "wq-auditor": ["get_feedback", "get_factor_history"],
     "wq-curator": [],
-    "wq-doctor": [],
+    "wq-doctor": ["get_quota_status"],
 }
 
 
@@ -145,10 +198,13 @@ _SPECS_CACHE: dict[str, Any] = {}
 def _operator_specs(config: Config):
     key = str(config.root)
     if key not in _SPECS_CACHE:
-        try:
-            _SPECS_CACHE[key] = build_specs(PlatformClient.from_config(config).get_operators())
-        except Exception:  # noqa: BLE001
-            _SPECS_CACHE[key] = {}
+        operators: list[dict[str, Any]] = local_operator_catalog(config)
+        if not operators:
+            try:
+                operators = PlatformClient.from_config(config).get_operators()
+            except Exception:  # noqa: BLE001
+                operators = []
+        _SPECS_CACHE[key] = build_specs(operators) if operators else {}
     return _SPECS_CACHE[key]
 
 
@@ -219,6 +275,68 @@ def execute_tool(config: Config, name: str, arguments: dict[str, Any]) -> Any:
             "errors": list(lint.errors) + arity_errors,
             "warnings": list(lint.warnings),
             "normalized": normalized,
+        }
+    if name == "get_quota_status":
+        from ..policies import quota_feedback
+
+        return quota_feedback.build_state(config)
+    if name == "generate_factor_candidates":
+        if not bool(config.get("research.generator_tool_enabled", True)):
+            raise ValueError("generate_factor_candidates is disabled by configuration")
+        idea = str(arguments.get("idea") or "").strip()
+        dataset_ids = [
+            str(item)
+            for item in ([arguments.get("dataset_id")] + list(arguments.get("datasets") or []))
+            if item
+        ]
+        dataset_ids = list(dict.fromkeys(dataset_ids))
+        if idea:
+            from ..research.idea_service import generate_from_idea
+
+            return generate_from_idea(
+                config,
+                idea=idea,
+                dataset_ids=dataset_ids or None,
+                region=str(arguments.get("region", "USA")),
+                delay=int(arguments.get("delay", 1)),
+                universe=str(arguments.get("universe", "TOP3000")),
+                limit=int(arguments.get("limit", 8)),
+                dataset_limit=int(arguments.get("dataset_limit", 3)),
+                generators=arguments.get("generators"),
+                seed_expressions=arguments.get("seed_expressions"),
+                extended_groups=arguments.get("extended_groups"),
+                no_llm=bool(arguments.get("no_llm", False)),
+            )
+        if not dataset_ids:
+            raise ValueError("generate_factor_candidates needs idea or dataset_id/datasets")
+        from ..research.generator_service import generate_for_dataset
+
+        target = int(arguments.get("limit", 8))
+        selected_ids = dataset_ids[: max(1, target)]
+        base, extra = divmod(max(1, target), len(selected_ids))
+        results = [
+            generate_for_dataset(
+                config,
+                dataset_id=dataset_id,
+                region=str(arguments.get("region", "USA")),
+                delay=int(arguments.get("delay", 1)),
+                universe=str(arguments.get("universe", "TOP3000")),
+                generators=arguments.get("generators"),
+                limit=max(1, base + (1 if index < extra else 0)),
+                focus_fields=arguments.get("focus_fields"),
+                seed_expressions=arguments.get("seed_expressions"),
+                rationale=str(arguments.get("rationale") or ""),
+                extended_groups=arguments.get("extended_groups"),
+            )
+            for index, dataset_id in enumerate(selected_ids)
+        ]
+        if len(results) == 1:
+            return results[0]
+        return {
+            "datasets": results,
+            "generated": sum(int(item.get("generated") or 0) for item in results),
+            "added": sum(int(item.get("added") or 0) for item in results),
+            "items": [item for result in results for item in result.get("items", [])][:50],
         }
     raise ValueError(f"Unknown tool: {name}")
 

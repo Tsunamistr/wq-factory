@@ -8,7 +8,11 @@ the operators that appear in almost every alpha.
 
 from __future__ import annotations
 
+import json
+
 from typing import Any
+
+from ..config import Config
 
 COMMON_OPERATORS: tuple[str, ...] = (
     "rank",
@@ -63,6 +67,24 @@ COMMON_OPERATORS: tuple[str, ...] = (
     "vec_avg",
     "vec_sum",
 )
+
+
+def local_operator_catalog(config: Config) -> list[dict[str, Any]]:
+    """Read the operator catalog downloaded under ``data/cache/operators.json``.
+
+    The platform cache wrapper stores ``{"_cached_at": ..., "value": [...]}``.
+    This is used as an offline fallback when the platform operator endpoint is
+    unavailable, so bulk generation can still validate arity locally.
+    """
+    path = config.data_dir / "cache" / "operators.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    value = payload.get("value") if isinstance(payload, dict) else payload
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict) and item.get("name")]
 
 
 def operator_reference(operators: list[dict[str, Any]]) -> dict[str, str]:

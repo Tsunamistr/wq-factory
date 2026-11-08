@@ -8,8 +8,13 @@ from ..config import Config
 from .runner import AgentRunner
 
 
-def run_director(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
-    return AgentRunner(config).run("wq-director", context)
+def run_director(
+    config: Config,
+    context: dict[str, Any],
+    *,
+    timeout: int | None = None,
+) -> dict[str, Any] | None:
+    return AgentRunner(config).run("wq-director", context, timeout=timeout)
 
 
 def run_scout(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
@@ -26,6 +31,14 @@ def run_hypothesis(config: Config, context: dict[str, Any]) -> dict[str, Any] | 
 
 def run_engineer(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
     return AgentRunner(config).run("wq-engineer", context)
+
+
+def run_template(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
+    return AgentRunner(config).run("wq-template", context)
+
+
+def run_idea_keywords(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:
+    return AgentRunner(config).run("wq-idea-keywords", context)
 
 
 def run_evaluator(config: Config, context: dict[str, Any]) -> dict[str, Any] | None:

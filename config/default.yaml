@@ -175,6 +175,35 @@ research:
   batch_per_pattern: 2
   batch_max_operators: 8
   batch_max_fields: 3
+  # Fixed generator library (Alpha Machine factories + templates.json).
+  # Generated candidates are enqueued through db.candidates.add_candidates,
+  # which is idempotent on expression_hash + settings.
+  generator_tool_enabled: true
+  generator_default_limit: 8
+  generator_pool_size: 600
+  generator_per_field: 4
+  generator_per_family: 3
+  generator_per_pattern: 2
+  generator_per_generator: 2
+  generator_max_operators: 8
+  generator_max_fields: 3
+  generator_seed_per_field: 2
+  generator_max_new_buffer: 2000
+  generator_priority: 55
+  generator_extended_groups: false
+  generator_windows: [5, 22, 66, 120, 240]
+  # Bulk mode: one request may enqueue hundreds of candidates. The global
+  # prune and NEW-buffer guard keep this bounded.
+  generator_max_batch: 1000
+  generator_bulk_threshold: 50
+  generator_bulk_render_limit: 4000
+  generator_idea_field_pool: 30
+  generator_bulk_fill_ratio: 0.25
+  generator_bulk_min_families: 8
+  # Idea -> parameterized template -> deterministic expansion.
+  idea_template_enabled: true
+  idea_template_max: 3
+  idea_template_dataset_limit: 3
   theme_priority_enabled: true
   theme_priority_weight: 15
   theme_priority_max_bonus: 25
@@ -256,3 +285,15 @@ reporting:
   daily_time: "13:05"
   weekly_day: Sunday
   monthly_day: 1
+
+quota:
+  # Quota feedback for agents and cooperative holds for simulation workers.
+  feedback_enabled: true
+  hold_floor: 50
+  resume_floor: 100
+
+director:
+  # Strategy Director coordinates throttle before the hard quota hold.
+  enabled: true
+  interval_seconds: 1800
+  timeout_seconds: 120

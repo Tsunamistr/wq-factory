@@ -35,7 +35,7 @@ from .jobs.service import submit_batch, submit_expression, submit_python_alpha
 from .jobs.sim_worker import SimWorker
 from .jobs.submit_worker import SubmitWorker
 from .notifications import list_alerts
-from .policies import budget, quota, submission
+from .policies import budget, quota, quota_feedback, submission
 from .reporting.generate import (
     generate_cycle_report,
     generate_daily_report,
@@ -48,6 +48,7 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
+from .research.generators import GENERATOR_NAMES, list_generators
 from .research.dataset_finder import (
     discover_from_forum,
     discover_from_papers,
@@ -696,12 +697,40 @@ def cmd_health_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_director_status(args: argparse.Namespace) -> int:
+    from .policies import runtime_control
+
+    config = _config()
+    print(
+        dumps(
+            {
+                "director": runtime_control.read_state(config),
+                "quota": quota_feedback.build_state(config),
+            }
+        )
+    )
+    return 0
+
+
 def cmd_quota(args: argparse.Namespace) -> int:
     config = _config()
     if args.history:
         print(dumps(quota_history(config, limit=args.limit)))
     else:
-        print(dumps({"latest": latest_quota(config), "cycle": quota.status(config)}))
+        state = (
+            quota_feedback.sync(config)
+            if getattr(args, "sync", False)
+            else quota_feedback.build_state(config)
+        )
+        print(
+            dumps(
+                {
+                    "latest": latest_quota(config),
+                    "cycle": quota.status(config),
+                    "feedback": state,
+                }
+            )
+        )
     return 0
 
 
@@ -1253,6 +1282,115 @@ def cmd_research_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_generate(args: argparse.Namespace) -> int:
+    config = _config()
+    windows = None
+    if args.windows:
+        try:
+            windows = tuple(int(part.strip()) for part in args.windows.split(",") if part.strip())
+        except ValueError:
+            windows = None
+    dataset_ids = list(dict.fromkeys(args.dataset_id or []))
+    if args.idea:
+        from .research.idea_service import generate_from_idea
+
+        result = generate_from_idea(
+            config,
+            idea=args.idea,
+            dataset_ids=dataset_ids,
+            region=args.region,
+            delay=args.delay,
+            universe=args.universe,
+            limit=args.limit,
+            max_fields=args.max_fields,
+            dataset_limit=args.dataset_limit,
+            generators=args.generator,
+            seed_expressions=args.seed_expression,
+            extended_groups=args.extended_groups,
+            windows=windows,
+            priority=args.priority,
+            dry_run=args.dry_run,
+            no_llm=args.no_llm,
+        )
+        print(dumps(result))
+        return 0
+    if not dataset_ids:
+        print(dumps({"error": "provide --dataset-id or --idea"}))
+        return 2
+    from .research.generator_service import generate_for_dataset
+
+    selected_ids = dataset_ids[: max(1, int(args.limit))]
+    base, extra = divmod(int(args.limit), len(selected_ids))
+    per_limits = [
+        max(1, base + (1 if index < extra else 0))
+        for index in range(len(selected_ids))
+    ]
+    results = []
+    for dataset_id, per_limit in zip(selected_ids, per_limits):
+        results.append(
+            generate_for_dataset(
+                config,
+                dataset_id=dataset_id,
+                region=args.region,
+                delay=args.delay,
+                universe=args.universe,
+                generators=args.generator,
+                limit=per_limit,
+                focus_fields=args.focus_field,
+                seed_expressions=args.seed_expression,
+                rationale=args.rationale,
+                extended_groups=args.extended_groups,
+                windows=windows,
+                max_fields=args.max_fields,
+                priority=args.priority,
+                dry_run=args.dry_run,
+            )
+        )
+    if len(results) == 1:
+        print(dumps(results[0]))
+    else:
+        print(
+            dumps(
+                {
+                    "datasets": results,
+                    "generated": sum(int(item.get("generated") or 0) for item in results),
+                    "added": sum(int(item.get("added") or 0) for item in results),
+                    "items": [item for result in results for item in result.get("items", [])][:50],
+                }
+            )
+        )
+    return 0
+
+
+def cmd_research_datasets(args: argparse.Namespace) -> int:
+    from .research.datasets import list_platform_datasets
+
+    config = _config()
+    rows = list_platform_datasets(
+        config,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        search=args.search,
+        limit=args.limit,
+    )
+    print(dumps({"count": len(rows), "datasets": rows}))
+    return 0
+
+
+def cmd_research_generators(args: argparse.Namespace) -> int:
+    print(dumps({"generators": list_generators()}))
+    return 0
+
+
+def cmd_research_generator_feedback(args: argparse.Namespace) -> int:
+    from .research.generator_feedback import summary
+
+    config = _config()
+    print(dumps(summary(config, days=args.days, limit=args.limit)))
+    return 0
+
+
 def cmd_research_forum(args: argparse.Namespace) -> int:
     config = _config()
     print(dumps(search_forum(config, args.query, max_results=args.max_results)))
@@ -1674,9 +1812,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_health_check.add_argument("--fix", action="store_true", help="Apply safe automatic fixes")
     p_health_check.set_defaults(func=cmd_health_check)
 
+    p_director = sub.add_parser("director", help="Strategy Director runtime state")
+    director_sub = p_director.add_subparsers(dest="director_command", required=True)
+    p_director_status = director_sub.add_parser("status")
+    p_director_status.set_defaults(func=cmd_director_status)
+
     p_quota = sub.add_parser("quota", help="Show simulation quota from the last simulation")
     p_quota.add_argument("--history", action="store_true")
     p_quota.add_argument("--limit", type=int, default=20)
+    p_quota.add_argument(
+        "--sync",
+        action="store_true",
+        help="Reconcile data/QUOTA_HOLD and write data/quota_state.json",
+    )
     p_quota.set_defaults(func=cmd_quota)
 
     p_report = sub.add_parser("report", help="Generate reports")
@@ -1852,6 +2000,84 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_batch.add_argument("--per-pattern", type=int, default=2)
     p_research_batch.add_argument("--save", action="store_true", help="Add the batch as candidates")
     p_research_batch.set_defaults(func=cmd_research_batch)
+
+    p_research_generate = research_sub.add_parser(
+        "generate",
+        help="Generate research-conditioned candidates with the fixed generator library",
+    )
+    p_research_generate.add_argument(
+        "--dataset-id",
+        action="append",
+        help="Platform dataset id (repeatable). Omit when using --idea discovery.",
+    )
+    p_research_generate.add_argument(
+        "--idea",
+        default="",
+        help="Researcher idea. Discovers platform datasets and compiles a parameterized template.",
+    )
+    p_research_generate.add_argument("--dataset-limit", type=int, default=3)
+    p_research_generate.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="Use the fixed generator library even when --idea is provided",
+    )
+    p_research_generate.add_argument("--region", default="USA")
+    p_research_generate.add_argument("--delay", type=int, default=1)
+    p_research_generate.add_argument("--universe", default="TOP3000")
+    p_research_generate.add_argument(
+        "--generator",
+        action="append",
+        choices=GENERATOR_NAMES,
+        help="Generator to run (repeatable). Default: the library defaults.",
+    )
+    p_research_generate.add_argument("--limit", type=int, default=8)
+    p_research_generate.add_argument("--max-fields", type=int, default=30)
+    p_research_generate.add_argument(
+        "--focus-field",
+        action="append",
+        help="Field id from the current research context (repeatable)",
+    )
+    p_research_generate.add_argument(
+        "--seed-expression",
+        action="append",
+        help="Research seed expression (best/near-miss/hypothesis) to mutate",
+    )
+    p_research_generate.add_argument("--rationale", default="")
+    p_research_generate.add_argument("--priority", type=int, default=None)
+    p_research_generate.add_argument("--windows", default="", help="Comma-separated windows")
+    p_research_generate.add_argument(
+        "--extended-groups",
+        action="store_true",
+        help="Use region-specific pv13/sta1/sta2 groups (may be unavailable)",
+    )
+    p_research_generate.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the generated batch without enqueueing it",
+    )
+    p_research_generate.set_defaults(func=cmd_research_generate)
+
+    p_research_datasets = research_sub.add_parser(
+        "datasets", help="List platform datasets for a region/delay/universe"
+    )
+    p_research_datasets.add_argument("--region", default="USA")
+    p_research_datasets.add_argument("--delay", type=int, default=1)
+    p_research_datasets.add_argument("--universe", default="TOP3000")
+    p_research_datasets.add_argument("--search", default=None)
+    p_research_datasets.add_argument("--limit", type=int, default=50)
+    p_research_datasets.set_defaults(func=cmd_research_datasets)
+
+    p_research_generators = research_sub.add_parser(
+        "generators", help="List the fixed generator catalog"
+    )
+    p_research_generators.set_defaults(func=cmd_research_generators)
+
+    p_research_generator_feedback = research_sub.add_parser(
+        "generator-feedback", help="Show recent generator/template yield"
+    )
+    p_research_generator_feedback.add_argument("--days", type=int, default=30)
+    p_research_generator_feedback.add_argument("--limit", type=int, default=5000)
+    p_research_generator_feedback.set_defaults(func=cmd_research_generator_feedback)
 
     p_research_forum = research_sub.add_parser("forum", help="Search BRAIN forum ideas")
     p_research_forum.add_argument("--query", required=True)

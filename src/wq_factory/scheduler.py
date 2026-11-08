@@ -8,12 +8,13 @@ import os
 import signal
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .agents.service import engineer_expressions
-from .agents.state import cleanup_agent_states
+from .agents.service import engineer_expressions, run_director
+from .agents.state import cleanup_agent_states, read_agent_states
 from .config import Config
 from .db.alphas import get_latest_simulation_result, set_alpha_status
 from .db.candidates import (
@@ -40,7 +41,7 @@ from .jobs.superalpha_worker import SuperAlphaWorker
 from .logging import get_logger
 from .notifications import alert
 from .platform.client import PlatformClient
-from .policies import budget, quota, submission
+from .policies import budget, quota, quota_feedback, runtime_control, submission
 from .policies.direction import recompute_direction_stats
 from .reporting.curator import curate_daily
 from .research.brief import run_brief
@@ -87,6 +88,11 @@ class Scheduler:
         self._workers: list[Any] = []
         self._state = self._load_state()
         self._operator_specs = None
+        self._director_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="wq-director"
+        )
+        self._director_future: Future | None = None
+        self._director_lock = threading.Lock()
 
     # --- state --------------------------------------------------------------
 
@@ -117,6 +123,10 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        try:
+            self._director_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            logger.debug("Director pool shutdown failed", exc_info=True)
         for worker in self._workers:
             try:
                 worker.stop()
@@ -255,8 +265,124 @@ class Scheduler:
                 self._operator_specs = {}
         return self._operator_specs
 
+    def maybe_schedule_director(self) -> dict[str, Any] | None:
+        """Schedule the Strategy Director on a background thread.
+
+        The actual HTTP call still goes through the shared LLM DynamicLimiter
+        inside ChatClient, with auxiliary priority, so the Director cannot
+        crowd out research agents or bypass 429 backoff.
+        """
+        if self.dry_run or self.paused() or quota_feedback.hold_active(self.config):
+            return None
+        if not bool(self.config.get("director.enabled", False)):
+            return None
+        if not bool(self.config.get("agents.enabled", True)):
+            return None
+        quota_state = quota_feedback.build_state(self.config)
+        recommendation = str(quota_state.get("recommendation") or "continue")
+        state = runtime_control.read_state(self.config)
+        last = parse_iso(state.get("updated_at"))
+        interval = int(self.config.get("director.interval_seconds", 1800))
+        force = state.get("quota_recommendation") != recommendation
+        if not force and last is not None:
+            if (utc_now() - last).total_seconds() < interval:
+                return None
+        with self._director_lock:
+            if self._director_future is not None and not self._director_future.done():
+                return {"scheduled": False, "inflight": True}
+            direction = get_active_direction(self.config)
+            context = {
+                "quota": quota_state,
+                "budget": budget.status(self.config),
+                "direction": direction,
+                "runtime": state,
+                "limits": {
+                    "batch_concurrency": int(
+                        self.config.get("simulation.batch_concurrency", 6)
+                    ),
+                    "max_concurrency": int(
+                        self.config.get("simulation.max_concurrency", 8)
+                    ),
+                    "daily_budget": budget.daily_limit(self.config),
+                },
+                "agent_runs": read_agent_states(self.config, live_only=True),
+            }
+            try:
+                self._director_future = self._director_pool.submit(
+                    self._run_director, context, recommendation
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not schedule Director: %s", exc)
+                return None
+        return {"scheduled": True, "recommendation": recommendation}
+
+    def _run_director(
+        self,
+        context: dict[str, Any],
+        recommendation: str,
+    ) -> dict[str, Any] | None:
+        try:
+            result = run_director(
+                self.config,
+                context,
+                timeout=int(self.config.get("director.timeout_seconds", 120)),
+            )
+            if not result:
+                # Keep the last good runtime but record the attempt so the
+                # scheduler does not retry every tick.
+                runtime_control.write_state(
+                    self.config,
+                    runtime=runtime_control.runtime(self.config),
+                    reason="director_unavailable",
+                    updated_at=utc_now_iso(),
+                    quota_recommendation=recommendation,
+                )
+                return None
+            raw = result.get("runtime") or {}
+            if not isinstance(raw, dict):
+                raw = {}
+            runtime = {
+                "quota_mode": str(raw.get("quota_mode") or "normal"),
+                "batch_concurrency_cap": raw.get("batch_concurrency_cap"),
+                "research_enabled": bool(raw.get("research_enabled", True)),
+                "superalpha_enabled": bool(raw.get("superalpha_enabled", True)),
+                "reason": str(raw.get("reason") or result.get("reason") or "")[:300],
+            }
+            if recommendation in {"hold", "exhausted"}:
+                runtime["quota_mode"] = "hold"
+                runtime["research_enabled"] = False
+                runtime["superalpha_enabled"] = False
+            runtime_control.write_state(
+                self.config,
+                runtime=runtime,
+                focus=str(result.get("focus") or "")[:300],
+                reason=str(result.get("reason") or runtime.get("reason") or "")[:300],
+                updated_at=utc_now_iso(),
+                quota_recommendation=recommendation,
+            )
+            logger.info(
+                "Director runtime: quota=%s mode=%s cap=%s research=%s superalpha=%s",
+                recommendation,
+                runtime["quota_mode"],
+                runtime["batch_concurrency_cap"],
+                runtime["research_enabled"],
+                runtime["superalpha_enabled"],
+            )
+            return runtime
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Director background task failed: %s", exc)
+            return None
+        finally:
+            with self._director_lock:
+                self._director_future = None
+
     def plan_batches(self) -> int:
-        if self.dry_run or self.paused():
+        if (
+            self.dry_run
+            or self.paused()
+            or quota_feedback.hold_active(self.config)
+            or runtime_control.is_hold(self.config)
+        ):
             return 0
         direction = self.ensure_direction()
         if not direction:
@@ -273,6 +399,9 @@ class Scheduler:
         max_slots = int(self.config.get("simulation.max_concurrency", 8))
         active_slots = self._in_flight_sim_jobs()
         batch_concurrency = int(self.config.get("simulation.batch_concurrency", 6))
+        director_cap = runtime_control.batch_concurrency_cap(self.config)
+        if director_cap is not None:
+            batch_concurrency = max(1, min(batch_concurrency, director_cap))
         slots = min(max_slots - active_slots, batch_concurrency)
         if slots <= 0:
             logger.info("Platform slots full: %s/%s active", active_slots, max_slots)
@@ -457,7 +586,13 @@ class Scheduler:
 
     def plan_research_brief(self) -> int:
         """Once per quota cycle, run the research brief pipeline and submit its best variants."""
-        if self.dry_run or self.paused() or not bool(self.config.get("research.brief_enabled", False)):
+        if (
+            self.dry_run
+            or self.paused()
+            or quota_feedback.hold_active(self.config)
+            or not runtime_control.research_enabled(self.config)
+            or not bool(self.config.get("research.brief_enabled", False))
+        ):
             return 0
         max_pending = int(self.config.get("simulation.max_pending_evaluations", 120))
         if self._pending_evaluations() >= max_pending:
@@ -792,9 +927,12 @@ class Scheduler:
     # --- tick ---------------------------------------------------------------
 
     def tick(self) -> dict[str, Any]:
+        if bool(self.config.get("quota.feedback_enabled", True)):
+            quota_feedback.sync(self.config)
         if self.paused():
             logger.info("Scheduler paused; skipping tick")
             return {"paused": True}
+        director_runtime = self.maybe_schedule_director()
         direction = self.ensure_direction()
         switched = self.check_switch()
         reconcile_stale(self.config, int(self.config.get("research.candidate_requeue_minutes", 60)))
@@ -815,6 +953,8 @@ class Scheduler:
         self._save_state()
         return {
             "paused": False,
+            "quota_hold": quota_feedback.hold_active(self.config),
+            "director_runtime": director_runtime,
             "direction": direction["id"] if direction else None,
             "switched": switched,
             "research_brief_alphas": brief_count,
@@ -921,6 +1061,8 @@ class Scheduler:
         direction = get_active_direction(self.config)
         return {
             "paused": self.paused(),
+            "quota_hold": quota_feedback.hold_active(self.config),
+            "quota_state": quota_feedback.build_state(self.config),
             "dry_run": self.dry_run,
             "active_direction": direction,
             "budget": budget.status(self.config),

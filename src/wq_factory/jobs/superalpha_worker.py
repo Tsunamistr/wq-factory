@@ -19,6 +19,7 @@ from ..jobs.queue import (
     JobQueue,
 )
 from ..logging import get_logger
+from ..policies import quota_feedback, runtime_control
 from ..research.superalpha import record_superalpha, simulate_superalpha, sync_platform_alphas
 from ..research.superalpha_flow import (
     daily_submission_count,
@@ -233,6 +234,13 @@ class SuperAlphaWorker:
 
     def _simulate_loop(self) -> None:
         while not self._stop.is_set():
+            if (
+                quota_feedback.hold_active(self.config)
+                or runtime_control.is_hold(self.config)
+                or not runtime_control.superalpha_enabled(self.config)
+            ):
+                time.sleep(5)
+                continue
             job = self.queue.claim_next([JOB_SUPER_SIMULATE])
             if job is None:
                 time.sleep(2)

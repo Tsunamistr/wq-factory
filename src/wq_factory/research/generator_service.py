@@ -1,0 +1,342 @@
+"""Research-conditioned generator service.
+
+This is the only place where generator output becomes write traffic.  It reads
+the current research context (fields, factor history, check feedback and the
+active direction), calls the pure generator library, then enqueues candidates
+through :func:`wq_factory.db.candidates.add_candidates`.
+
+Write safety:
+
+* candidates go through the existing DB layer, never raw SQL;
+* ``expression_hash + settings`` makes repeated calls idempotent;
+* the source is recorded as ``generator`` and the hypothesis carries the
+  generator, pattern, dataset and research rationale for auditability;
+* ``data/PAUSED`` and the NEW-candidate high-water mark stop accidental floods.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any, Sequence
+
+from ..config import Config
+from ..db.candidates import add_candidates, count_new
+from ..expressions.arity import build_specs
+from ..logging import get_logger
+from ..platform.client import PlatformClient
+from ..platform.settings import merge_settings
+from ..policies.direction import get_active_direction
+from ..policies import quota_feedback, runtime_control
+from ..research.feedback import dataset_feedback
+from ..research.fields import scan_fields
+from ..research.generators import (
+    DEFAULT_GENERATORS,
+    generate,
+    list_generators,
+)
+from ..research.history import factor_history
+from ..research.operators import local_operator_catalog
+from ..research.themes import themed_neutralization
+
+logger = get_logger("research.generator_service")
+
+_CATALOG_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CATALOG_LOCK = threading.Lock()
+_CATALOG_TTL = 3600.0
+
+
+def list_generator_catalog() -> dict[str, Any]:
+    return {
+        "generators": list_generators(),
+        "default": list(DEFAULT_GENERATORS),
+    }
+
+
+def _diversity(items: Sequence[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "fields": len({str(item.get("field_id") or "") for item in items if item.get("field_id")}),
+        "patterns": len({str(item.get("pattern") or "") for item in items if item.get("pattern")}),
+        "generators": len({str(item.get("generator") or "") for item in items if item.get("generator")}),
+        "families": len({str(item.get("family") or "") for item in items if item.get("family")}),
+    }
+
+
+def _platform_catalog(config: Config) -> dict[str, Any]:
+    """Fetch operators once per hour; degrade to an empty catalog on failure."""
+    key = str(config.root)
+    now = time.monotonic()
+    with _CATALOG_LOCK:
+        cached = _CATALOG_CACHE.get(key)
+        if cached and now - cached[0] < _CATALOG_TTL:
+            return cached[1]
+    catalog: dict[str, Any]
+    # Operators are static and downloaded locally; use the local catalog first
+    # and only ask the platform if the local file is missing/invalid.
+    operators = local_operator_catalog(config)
+    if not operators:
+        try:
+            operators = PlatformClient.from_config(config).get_operators()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Generator operator catalog unavailable: %s", exc)
+            operators = []
+    if operators:
+        names = {
+            str(item.get("name"))
+            for item in operators
+            if item.get("name")
+        }
+        catalog = {"operators": names, "specs": build_specs(operators)}
+    else:
+        catalog = {"operators": set(), "specs": {}}
+    with _CATALOG_LOCK:
+        _CATALOG_CACHE[key] = (time.monotonic(), catalog)
+    return catalog
+
+
+def build_generation_inputs(
+    config: Config,
+    *,
+    dataset_id: str,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    max_fields: int = 30,
+    focus_fields: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Read the research context used to condition generation."""
+    fields = scan_fields(
+        config,
+        dataset_id=dataset_id,
+        region=region,
+        delay=delay,
+        universe=universe,
+        limit=max(1, int(max_fields)),
+    )
+    catalog = _platform_catalog(config)
+    known_operators = set(catalog.get("operators") or ())
+    history = factor_history(
+        config,
+        known_operators,
+        limit=50,
+        dataset_id=dataset_id,
+    )
+    feedback = dataset_feedback(config, dataset_id)
+    direction = get_active_direction(config) or {}
+    configured = str(config.get("research.brief_neutralization", "SLOW_AND_FAST"))
+    neutralization = (
+        themed_neutralization(
+            config,
+            region,
+            int(delay),
+            universe,
+            current=configured,
+        )
+        or configured
+    )
+    settings = merge_settings(
+        config,
+        {
+            "region": str(region or "USA").upper(),
+            "delay": int(delay),
+            "universe": universe,
+            "neutralization": neutralization,
+            "decay": 0,
+            "truncation": config.simulation_defaults.get("truncation", 0.08),
+        },
+    )
+    return {
+        "fields": fields,
+        "focus_fields": list(focus_fields or []),
+        "known_operators": known_operators,
+        "operator_specs": dict(catalog.get("specs") or {}),
+        "history": history,
+        "feedback": feedback,
+        "direction": direction,
+        "settings": settings,
+        "neutralization": neutralization,
+    }
+
+
+def generate_for_dataset(
+    config: Config,
+    *,
+    dataset_id: str,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    generators: Sequence[str] | None = None,
+    limit: int | None = None,
+    focus_fields: Sequence[str] | None = None,
+    seed_expressions: Sequence[str] | None = None,
+    rationale: str = "",
+    extended_groups: bool | None = None,
+    windows: Sequence[int] | None = None,
+    max_fields: int = 30,
+    priority: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Generate candidates for one dataset and enqueue them by default.
+
+    ``dry_run=True`` returns the generated batch without writing it.
+    """
+    buffer_remaining: int | None = None
+    if not dry_run:
+        if (config.data_dir / "PAUSED").exists():
+            return {
+                "dataset_id": dataset_id,
+                "generated": 0,
+                "added": 0,
+                "skipped": "paused",
+                "items": [],
+            }
+        if quota_feedback.hold_active(config) or runtime_control.is_hold(config):
+            return {
+                "dataset_id": dataset_id,
+                "generated": 0,
+                "added": 0,
+                "skipped": "quota_hold",
+                "items": [],
+            }
+        max_buffer = int(config.get("research.generator_max_new_buffer", 2000))
+        current_new = count_new(config)
+        if current_new >= max_buffer:
+            return {
+                "dataset_id": dataset_id,
+                "generated": 0,
+                "added": 0,
+                "skipped": "candidate_buffer_full",
+                "new_buffer": current_new,
+                "max_buffer": max_buffer,
+                "items": [],
+            }
+        buffer_remaining = max(0, max_buffer - current_new)
+
+    inputs = build_generation_inputs(
+        config,
+        dataset_id=dataset_id,
+        region=region,
+        delay=delay,
+        universe=universe,
+        max_fields=max_fields,
+        focus_fields=focus_fields,
+    )
+    if not inputs["fields"] and not focus_fields:
+        return {
+            "dataset_id": dataset_id,
+            "generated": 0,
+            "added": 0,
+            "skipped": "no_fields",
+            "items": [],
+        }
+
+    direction = inputs.get("direction") or {}
+    effective_rationale = str(rationale or direction.get("thesis") or "").strip()[:400]
+    effective_limit = int(
+        limit
+        if limit is not None
+        else config.get("research.generator_default_limit", 8)
+    )
+    effective_limit = max(
+        1,
+        min(effective_limit, int(config.get("research.generator_max_batch", 1000))),
+    )
+    if buffer_remaining is not None:
+        effective_limit = max(1, min(effective_limit, buffer_remaining))
+    items = generate(
+        fields=inputs["fields"],
+        seed_expressions=seed_expressions,
+        known_operators=inputs["known_operators"],
+        operator_specs=inputs["operator_specs"],
+        settings=inputs["settings"],
+        region=str(region or "USA").upper(),
+        dataset_id=dataset_id,
+        generators=generators,
+        focus_fields=focus_fields,
+        rationale=effective_rationale,
+        limit=effective_limit,
+        pool_size=int(config.get("research.generator_pool_size", 600)),
+        per_field=int(config.get("research.generator_per_field", 4)),
+        per_family=int(config.get("research.generator_per_family", 3)),
+        per_pattern=int(config.get("research.generator_per_pattern", 2)),
+        per_generator=int(config.get("research.generator_per_generator", 2)),
+        max_operators=int(config.get("research.generator_max_operators", 8)),
+        max_fields=int(config.get("research.generator_max_fields", 3)),
+        windows=windows or config.get("research.generator_windows") or None,
+        extended_groups=(
+            bool(config.get("research.generator_extended_groups", False))
+            if extended_groups is None
+            else bool(extended_groups)
+        ),
+        feedback=inputs["feedback"],
+        history=inputs["history"],
+        seed_per_field=int(config.get("research.generator_seed_per_field", 2)),
+        custom_priority=priority,
+    )
+
+    context = {
+        "field_count": len(inputs["fields"]),
+        "history_count": len(inputs["history"]),
+        "seed_count": len(seed_expressions or []),
+        "neutralization": inputs["neutralization"],
+        "direction_id": direction.get("id"),
+        "failure_counts": (inputs["feedback"] or {}).get("failure_counts") or {},
+        "suggestions": (inputs["feedback"] or {}).get("suggestions") or [],
+    }
+    if dry_run or not items:
+        if len(items) < effective_limit:
+            logger.info(
+                "Generator shortfall: dataset=%s requested=%s generated=%s diversity=%s",
+                dataset_id,
+                effective_limit,
+                len(items),
+                _diversity(items),
+            )
+        return {
+            "dataset_id": dataset_id,
+            "generated": len(items),
+            "item_count": len(items),
+            "requested": effective_limit,
+            "shortfall": max(0, effective_limit - len(items)),
+            "diversity": _diversity(items),
+            "added": 0,
+            "dry_run": bool(dry_run),
+            "generators": list(dict.fromkeys(item["generator"] for item in items)),
+            "context": context,
+            "items": items[:50],
+        }
+
+    added = add_candidates(
+        config,
+        items,
+        source="generator",
+        direction_id=direction.get("id"),
+        dataset_id=dataset_id,
+        dataset_ids=[dataset_id],
+        region=str(region or "USA").upper(),
+        delay=int(delay),
+        universe=universe,
+        priority=int(config.get("research.generator_priority", 55)),
+    )
+    logger.info(
+        "Generator enqueued dataset=%s region=%s universe=%s generated=%s added=%s generators=%s",
+        dataset_id,
+        region,
+        universe,
+        len(items),
+        added,
+        ",".join(dict.fromkeys(item["generator"] for item in items)),
+    )
+    return {
+        "dataset_id": dataset_id,
+        "generated": len(items),
+        "item_count": len(items),
+        "requested": effective_limit,
+        "shortfall": max(0, effective_limit - len(items)),
+        "diversity": _diversity(items),
+        "added": added,
+        "new_buffer": count_new(config),
+        "generators": list(dict.fromkeys(item["generator"] for item in items)),
+        "context": context,
+        "items": items[:50],
+    }

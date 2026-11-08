@@ -17,6 +17,7 @@ from .db.connection import connection, transaction
 from .db.quota import latest_quota
 from .logging import get_logger
 from .notifications import alert
+from .policies import quota_feedback
 from .utils.json import dumps
 from .utils.time import date_local, parse_iso, utc_now, utc_now_iso
 
@@ -132,6 +133,8 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "service_active": _service_active(),
         "tick_age_seconds": _tick_age_seconds(config),
         "paused": (config.data_dir / "PAUSED").exists(),
+        "quota_hold": quota_feedback.hold_active(config),
+        "quota_state": quota_feedback.build_state(config),
         "opencode_bin": opencode_bin,
         "opencode_exists": os.path.exists(opencode_bin),
         "jobs": jobs,

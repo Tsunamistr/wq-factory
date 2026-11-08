@@ -622,7 +622,9 @@ class PlatformClient:
     def get_operators(self, force: bool = False) -> list[dict[str, Any]]:
         key = "operators.json"
         if not force:
-            cached = read_cache(self.cache_dir, key, self.cache_ttl_seconds)
+            # Operators are static; the downloaded catalog is authoritative
+            # until an operator explicitly refreshes it with force=True.
+            cached = read_cache(self.cache_dir, key, 10 * 365 * 86400)
             if cached is not None:
                 return cached
         self.ensure_authenticated()

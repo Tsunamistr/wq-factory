@@ -15,6 +15,7 @@ from ..notifications import alert
 from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
 from ..policies.direction import get_active_direction
+from ..policies import quota_feedback, runtime_control
 from ..research.brief import run_brief
 from ..research.dataset_finder import discover_for_direction
 from ..research.feedback import dataset_feedback
@@ -353,6 +354,12 @@ class ResearchWorker:
     def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.paused():
             return {"paused": True, "added": 0}
+        if quota_feedback.hold_active(self.config):
+            return {"quota_hold": True, "added": 0}
+        if not runtime_control.research_enabled(self.config):
+            return {"director_paused": True, "added": 0}
+        if runtime_control.is_hold(self.config):
+            return {"director_hold": True, "added": 0}
         direction = direction or get_active_direction(self.config)
         current = count_new(self.config)
         if current == 0:
@@ -789,7 +796,10 @@ class ResearchWorker:
         logger.info("Research producer %s started", self.worker_name)
         if self.worker_name == "research-a":
             try:
-                if count_new(self.config) == 0:
+                if (
+                    count_new(self.config) == 0
+                    and not quota_feedback.hold_active(self.config)
+                ):
                     seeded = self.seed_templates(None)
                     logger.info("Research producer seeded %s template candidates", seeded)
             except Exception:  # noqa: BLE001
