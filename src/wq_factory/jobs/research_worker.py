@@ -16,6 +16,7 @@ from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
 from ..policies.direction import get_active_direction
 from ..research.brief import run_brief
+from ..research.dataset_finder import discover_for_direction
 from ..research.feedback import dataset_feedback
 from ..research.matrix import scan as scan_matrix
 from ..research.repair import run_repair
@@ -305,6 +306,50 @@ class ResearchWorker:
             lines.append(f"- `{variant.get('expression')}`")
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    def _select_row(
+        self,
+        candidates: list[dict[str, Any]],
+        cooldown: int,
+        lease_ttl: int,
+    ) -> tuple[dict[str, Any] | None, int, int]:
+        row = None
+        cooldown_skips = 0
+        lease_skips = 0
+        for candidate in candidates:
+            if cooldown > 0 and recently_researched(
+                self.config,
+                str(candidate["dataset_id"]),
+                str(candidate["region"]),
+                cooldown,
+            ):
+                cooldown_skips += 1
+                logger.info(
+                    "Skipping %s/%s: researched within %s minutes",
+                    candidate["dataset_id"],
+                    candidate["region"],
+                    cooldown,
+                )
+                continue
+            if not acquire_lease(
+                self.config,
+                self.worker_name,
+                str(candidate["dataset_id"]),
+                str(candidate["region"]),
+                candidate.get("delay"),
+                candidate.get("universe"),
+                ttl_seconds=lease_ttl,
+            ):
+                lease_skips += 1
+                logger.info(
+                    "Skipping %s/%s: leased by another researcher",
+                    candidate["dataset_id"],
+                    candidate["region"],
+                )
+                continue
+            row = candidate
+            break
+        return row, cooldown_skips, lease_skips
+
     def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.paused():
             return {"paused": True, "added": 0}
@@ -455,42 +500,63 @@ class ResearchWorker:
 
         cooldown = int(self.config.get("research.dataset_cooldown_minutes", 120))
         lease_ttl = int(self.config.get("research.lease_ttl_seconds", 1800))
-        row = None
-        cooldown_skips = 0
-        lease_skips = 0
-        for candidate in candidates:
-            if cooldown > 0 and recently_researched(
-                self.config,
-                str(candidate["dataset_id"]),
-                str(candidate["region"]),
-                cooldown,
-            ):
-                cooldown_skips += 1
-                logger.info(
-                    "Skipping %s/%s: researched within %s minutes",
-                    candidate["dataset_id"],
-                    candidate["region"],
-                    cooldown,
+        row, cooldown_skips, lease_skips = self._select_row(
+            candidates, cooldown, lease_ttl
+        )
+        recovery: dict[str, Any] = {}
+        if row is None and current < self.low_watermark and bool(
+            self.config.get("research.expand_on_starvation", True)
+        ):
+            exploration_regions = [
+                str(item).upper()
+                for item in (self.config.get("research.exploration_regions") or [])
+            ]
+            recovery_regions = list(
+                dict.fromkeys(
+                    ([str(direction["region"]).upper()] if direction and direction.get("region") else [])
+                    + (exploration_regions or ["USA", "EUR", "GLB"])
                 )
-                continue
-            if not acquire_lease(
+            )
+            expanded = scan_matrix(
                 self.config,
-                self.worker_name,
-                str(candidate["dataset_id"]),
-                str(candidate["region"]),
-                candidate.get("delay"),
-                candidate.get("universe"),
-                ttl_seconds=lease_ttl,
+                regions=recovery_regions,
+                max_pairs=int(self.config.get("research.brief_max_pairs", 3)),
+                min_coverage=0.6,
+                limit=max(30, int(self.config.get("research.direction_scan_limit", 40))),
+            )
+            row, extra_cooldown, extra_lease = self._select_row(
+                expanded, cooldown, lease_ttl
+            )
+            cooldown_skips += extra_cooldown
+            lease_skips += extra_lease
+            recovery = {"expanded_scan": True, "regions": recovery_regions}
+            if row is None and bool(
+                self.config.get("research.idea_first_enabled", True)
             ):
-                lease_skips += 1
-                logger.info(
-                    "Skipping %s/%s: leased by another researcher",
-                    candidate["dataset_id"],
-                    candidate["region"],
+                idea_rows = discover_for_direction(
+                    self.config,
+                    direction,
+                    region=str((direction or {}).get("region") or "USA"),
+                    delay=int((direction or {}).get("delay") or 1),
+                    universe=str((direction or {}).get("universe") or "TOP3000"),
+                    limit=12,
                 )
-                continue
-            row = candidate
-            break
+                if idea_rows:
+                    row, extra_cooldown, extra_lease = self._select_row(
+                        idea_rows, cooldown, lease_ttl
+                    )
+                    cooldown_skips += extra_cooldown
+                    lease_skips += extra_lease
+                    recovery = {
+                        "idea_first": True,
+                        "datasets": [item.get("dataset_id") for item in idea_rows[:5]],
+                    }
+            if row is None and expanded:
+                # Last resort: re-research the oldest dataset even if it is
+                # still in cooldown. A lease is still respected.
+                row, _, extra_lease = self._select_row(expanded, 0, lease_ttl)
+                lease_skips += extra_lease
+                recovery = {"starvation_override": True}
         if row is None:
             reason = "all_in_cooldown" if cooldown_skips >= lease_skips else "all_leased"
             logger.info(
@@ -505,6 +571,14 @@ class ResearchWorker:
                 "lease_skips": lease_skips,
                 "added": 0,
             }
+        if recovery:
+            logger.info(
+                "Research producer %s: starvation recovery %s -> %s/%s",
+                self.worker_name,
+                recovery,
+                row.get("dataset_id"),
+                row.get("region"),
+            )
 
         lease_key = (
             str(row["dataset_id"]),
@@ -707,6 +781,7 @@ class ResearchWorker:
             "universe": row["universe"],
             "variants": len(variants),
             "batch_added": batch_added,
+            "recovery": recovery,
             "new_buffer": count_new(self.config),
         }
 

@@ -48,6 +48,11 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
+from .research.dataset_finder import (
+    discover_from_forum,
+    discover_from_papers,
+    discover_from_text,
+)
 from .python_alphas.generator import generate_python_alpha
 from .python_alphas.validate import validate_python_alpha
 from .research.themes import (
@@ -1154,6 +1159,40 @@ def cmd_themes_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_discover(args: argparse.Namespace) -> int:
+    config = _config()
+    rows = []
+    if args.idea:
+        rows = discover_from_text(
+            config,
+            args.idea,
+            region=args.region,
+            delay=args.delay,
+            universe=args.universe,
+            limit=args.limit,
+        )
+    if not rows and args.query:
+        rows = discover_from_forum(
+            config,
+            args.query,
+            region=args.region,
+            delay=args.delay,
+            universe=args.universe,
+            limit=args.limit,
+        )
+        if not rows:
+            rows = discover_from_papers(
+                config,
+                args.query,
+                region=args.region,
+                delay=args.delay,
+                universe=args.universe,
+                limit=args.limit,
+            )
+    print(dumps({"count": len(rows), "rows": rows}))
+    return 0
+
+
 def cmd_research_batch(args: argparse.Namespace) -> int:
     from .db.candidates import add_candidates
     from .platform.client import PlatformClient
@@ -1785,6 +1824,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_brief.add_argument("--max-submit", type=int, default=8)
     p_research_brief.add_argument("--neutralization", default="NONE")
     p_research_brief.set_defaults(func=cmd_research_brief)
+
+    p_research_discover = research_sub.add_parser(
+        "discover", help="Find datasets from an idea, forum post or paper"
+    )
+    p_research_discover.add_argument("--idea")
+    p_research_discover.add_argument("--query")
+    p_research_discover.add_argument("--region", default="USA")
+    p_research_discover.add_argument("--delay", type=int, default=1)
+    p_research_discover.add_argument("--universe", default="TOP3000")
+    p_research_discover.add_argument("--limit", type=int, default=10)
+    p_research_discover.set_defaults(func=cmd_research_discover)
 
     p_research_batch = research_sub.add_parser(
         "batch", help="Generate and prune a deterministic batch of expressions"

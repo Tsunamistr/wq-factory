@@ -177,9 +177,17 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
         issues.append(
             {"severity": "warning", "code": "sim_starved", "message": f"{candidate_new} NEW candidates but no active simulation jobs"}
         )
-    if sim_active == 0 and candidate_new == 0 and last_sim_age is not None and last_sim_age > 1800:
+    if sim_active == 0 and candidate_new == 0 and last_sim_age is not None and last_sim_age > 900:
         issues.append(
-            {"severity": "warning", "code": "no_work", "message": f"no simulation activity for {int(last_sim_age)}s"}
+            {
+                "severity": "warning",
+                "code": "production_stalled",
+                "message": (
+                    f"no NEW candidates and no simulation activity for "
+                    f"{int(last_sim_age)}s; research starvation recovery should expand "
+                    "the dataset pool or run idea-first discovery"
+                ),
+            }
         )
     if facts.get("simulated_without_eval", 0) > 0 and facts.get("check_active", 0) == 0:
         issues.append(

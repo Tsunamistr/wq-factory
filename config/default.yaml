@@ -157,6 +157,8 @@ research:
   brief_regions: [USA, EUR, GLB]
   brief_max_pairs: 3
   direction_scan_limit: 40
+  expand_on_starvation: true
+  idea_first_enabled: true
   brief_max_fields: 12
   brief_all_fields_limit: 80
   brief_max_papers: 5
