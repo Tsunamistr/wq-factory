@@ -11,6 +11,7 @@ from ..db.candidates import add_candidates
 from ..db.connection import connection, row_to_dict
 from ..logging import get_logger
 from ..platform.settings import merge_settings
+from ..policies.direction import get_active_direction
 from ..utils.json import loads
 
 logger = get_logger("research.repair")
@@ -126,6 +127,26 @@ def find_near_misses(config: Config, limit: int = 5) -> list[dict[str, Any]]:
             depth_cache[alpha_id] = depth
             return depth
 
+        direction = get_active_direction(config)
+        if direction:
+            filtered = []
+            target_region = str(direction.get("region") or "").upper()
+            target_universe = str(direction.get("universe") or "")
+            target_delay = direction.get("delay")
+            for row in rows:
+                settings = loads(row["settings_json"], {}) or {}
+                if target_region and str(settings.get("region") or "").upper() != target_region:
+                    continue
+                if target_universe and str(settings.get("universe") or "") != target_universe:
+                    continue
+                if target_delay is not None:
+                    try:
+                        if int(settings.get("delay")) != int(target_delay):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                filtered.append(row)
+            rows = filtered
         row_depths = [repair_depth(str(row["id"])) for row in rows]
 
     max_per_family = int(config.get("research.repair_max_per_family", 2))
