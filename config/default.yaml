@@ -200,6 +200,12 @@ research:
   generator_idea_field_pool: 30
   generator_bulk_fill_ratio: 0.25
   generator_bulk_min_families: 8
+  # Automatic per-cycle expansion inside the research worker. This is separate
+  # from the on-demand 300-500 bulk CLI/Agent path.
+  generator_cycle_enabled: true
+  generator_cycle_target: 24
+  generator_cycle_min_new: 40
+  generator_cycle_seed_limit: 8
   # Idea -> parameterized template -> deterministic expansion.
   idea_template_enabled: true
   idea_template_max: 3

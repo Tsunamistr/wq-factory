@@ -14,6 +14,7 @@ from ..logging import get_logger
 from ..notifications import alert
 from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
+from ..research.generators import generate as generate_factors
 from ..policies.direction import get_active_direction
 from ..policies import quota_feedback, runtime_control
 from ..research.brief import run_brief
@@ -749,6 +750,101 @@ class ResearchWorker:
                     len(batch_items),
                     batch_added,
                 )
+
+        generator_added = 0
+        generator_target = int(
+            self.config.get("research.generator_cycle_target", 24)
+        )
+        generator_floor = int(
+            self.config.get("research.generator_cycle_min_new", 40)
+        )
+        if (
+            bool(self.config.get("research.generator_cycle_enabled", True))
+            and current < generator_floor
+            and generator_target > 0
+        ):
+            seeds = [
+                str(variant.get("expression"))
+                for variant in variants
+                if variant.get("expression")
+            ][: int(self.config.get("research.generator_cycle_seed_limit", 8))]
+            try:
+                generator_items = generate_factors(
+                    fields=list(context.get("fields") or []),
+                    seed_expressions=seeds,
+                    known_operators=set(context.get("known_operators") or []),
+                    settings={
+                        "region": row["region"],
+                        "delay": row["delay"],
+                        "universe": row["universe"],
+                        "neutralization": base_neutralization,
+                        "decay": 0,
+                        "truncation": defaults.get("truncation", 0.08),
+                    },
+                    region=str(row["region"]),
+                    dataset_id=str(row["dataset_id"]),
+                    rationale=str((direction or {}).get("thesis") or row.get("name") or ""),
+                    limit=generator_target,
+                    pool_size=int(self.config.get("research.generator_pool_size", 600)),
+                    per_field=int(self.config.get("research.generator_per_field", 4)),
+                    per_family=int(self.config.get("research.generator_per_family", 3)),
+                    per_pattern=int(self.config.get("research.generator_per_pattern", 2)),
+                    per_generator=int(
+                        self.config.get("research.generator_per_generator", 2)
+                    ),
+                    max_operators=int(
+                        self.config.get("research.generator_max_operators", 8)
+                    ),
+                    max_fields=int(self.config.get("research.generator_max_fields", 3)),
+                    windows=self.config.get("research.generator_windows") or None,
+                    extended_groups=bool(
+                        self.config.get("research.generator_extended_groups", False)
+                    ),
+                    feedback=context.get("feedback"),
+                    history=list(context.get("factor_history") or []),
+                    seed_per_field=int(
+                        self.config.get("research.generator_seed_per_field", 2)
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("Generator cycle failed")
+                generator_items = []
+            if generator_items:
+                for item in generator_items:
+                    bonus, theme_names = theme_priority_bonus(
+                        self.config,
+                        item.get("settings") or {},
+                        str(row["dataset_id"]),
+                    )
+                    if bonus:
+                        item["priority"] = max(
+                            0, int(item.get("priority", 55)) - bonus
+                        )
+                        suffix = "theme: " + ", ".join(theme_names)
+                        item["hypothesis"] = (
+                            f"{item.get('hypothesis')} | {suffix}"
+                            if item.get("hypothesis")
+                            else suffix
+                        )
+                generator_added = add_candidates(
+                    self.config,
+                    generator_items,
+                    source="generator",
+                    direction_id=candidate_direction_id,
+                    dataset_id=row["dataset_id"],
+                    dataset_ids=candidate_dataset_ids,
+                    region=row["region"],
+                    delay=row["delay"],
+                    universe=row["universe"],
+                    priority=int(self.config.get("research.generator_priority", 55)),
+                )
+                logger.info(
+                    "Generator producer %s: %s generated, %s added",
+                    self.worker_name,
+                    len(generator_items),
+                    generator_added,
+                )
+
         added = add_candidates(
             self.config,
             items,
@@ -762,6 +858,7 @@ class ResearchWorker:
             priority=50,
         )
         added += batch_added
+        added += generator_added
         if added == 0:
             added = self._fallback_from_fields(row, result, direction)
         if added == 0:
@@ -788,6 +885,7 @@ class ResearchWorker:
             "universe": row["universe"],
             "variants": len(variants),
             "batch_added": batch_added,
+            "generator_added": generator_added,
             "recovery": recovery,
             "new_buffer": count_new(self.config),
         }
