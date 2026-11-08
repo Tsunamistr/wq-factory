@@ -638,23 +638,45 @@ class ResearchWorker:
             try:
                 from ..research.generator_service import generate_for_dataset
 
-                generated = generate_for_dataset(
-                    self.config,
-                    dataset_id=str(row["dataset_id"]),
-                    region=str(row["region"]),
-                    delay=int(row["delay"]),
-                    universe=str(row["universe"]),
-                    limit=target,
-                )
-                generator_added = int(generated.get("added") or 0)
-                logger.info(
-                    "Generator pool %s: %s generated, %s added (target=%s, new_before=%s)",
-                    self.worker_name,
-                    generated.get("generated", 0),
-                    generator_added,
-                    target,
-                    current_new,
-                )
+                pool_rows = [row]
+                for candidate in candidates:
+                    if len(pool_rows) >= 3:
+                        break
+                    if candidate.get("dataset_id") != row.get("dataset_id"):
+                        pool_rows.append(candidate)
+                for pool_row in pool_rows:
+                    generated = generate_for_dataset(
+                        self.config,
+                        dataset_id=str(pool_row["dataset_id"]),
+                        region=str(pool_row["region"]),
+                        delay=int(pool_row["delay"]),
+                        universe=str(pool_row["universe"]),
+                        limit=target,
+                    )
+                    generator_added = int(generated.get("added") or 0)
+                    logger.info(
+                        "Generator pool %s: dataset=%s %s generated, %s added (target=%s, new_before=%s, skipped=%s)",
+                        self.worker_name,
+                        pool_row["dataset_id"],
+                        generated.get("generated", 0),
+                        generator_added,
+                        target,
+                        current_new,
+                        generated.get("skipped") or "-",
+                    )
+                    if generator_added > 0:
+                        break
+                    if generated.get("skipped") == "no_fields":
+                        self._used_datasets.add(str(pool_row["dataset_id"]))
+                if generator_added == 0:
+                    release_lease(
+                        self.config,
+                        self.worker_name,
+                        "__generator_pool__",
+                        "GLOBAL",
+                        0,
+                        "",
+                    )
             except Exception:  # noqa: BLE001
                 logger.exception("Generator pool fill failed")
 
