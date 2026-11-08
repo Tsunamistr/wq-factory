@@ -77,6 +77,9 @@ checks:
   concurrency: 1
   prefilter_enabled: true
   prefilter_use_is_checks: true
+  # Hard FAIL/ERROR checks still reject before the queue. This optional
+  # metric gate is off: no Sharpe/Fitness lower bound before a real check.
+  prefilter_metric_gate: false
   prefilter_min_sharpe: 1.0
   prefilter_min_fitness: 0.4
   enqueue_interval_seconds: 300

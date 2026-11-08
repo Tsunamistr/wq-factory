@@ -597,7 +597,8 @@ class Scheduler:
         scored_rows.sort(key=lambda item: item[0], reverse=True)
 
         enqueued = 0
-        rejected = 0
+        rejected_hard = 0
+        rejected_metric = 0
         prefilter = bool(self.config.get("checks.prefilter_enabled", True))
         min_sharpe = float(self.config.get("checks.prefilter_min_sharpe", 0.8))
         min_fitness = float(self.config.get("checks.prefilter_min_fitness", 0.3))
@@ -642,10 +643,13 @@ class Scheduler:
                         decision_reason=evaluation["reason"],
                     )
                     self._cancel_check_jobs(alpha_id)
-                    rejected += 1
+                    rejected_hard += 1
                     continue
 
-            if prefilter and (sharpe < min_sharpe or fitness < min_fitness):
+            metric_gate = bool(
+                self.config.get("checks.prefilter_metric_gate", False)
+            )
+            if prefilter and metric_gate and (sharpe < min_sharpe or fitness < min_fitness):
                 quality = score_alpha(self.config, is_metrics)
                 evaluation = {
                     "id": f"EV-PREFILTER-{alpha_id}",
@@ -674,7 +678,7 @@ class Scheduler:
                     decision_reason=evaluation["reason"],
                 )
                 self._cancel_check_jobs(alpha_id)
-                rejected += 1
+                rejected_metric += 1
                 continue
             with connection(self.config) as conn:
                 active = conn.execute(
@@ -691,11 +695,22 @@ class Scheduler:
                 priority=max(1, min(100, int(round(100 - pre_score * 95)))),
             )
             enqueued += 1
+        rejected = rejected_hard + rejected_metric
         if rejected:
-            logger.info("Prefilter rejected %s low-quality alphas", rejected)
+            logger.info(
+                "Prefilter rejected %s alphas (%s hard IS fail, %s metric gate)",
+                rejected,
+                rejected_hard,
+                rejected_metric,
+            )
         self._state["check_pool_signature"] = self._check_pool_signature()
         self._state["check_pool_scored_at"] = utc_now_iso()
-        return {"enqueued": enqueued, "rejected": rejected}
+        return {
+            "enqueued": enqueued,
+            "rejected": rejected,
+            "rejected_hard": rejected_hard,
+            "rejected_metric": rejected_metric,
+        }
 
     def submit_due(self) -> int:
         if self.dry_run or self.paused():
