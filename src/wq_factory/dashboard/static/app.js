@@ -352,7 +352,7 @@
         .join("")}</div>`;
 
     const candidates = (r.candidates || [])
-      .slice(0, 5)
+      .slice(0, 6)
       .map((c) => {
         const dataset = c.dataset_id || "--";
         const tone = toneFor(c.status) === "bad" ? "bad" : toneFor(c.status) === "good" ? "good" : "cyan";
@@ -386,29 +386,31 @@
 
   // ------------------------------------------------------------- normal alpha
 
-  function alphaCard(a) {
-    const label = a.tier || a.alpha_status || "CHECK";
-    const tone = a.tier ? toneFor(a.tier) : (String(a.alpha_status || "").toUpperCase() === "SIMULATED" ? "warn" : "dim");
-    return `<div class="alpha-card ready">
+  function alphaCard(a, kind = "check") {
+    const alphaStatus = String(a.alpha_status || "").toUpperCase();
+    const tier = String(a.tier || "").toUpperCase();
+    const isPending = tier === "PENDING" || (!tier && alphaStatus === "SIMULATED");
+    const label = isPending
+      ? (alphaStatus === "SIMULATED" ? "SIMULATED" : "PENDING")
+      : (tier || alphaStatus || "CHECK");
+    const tone = isPending ? "warn" : toneFor(label);
+    const hasMetrics = a.sharpe !== null && a.sharpe !== undefined;
+    const score = hasMetrics
+      ? `S ${fmtFloat(a.sharpe)} / F ${fmtFloat(a.fitness)}`
+      : `<span class="muted">WAITING CHECK</span>`;
+    return `<div class="alpha-card ${kind === "ready" ? "ready" : "check"}">
       <div class="alpha-card-top">
         <span class="alpha-card-id"><b>${esc(a.platform_alpha_id || a.id)}</b>
           <span class="alpha-card-meta">${esc(a.region || "--")} · ${esc(a.universe || "--")} · ${esc(a.dataset_id || "--")}</span>
         </span>
-        <span class="alpha-card-score">S ${fmtFloat(a.sharpe)} / F ${fmtFloat(a.fitness)}</span>
+        <span class="alpha-card-score">${score}</span>
       </div>
       <div class="alpha-card-expr">${esc(a.expression || "--")}</div>
       <div class="alpha-card-foot">
         ${badge(label, tone)}
-        <span>T ${fmtFloat(a.turnover, 3)}</span>
-        <span>Q ${fmtFloat(a.quality_score, 3)}</span>
-        ${a.pool ? `<span>${esc(a.pool)}</span>` : ""}
-        ${a.reason ? `<span class="alpha-reason" title="${esc(a.reason)}">${esc(a.reason)}</span>` : ""}
+        ${hasMetrics ? `<span>T ${fmtFloat(a.turnover, 3)}</span><span>Q ${fmtFloat(a.quality_score, 3)}</span>` : ""}
       </div>
     </div>`;
-  }
-
-  function alphaSection(title, rows) {
-    return `<div class="subhead">${title}</div><div class="alpha-list">${rows.map(alphaCard).join("")}</div>`;
   }
 
   function renderAlpha(a) {
@@ -417,27 +419,34 @@
     const eligible = a.eligible_list && a.eligible_list.length
       ? a.eligible_list
       : (a.compliant || []).filter((item) => item.eligible);
-    const checkPool = a.check_pool || [];
-    const top = a.top || [];
+    const pool = (a.check_pool || []).slice(0, 5);
+    const poolTotal = num(counts.check_pool) || (a.check_pool || []).length;
+
     const blocks = [];
-    if (eligible.length) blocks.push(alphaSection("SUBMITTABLE", eligible));
-    if (checkPool.length) blocks.push(alphaSection("CHECK POOL", checkPool));
-    if (top.length) blocks.push(alphaSection("TOP EVALUATED / NEAR MISS", top));
+    if (eligible.length) {
+      blocks.push(`<div class="subhead">SUBMITTABLE</div><div class="alpha-list">${eligible.map((item) => alphaCard(item, "ready")).join("")}</div>`);
+    }
+    if (pool.length) {
+      blocks.push(`<div class="subhead">WAITING CHECK / NO HARD FAIL</div>
+        <div class="alpha-list">${pool.map((item) => alphaCard(item, "check")).join("")}</div>
+        ${poolTotal > pool.length ? `<div class="panel-note">展示前 ${pool.length} 条，共 ${fmt(poolTotal)} 条待检查</div>` : ""}`);
+    }
+
     setHTML(
       "#alpha-body",
-      blocks.length
-        ? blocks.join("")
-        : `<div class="empty-state">
-             <div class="glyph">[ ]</div>
-             <div class="title">NO ALPHA IN PIPELINE</div>
-             <div class="sub">当前没有可提交、待检查或已评估的普通 Alpha</div>
-           </div>`
+      `<div class="stat-rail two">
+         <div class="stat-cell"><b class="good">${fmt(eligible.length || counts.eligible)}</b><span>SUBMITTABLE</span></div>
+         <div class="stat-cell"><b class="cyan">${fmt(poolTotal)}</b><span>CHECK POOL</span></div>
+       </div>
+       ${blocks.length ? blocks.join("") : `<div class="empty-state">
+           <div class="glyph">[ ]</div>
+           <div class="title">NO ALPHA IN CHECK POOL</div>
+           <div class="sub">当前没有可提交或待检查的普通 Alpha</div>
+         </div>`}`
     );
 
     const meta = $("#alpha-meta");
-    if (meta) {
-      meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE · ${fmt(checkPool.length)} CHECK · ${fmt(top.length)} TOP`;
-    }
+    if (meta) meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE · ${fmt(poolTotal)} CHECK`;
   }
 
   // -------------------------------------------------------------- superalpha

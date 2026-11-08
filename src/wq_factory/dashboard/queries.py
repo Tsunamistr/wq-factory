@@ -835,6 +835,7 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
             )
             WHERE a.platform_alpha_id IS NOT NULL
               AND (a.status = 'SIMULATED' OR e.tier = 'PENDING')
+              AND COALESCE(e.hard_gate, 'PENDING') <> 'FAIL'
             ORDER BY COALESCE(e.quality_score, 0) DESC,
                      COALESCE(e.sharpe, 0) DESC,
                      a.updated_at DESC
@@ -843,6 +844,26 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
         ).fetchall()
     ]
     check_pool = _dedupe_expressions(check_rows, 8)
+
+    check_pool_total = int(
+        (
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM alphas a
+                LEFT JOIN evaluations e ON e.id = (
+                    SELECT e2.id FROM evaluations e2
+                    WHERE e2.alpha_id = a.id
+                    ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1
+                )
+                WHERE a.platform_alpha_id IS NOT NULL
+                  AND (a.status = 'SIMULATED' OR e.tier = 'PENDING')
+                  AND COALESCE(e.hard_gate, 'PENDING') <> 'FAIL'
+                """
+            ).fetchone()
+        )["n"]
+        or 0
+    )
 
     eligible_count = int(
         (
@@ -907,7 +928,7 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
             "compliant": len(compliant),
             "eligible": eligible_count,
             "submitted": submitted_count,
-            "check_pool": len(check_pool),
+            "check_pool": check_pool_total,
         },
         "eligible_list": eligible_list,
         "check_pool": check_pool,
