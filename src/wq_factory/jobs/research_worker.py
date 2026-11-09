@@ -666,6 +666,7 @@ class ResearchWorker:
                         delay=int(pool_row["delay"]),
                         universe=str(pool_row["universe"]),
                         limit=target,
+                        seed=int(time.time()),
                     )
                     generator_added = int(generated.get("added") or 0)
                     logger.info(

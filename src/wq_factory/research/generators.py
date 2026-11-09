@@ -19,6 +19,7 @@ feedback; this module only produces validated candidate dictionaries.
 from __future__ import annotations
 
 import hashlib
+import random
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
@@ -1207,6 +1208,7 @@ def generate(
     feedback: dict[str, Any] | None = None,
     history: Sequence[dict[str, Any]] | None = None,
     seed_per_field: int = 2,
+    seed: int = 0,
     custom_priority: int | None = None,
 ) -> list[dict[str, Any]]:
     """Expand research inputs into a pruned, diverse candidate batch.
@@ -1425,6 +1427,10 @@ def generate(
         for item in unique:
             if item["family"] in history_families:
                 item["score"] = round(float(item["score"]) - 0.35, 4)
+    if seed:
+        rng = random.Random(int(seed))
+        for item in unique:
+            item["score"] = round(float(item["score"]) + rng.uniform(-0.12, 0.12), 4)
 
     return _prune(
         unique,

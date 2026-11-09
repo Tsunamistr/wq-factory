@@ -39,8 +39,11 @@ simulation:
   # Platform hard limit: 8 concurrent simulation slots. A multi-simulation
   # request occupies ONE slot and may contain up to 10 child simulations.
   max_concurrency: 8
-  batch_concurrency: 6
-  worker_threads: 6
+  batch_concurrency: 4
+  worker_threads: 4
+  rate_limit_retry_seconds: 180
+  platform_429_threshold: 10
+  platform_429_cooldown_seconds: 60
   batch_size: 10
   batch_min_children: 6
   batch_max_wait_seconds: 180
@@ -265,7 +268,7 @@ superalpha:
   auto_submit: true
   daily_max: 1
   submit_retry_seconds: 900
-  max_concurrent: 3
+  max_concurrent: 2
   combined_max_concurrent: 8
   sync_interval_hours: 2
   monitor_interval_hours: 6

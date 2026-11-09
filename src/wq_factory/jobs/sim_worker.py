@@ -15,12 +15,17 @@ from ..db.quota import save_quota
 from ..expressions.hash import expression_hash, simulation_idempotency_key
 from ..expressions.lint import ensure_valid
 from ..logging import get_logger
-from ..platform.client import PlatformClient, PlatformError
+from ..platform.client import PlatformClient, PlatformError, recent_platform_429
 from ..platform.settings import canonical_settings, python_settings
 from ..policies import quota_feedback, runtime_control
 from ..utils.json import loads
 from ..utils.time import parse_iso, utc_now
-from .queue import JOB_SIMULATE_BATCH, JOB_SIMULATE_SINGLE, JobQueue
+from .queue import (
+    JOB_SIMULATE_BATCH,
+    JOB_SIMULATE_SINGLE,
+    JobQueue,
+    active_simulation_slots,
+)
 
 logger = get_logger("jobs.sim_worker")
 
@@ -156,6 +161,29 @@ class SimWorker:
         logger.error("Job %s failed: %s", job["id"], exc)
         if isinstance(exc, SimulationRejected):
             self._reject_job(job, str(exc))
+            return
+        text = str(exc).upper()
+        rate_limited = (
+            "429" in text
+            or "CONCURRENT_SIMULATION_LIMIT_EXCEEDED" in text
+            or "RATE_LIMIT" in text
+        )
+        if rate_limited:
+            # Do not explode one failed batch into N single jobs while the
+            # platform is already at its concurrent-simulation limit. Retry the
+            # job after a longer cooldown instead.
+            self.queue.mark_failed(
+                job["id"],
+                str(exc),
+                retry=True,
+                retry_delay_seconds=int(
+                    self.config.get("simulation.rate_limit_retry_seconds", 180)
+                ),
+            )
+            logger.warning(
+                "Job %s rate-limited; retrying later instead of fallback",
+                job["id"],
+            )
             return
         if job["job_type"] == JOB_SIMULATE_BATCH and self.config.get(
             "simulation.fallback_to_single", True
@@ -341,9 +369,16 @@ class SimWorker:
                 self.config
             ):
                 break
-            job = self.queue.claim_next([JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]) or self.queue.claim_next_waiting(
+            job = self.queue.claim_next_waiting(
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
             )
+            if job is None:
+                max_slots = int(self.config.get("simulation.max_concurrency", 8))
+                if active_simulation_slots(self.config) >= max_slots:
+                    break
+                job = self.queue.claim_next(
+                    [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+                )
             if job is None:
                 break
             self.process(job)
@@ -357,9 +392,33 @@ class SimWorker:
             ):
                 time.sleep(5.0)
                 continue
-            job = self.queue.claim_next([JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]) or self.queue.claim_next_waiting(
+            recent_429 = recent_platform_429(
+                60.0, self.config.data_dir / "platform_429.json"
+            )
+            if recent_429 >= int(
+                self.config.get("simulation.platform_429_threshold", 10)
+            ):
+                cooldown = int(
+                    self.config.get("simulation.platform_429_cooldown_seconds", 60)
+                )
+                logger.warning(
+                    "Platform 429 burst (%s in 60s); cooling down %ss",
+                    recent_429,
+                    cooldown,
+                )
+                time.sleep(max(5, cooldown))
+                continue
+            job = self.queue.claim_next_waiting(
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
             )
+            if job is None:
+                max_slots = int(self.config.get("simulation.max_concurrency", 8))
+                if active_simulation_slots(self.config) >= max_slots:
+                    time.sleep(5.0)
+                    continue
+                job = self.queue.claim_next(
+                    [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+                )
             if job is None:
                 time.sleep(2.0)
                 continue

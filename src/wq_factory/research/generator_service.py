@@ -174,6 +174,7 @@ def generate_for_dataset(
     windows: Sequence[int] | None = None,
     max_fields: int = 30,
     priority: int | None = None,
+    seed: int = 0,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Generate candidates for one dataset and enqueue them by default.
@@ -271,6 +272,7 @@ def generate_for_dataset(
         feedback=inputs["feedback"],
         history=inputs["history"],
         seed_per_field=int(config.get("research.generator_seed_per_field", 2)),
+        seed=seed,
         custom_priority=priority,
     )
 

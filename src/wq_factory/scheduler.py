@@ -32,7 +32,13 @@ from .evaluation.scoring import score_alpha
 from .expressions.lint import lint_expression
 from .expressions.templates import generate_exploration_expressions, generate_expressions
 from .jobs.check_worker import CheckWorker
-from .jobs.queue import JOB_CHECK, JOB_SIMULATE_BATCH, JOB_SUBMIT, JobQueue
+from .jobs.queue import (
+    JOB_CHECK,
+    JOB_SIMULATE_BATCH,
+    JOB_SUBMIT,
+    JobQueue,
+    active_simulation_slots,
+)
 from .jobs.service import submit_batch
 from .jobs.research_worker import ResearchWorker
 from .jobs.sim_worker import SimWorker
@@ -219,24 +225,8 @@ class Scheduler:
             return int(row["n"] or 0)
 
     def _active_children(self) -> int:
-        """Count child simulations, not batch jobs.
-
-        A multi-simulation of 8 expressions consumes 8 platform slots.
-        """
-        with connection(self.config) as conn:
-            rows = conn.execute(
-                "SELECT job_type, payload_json FROM jobs "
-                "WHERE job_type IN ('SIMULATE_BATCH','SIMULATE_SINGLE') "
-                "AND status IN ('QUEUED','RUNNING','WAITING_PLATFORM','RETRY')"
-            ).fetchall()
-        total = 0
-        for row in rows:
-            if row["job_type"] == "SIMULATE_SINGLE":
-                total += 1
-            else:
-                payload = loads(row["payload_json"], {}) or {}
-                total += len(payload.get("items") or [])
-        return total
+        """Count child simulations, not queued jobs."""
+        return active_simulation_slots(self.config)
 
     def _pending_evaluations(self) -> int:
         with connection(self.config) as conn:
@@ -397,7 +387,7 @@ class Scheduler:
         # Platform limit: 8 concurrent simulation SLOTS. One multi-simulation
         # request occupies one slot and may contain up to 10 children.
         max_slots = int(self.config.get("simulation.max_concurrency", 8))
-        active_slots = self._in_flight_sim_jobs()
+        active_slots = active_simulation_slots(self.config)
         batch_concurrency = int(self.config.get("simulation.batch_concurrency", 6))
         director_cap = runtime_control.batch_concurrency_cap(self.config)
         if director_cap is not None:
