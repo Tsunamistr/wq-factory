@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import timedelta
 from typing import Any, Iterable
@@ -83,6 +84,35 @@ def active_simulation_slots(config: Config, *, include_super: bool = True) -> in
         else:
             total += 1
     return total
+
+
+_SIM_CLAIM_LOCK = threading.Lock()
+
+
+def claim_simulation_job(
+    config: Config,
+    queue: "JobQueue",
+    job_types: Iterable[str],
+    *,
+    include_waiting: bool = True,
+) -> dict[str, Any] | None:
+    """Claim a simulation job without exceeding the shared platform limit.
+
+    Waiting-platform jobs are already counted in the active slots, so polling
+    them is always allowed. New RUNNING jobs are only claimed when there is a
+    free slot. The lock removes the race where several worker threads all see
+    a free slot and submit at once.
+    """
+    types = list(job_types)
+    with _SIM_CLAIM_LOCK:
+        if include_waiting:
+            job = queue.claim_next_waiting(types)
+            if job is not None:
+                return job
+        max_slots = int(config.get("simulation.max_concurrency", 8))
+        if active_simulation_slots(config) >= max_slots:
+            return None
+        return queue.claim_next(types)
 
 
 class JobQueue:

@@ -24,7 +24,7 @@ from .queue import (
     JOB_SIMULATE_BATCH,
     JOB_SIMULATE_SINGLE,
     JobQueue,
-    active_simulation_slots,
+    claim_simulation_job,
 )
 
 logger = get_logger("jobs.sim_worker")
@@ -369,16 +369,11 @@ class SimWorker:
                 self.config
             ):
                 break
-            job = self.queue.claim_next_waiting(
-                [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+            job = claim_simulation_job(
+                self.config,
+                self.queue,
+                [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH],
             )
-            if job is None:
-                max_slots = int(self.config.get("simulation.max_concurrency", 8))
-                if active_simulation_slots(self.config) >= max_slots:
-                    break
-                job = self.queue.claim_next(
-                    [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
-                )
             if job is None:
                 break
             self.process(job)
@@ -408,17 +403,11 @@ class SimWorker:
                 )
                 time.sleep(max(5, cooldown))
                 continue
-            job = self.queue.claim_next_waiting(
-                [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+            job = claim_simulation_job(
+                self.config,
+                self.queue,
+                [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH],
             )
-            if job is None:
-                max_slots = int(self.config.get("simulation.max_concurrency", 8))
-                if active_simulation_slots(self.config) >= max_slots:
-                    time.sleep(5.0)
-                    continue
-                job = self.queue.claim_next(
-                    [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
-                )
             if job is None:
                 time.sleep(2.0)
                 continue
