@@ -38,9 +38,9 @@ simulation:
     max_trade: "OFF"
   # Platform hard limit: 8 concurrent simulation slots. A multi-simulation
   # request occupies ONE slot and may contain up to 10 child simulations.
-  max_concurrency: 8
-  batch_concurrency: 4
-  worker_threads: 4
+  max_concurrency: 6
+  batch_concurrency: 3
+  worker_threads: 3
   rate_limit_retry_seconds: 180
   platform_429_threshold: 10
   platform_429_cooldown_seconds: 60

@@ -56,26 +56,32 @@ def _new_job_id() -> str:
     return f"JOB-{utc_now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:8]}"
 
 
-def active_simulation_slots(config: Config) -> int:
+def active_simulation_slots(config: Config, *, include_super: bool = True) -> int:
     """Count platform simulation slots currently in use.
 
     A multi-simulation batch occupies one slot per child expression. Only jobs
     already submitted to the platform (RUNNING / WAITING_PLATFORM) count; QUEUED
-    and RETRY jobs have not consumed a platform slot yet.
+    and RETRY jobs have not consumed a platform slot yet. SuperAlpha simulations
+    share the same platform limit and are included by default.
     """
+    types = [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+    if include_super:
+        types.append(JOB_SUPER_SIMULATE)
+    placeholders = ",".join("?" for _ in types)
     with connection(config) as conn:
         rows = conn.execute(
-            "SELECT job_type, payload_json FROM jobs "
-            "WHERE job_type IN (?, ?) AND status IN ('RUNNING','WAITING_PLATFORM')",
-            (JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH),
+            f"SELECT job_type, payload_json FROM jobs "
+            f"WHERE job_type IN ({placeholders}) "
+            f"AND status IN ('RUNNING','WAITING_PLATFORM')",
+            tuple(types),
         ).fetchall()
     total = 0
     for row in rows:
-        if row["job_type"] == JOB_SIMULATE_SINGLE:
+        if row["job_type"] == JOB_SIMULATE_BATCH:
+            payload = loads(row["payload_json"], {}) or {}
+            total += len(payload.get("items") or [])
+        else:
             total += 1
-            continue
-        payload = loads(row["payload_json"], {}) or {}
-        total += len(payload.get("items") or [])
     return total
 
 

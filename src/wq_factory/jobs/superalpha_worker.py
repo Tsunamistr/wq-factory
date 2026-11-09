@@ -17,6 +17,7 @@ from ..jobs.queue import (
     JOB_SUPER_SUBMIT,
     JOB_SUPER_SYNC,
     JobQueue,
+    active_simulation_slots,
 )
 from ..logging import get_logger
 from ..policies import quota_feedback, runtime_control
@@ -238,6 +239,11 @@ class SuperAlphaWorker:
                 quota_feedback.hold_active(self.config)
                 or runtime_control.is_hold(self.config)
                 or not runtime_control.superalpha_enabled(self.config)
+            ):
+                time.sleep(5)
+                continue
+            if active_simulation_slots(self.config) >= int(
+                self.config.get("simulation.max_concurrency", 8)
             ):
                 time.sleep(5)
                 continue
