@@ -465,6 +465,20 @@ def search_library(config: Config, query: str, limit: int = 5, strict: bool = Fa
 # --- persistence and combined search --------------------------------------
 
 
+def _authors_json(value: Any) -> str:
+    """Cap author metadata so a malformed provider row cannot bloat the DB."""
+    if isinstance(value, str):
+        value = [value]
+    authors: list[str] = []
+    for item in value or []:
+        text = str(item or "").strip()[:300]
+        if text and text not in authors:
+            authors.append(text)
+        if len(authors) >= 50:
+            break
+    return json.dumps(authors, ensure_ascii=False)
+
+
 def save_papers(config: Config, papers: list[dict[str, Any]]) -> list[str]:
     saved: list[str] = []
     now = utc_now_iso()
@@ -492,7 +506,7 @@ def save_papers(config: Config, papers: list[dict[str, Any]]) -> list[str]:
                     external_id,
                     paper.get("title") or "",
                     paper.get("abstract") or "",
-                    json.dumps(paper.get("authors") or []),
+                    _authors_json(paper.get("authors")),
                     paper.get("year"),
                     paper.get("url") or "",
                     paper.get("text"),
