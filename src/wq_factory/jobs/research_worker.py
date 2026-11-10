@@ -11,6 +11,7 @@ from ..db.candidates import add_candidates, count_new
 from ..db.leases import acquire_lease, recently_researched, release_lease
 from ..expressions.templates import generate_expressions
 from ..logging import get_logger
+from ..llm.schedule import llm_allowed
 from ..notifications import alert
 from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
@@ -699,6 +700,22 @@ class ResearchWorker:
         llm_interval = int(
             self.config.get("research.llm_brief_interval_seconds", 1800)
         )
+        if not llm_allowed(self.config):
+            release_lease(self.config, self.worker_name, *lease_key)
+            logger.info(
+                "Skipping LLM brief %s: peak pricing window",
+                self.worker_name,
+            )
+            return {
+                "skipped": "llm_peak_pause",
+                "dataset_id": row["dataset_id"],
+                "region": row["region"],
+                "delay": row["delay"],
+                "universe": row["universe"],
+                "added": generator_added,
+                "generator_added": generator_added,
+                "new_buffer": count_new(self.config),
+            }
         if not self._claim_maintenance("llm_brief", llm_interval):
             release_lease(self.config, self.worker_name, *lease_key)
             logger.info(

@@ -21,6 +21,7 @@ from typing import Any, Sequence
 from ..config import Config
 from ..db.candidates import add_candidates, count_new
 from ..logging import get_logger
+from ..llm.schedule import llm_allowed
 from ..policies import quota_feedback, runtime_control
 from ..utils.json import canonical_json
 from ..research.datasets import list_platform_datasets
@@ -341,7 +342,11 @@ def generate_from_idea(
             buffer_remaining if buffer_remaining is not None else effective_limit,
         ),
     )
-    use_llm = not no_llm and bool(config.get("research.idea_template_enabled", True))
+    use_llm = (
+        not no_llm
+        and bool(config.get("research.idea_template_enabled", True))
+        and llm_allowed(config)
+    )
     max_templates = int(config.get("research.idea_template_max", MAX_TEMPLATES))
     bulk = max_new > int(config.get("research.generator_bulk_threshold", 50))
     field_pool = (

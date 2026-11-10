@@ -132,6 +132,17 @@ agents:
   model: deepseek-v4.1-flash
   timeout_seconds: 1200
 
+llm:
+  # DeepSeek peak pricing: weekdays 09:00-12:00 and 14:00-18:00 CST.
+  # Weekends and configured holidays are off-peak.
+  peak_pause: true
+  timezone: Asia/Shanghai
+  peak_windows:
+    - "09:00-12:00"
+    - "14:00-18:00"
+  peak_weekdays: [0, 1, 2, 3, 4]
+  holidays: []
+
 python:
   # Python simulations can hang at progress=0.35 with risk-model
   # neutralizations. Start with a non-risk neutralization on USA.

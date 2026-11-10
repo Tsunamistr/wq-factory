@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from ..logging import get_logger
+from .schedule import LLMSchedule
 
 logger = get_logger("llm.client")
 
@@ -158,6 +159,7 @@ class ChatClient:
         self.timeout = timeout
         self.max_retries = max_retries
         self.reasoning_effort = reasoning_effort
+        self.schedule: LLMSchedule | None = None
         _request_limiter(max_concurrent)
         # Reuse one session id so the gateway can route consistently and keep
         # prompt caching / concurrency accounting stable.
@@ -166,7 +168,7 @@ class ChatClient:
     @classmethod
     def from_config(cls, config) -> "ChatClient":
         data = load_llm_config(config.get("agents.api_key_file", "~/.config/opencode/wq-factory/llm.json"))
-        return cls(
+        client = cls(
             base_url=str(config.get("agents.base_url", data.get("base_url", "https://opencode.ai/inference/go/openai/v1"))),
             api_key=str(data["api_key"]),
             model=str(config.get("agents.model", data.get("model", "deepseek-v4.1-flash"))),
@@ -175,6 +177,8 @@ class ChatClient:
             max_concurrent=int(config.get("agents.max_concurrent_requests", 2)),
             reasoning_effort=str(config.get("agents.reasoning_effort", "max") or ""),
         )
+        client.schedule = LLMSchedule(config)
+        return client
 
     def chat(
         self,
@@ -190,6 +194,9 @@ class ChatClient:
         reasoning_effort: str | None = None,
         priority: int = 0,
     ) -> dict[str, Any]:
+        # DeepSeek peak pricing: skip agent calls during expensive windows.
+        if self.schedule is not None and not self.schedule.allowed():
+            raise LLMError("LLM peak pricing pause; retry in the off-peak window")
         # The base URL is the OpenAI-compatible Go endpoint:
         # https://opencode.ai/inference/go/openai/v1
         url = f"{self.base_url.rstrip('/')}/chat/completions"

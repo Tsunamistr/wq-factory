@@ -181,6 +181,7 @@ def test_director_runs_in_background_and_writes_runtime(config, monkeypatch):
         {"enabled": True, "interval_seconds": 1800, "timeout_seconds": 5}
     )
     config.data.setdefault("agents", {})["enabled"] = True
+    monkeypatch.setattr("wq_factory.scheduler.llm_allowed", lambda cfg: True)
     scheduler = Scheduler(config, dry_run=False)
     monkeypatch.setattr(
         "wq_factory.scheduler.run_director",

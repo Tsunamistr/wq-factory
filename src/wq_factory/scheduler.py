@@ -44,6 +44,7 @@ from .jobs.research_worker import ResearchWorker
 from .jobs.sim_worker import SimWorker
 from .jobs.submit_worker import SubmitWorker
 from .jobs.superalpha_worker import SuperAlphaWorker
+from .llm.schedule import llm_allowed
 from .logging import get_logger
 from .notifications import alert
 from .platform.client import PlatformClient
@@ -265,6 +266,8 @@ class Scheduler:
         if self.dry_run or self.paused() or quota_feedback.hold_active(self.config):
             return None
         if not bool(self.config.get("director.enabled", False)):
+            return None
+        if not llm_allowed(self.config):
             return None
         if not bool(self.config.get("agents.enabled", True)):
             return None

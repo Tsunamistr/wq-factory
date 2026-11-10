@@ -697,6 +697,14 @@ def cmd_health_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_llm_status(args: argparse.Namespace) -> int:
+    from .llm.schedule import status
+
+    config = _config()
+    print(dumps(status(config)))
+    return 0
+
+
 def cmd_director_status(args: argparse.Namespace) -> int:
     from .policies import runtime_control
 
@@ -1811,6 +1819,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_health_check.add_argument("--agent", action="store_true", help="Also run the wq-doctor agent")
     p_health_check.add_argument("--fix", action="store_true", help="Apply safe automatic fixes")
     p_health_check.set_defaults(func=cmd_health_check)
+
+    p_llm = sub.add_parser("llm", help="LLM peak/off-peak pricing schedule")
+    llm_sub = p_llm.add_subparsers(dest="llm_command", required=True)
+    p_llm_status = llm_sub.add_parser("status")
+    p_llm_status.set_defaults(func=cmd_llm_status)
 
     p_director = sub.add_parser("director", help="Strategy Director runtime state")
     director_sub = p_director.add_subparsers(dest="director_command", required=True)

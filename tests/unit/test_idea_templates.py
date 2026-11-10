@@ -158,6 +158,7 @@ def _fake_inputs(config, **kwargs):
 
 def test_generate_from_idea_writes_idea_template(config, monkeypatch):
     monkeypatch.setattr(idea_service, "build_generation_inputs", _fake_inputs)
+    monkeypatch.setattr(idea_service, "llm_allowed", lambda cfg: True)
     monkeypatch.setattr(
         idea_service,
         "template_specs_from_idea",
@@ -219,6 +220,7 @@ def test_generate_from_idea_falls_back_without_llm(config, monkeypatch):
 
 
 def test_bulk_idea_generation_prunes_to_target(config, monkeypatch):
+    monkeypatch.setattr(idea_service, "llm_allowed", lambda cfg: True)
     fields = [
         {"id": f"f{index}", "score": 1.0 - index * 0.01, "type": "MATRIX"}
         for index in range(40)
