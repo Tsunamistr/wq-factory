@@ -115,6 +115,31 @@ def simulation_cooldown(config: Config) -> dict[str, Any] | None:
     return payload
 
 
+def set_simulation_cooldown(config: Config, seconds: float, reason: str = "") -> None:
+    """Block new/retry submissions for ``seconds`` (429 backoff or manual)."""
+    path = config.data_dir / "SIM_COOLDOWN"
+    until = (utc_now() + timedelta(seconds=max(1.0, float(seconds)))).isoformat(
+        timespec="seconds"
+    )
+    payload = {"until": until, "reason": reason[:200]}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dumps(payload), encoding="utf-8")
+    except OSError:
+        logger.debug("Could not write simulation cooldown", exc_info=True)
+
+
+def job_child_count(job: dict[str, Any]) -> int:
+    """Number of platform child simulations a job will occupy.
+
+    A single simulation is one child; a multi-simulation is one child per item.
+    """
+    if job.get("job_type") != JOB_SIMULATE_BATCH:
+        return 1
+    payload = loads(job.get("payload_json"), {}) or {}
+    return max(1, len(payload.get("items") or []))
+
+
 def claim_simulation_job(
     config: Config,
     queue: "JobQueue",
@@ -125,9 +150,10 @@ def claim_simulation_job(
     """Claim a simulation job without exceeding the shared platform limit.
 
     Waiting-platform jobs are already counted in the active slots, so polling
-    them is always allowed. New RUNNING jobs are only claimed when there is a
-    free slot. The lock removes the race where several worker threads all see
-    a free slot and submit at once.
+    them is always allowed. New RUNNING jobs are only claimed when the whole
+    job fits: a 10-child batch must not be started with two free slots. The
+    lock removes the race where several worker threads all see a free slot and
+    submit at once.
     """
     types = list(job_types)
     with _SIM_CLAIM_LOCK:
@@ -138,9 +164,24 @@ def claim_simulation_job(
         if simulation_cooldown(config) is not None:
             return None
         max_slots = int(config.get("simulation.max_concurrency", 8))
-        if active_simulation_slots(config) >= max_slots:
+        active = active_simulation_slots(config)
+        if active >= max_slots:
             return None
-        return queue.claim_next(types)
+        job = queue.claim_next(types)
+        if job is None:
+            return None
+        needed = job_child_count(job)
+        if active + needed > max_slots:
+            # One legacy batch larger than the whole budget (created when
+            # batch_size was 10) can still be drained when nothing else runs;
+            # otherwise put it back untouched. The attempt counter must not be
+            # burned by a claim that never reached the platform.
+            if not (
+                active == 0 and needed > max_slots and job.get("platform_location")
+            ):
+                queue.release(job["id"])
+                return None
+        return job
 
 
 class JobQueue:
@@ -367,6 +408,125 @@ class JobQueue:
                 (STATUS_CANCELLED, utc_now_iso(), job_id, STATUS_QUEUED, STATUS_RETRY, STATUS_WAITING),
             )
             self._event(conn, job_id, "job.cancelled")
+
+    def release(self, job_id: str) -> None:
+        """Return a claimed-but-not-submitted job to the queue.
+
+        Used when the platform does not have enough free child slots for the
+        whole job. The claim never reached the platform, so it must not consume
+        an attempt.
+        """
+        with transaction(self.config) as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, attempt = MAX(attempt - 1, 0),
+                    started_at = NULL, next_poll_at = NULL
+                WHERE id = ? AND status = ?
+                """,
+                (STATUS_QUEUED, job_id, STATUS_RUNNING),
+            )
+            self._event(conn, job_id, "job.released")
+
+    def defer(
+        self,
+        job_id: str,
+        error: str,
+        delay_seconds: float,
+        *,
+        keep_waiting: bool = False,
+    ) -> None:
+        """Retry a job after a delay without spending one of its attempts.
+
+        Platform 429 / concurrency-limit responses are not the job's fault and
+        a burst would otherwise exhaust ``max_attempts`` within a minute. A job
+        that already owns a platform simulation stays in WAITING_PLATFORM so it
+        keeps being polled and counted against the slot budget.
+        """
+        next_poll = (utc_now() + timedelta(seconds=max(0.0, delay_seconds))).isoformat(
+            timespec="seconds"
+        )
+        status = STATUS_WAITING if keep_waiting else STATUS_RETRY
+        with transaction(self.config) as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, error_message = ?, next_poll_at = ?,
+                    attempt = MAX(attempt - 1, 0), finished_at = NULL
+                WHERE id = ?
+                """,
+                (status, error[:2000], next_poll, job_id),
+            )
+            self._event(conn, job_id, "job.deferred", {"error": error[:500], "delay": delay_seconds})
+
+    def set_platform_location(self, job_id: str, location: str) -> None:
+        with transaction(self.config) as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET platform_location = ?, platform_job_id = ?, started_at = ?
+                WHERE id = ?
+                """,
+                (
+                    location,
+                    location.rstrip("/").split("/")[-1],
+                    utc_now_iso(),
+                    job_id,
+                ),
+            )
+            self._event(conn, job_id, "job.location_set", {"location": location})
+
+    def clear_platform_location(self, job_id: str) -> None:
+        with transaction(self.config) as conn:
+            conn.execute(
+                "UPDATE jobs SET platform_location = NULL, platform_job_id = NULL WHERE id = ?",
+                (job_id,),
+            )
+            self._event(conn, job_id, "job.location_cleared")
+
+    def split_oversized_batches(self, max_children: int) -> int:
+        """Split legacy multi-simulations into chunks that fit the slot budget.
+
+        Older versions queued batches of up to 10 children. With the platform
+        counting children, such a job can never be claimed safely. Only jobs
+        that have never been submitted are split; a job that already has a
+        platform location is left alone so its running simulation is not lost.
+        """
+        max_children = max(1, int(max_children))
+        with connection(self.config) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, priority, max_attempts, payload_json FROM jobs
+                WHERE job_type = ? AND status IN (?, ?)
+                  AND platform_location IS NULL
+                """,
+                (JOB_SIMULATE_BATCH, STATUS_QUEUED, STATUS_RETRY),
+            ).fetchall()
+        split = 0
+        for row in rows:
+            payload = loads(row["payload_json"], {}) or {}
+            items = payload.get("items") or []
+            if len(items) <= max_children:
+                continue
+            settings = payload.get("settings") or {}
+            for index in range(0, len(items), max_children):
+                chunk = items[index : index + max_children]
+                self.enqueue(
+                    JOB_SIMULATE_BATCH,
+                    {"items": chunk, "settings": settings},
+                    priority=int(row["priority"] or 100),
+                    idempotency_key=f"sim-batch-split:{row['id']}:{index // max_children}",
+                    max_attempts=int(row["max_attempts"] or 5),
+                )
+            self.cancel(row["id"])
+            split += 1
+            logger.info(
+                "Split oversized batch %s (%s children) into chunks of %s",
+                row["id"],
+                len(items),
+                max_children,
+            )
+        return split
 
     def recover_stale(self, stale_after_seconds: float = 300.0) -> int:
         """Reset RUNNING jobs that have not been updated for a while.

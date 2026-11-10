@@ -189,7 +189,9 @@ def _hour_buckets(hours: int) -> list[datetime]:
     return [end - timedelta(hours=offset) for offset in range(hours - 1, -1, -1)]
 
 
-def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
+def timeseries(
+    conn: sqlite3.Connection, hours: int = 24, platform_429_path: Path | None = None
+) -> dict[str, Any]:
     buckets = _hour_buckets(hours)
     index = {bucket: i for i, bucket in enumerate(buckets)}
     series = [
@@ -215,7 +217,8 @@ def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
     ]
     since = _since_utc(hours)
     rows = conn.execute(
-        "SELECT job_type, status, created_at, payload_json FROM jobs WHERE created_at >= ?",
+        "SELECT job_type, status, created_at, finished_at, payload_json FROM jobs "
+        "WHERE COALESCE(finished_at, created_at) >= ?",
         (since,),
     ).fetchall()
     totals = {
@@ -233,7 +236,11 @@ def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
         "alphas_rejected": 0,
     }
     for row in rows:
-        created = parse_iso(row["created_at"])
+        status = str(row["status"])
+        # Throughput is about completions: a 5-hour simulation belongs to the
+        # hour it finished, not the hour it was queued.
+        stamp = row["finished_at"] if status in ("SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED") else row["created_at"]
+        created = parse_iso(stamp)
         if created is None:
             continue
         local = created.astimezone(DEFAULT_TZ).replace(minute=0, second=0, microsecond=0)
@@ -242,7 +249,6 @@ def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
             continue
         item = series[idx]
         job_type = str(row["job_type"])
-        status = str(row["status"])
         if job_type in SIM_TYPES:
             if status == "SUCCEEDED":
                 item["sim_ok"] += 1
@@ -322,11 +328,17 @@ def timeseries(conn: sqlite3.Connection, hours: int = 24) -> dict[str, Any]:
     peak = max(
         [item["sim_ok"] + item["sim_fail"] for item in series] or [0]
     )
+    platform_429_1h = 0
+    if platform_429_path is not None:
+        from wq_factory.platform.client import recent_platform_429
+
+        platform_429_1h = recent_platform_429(3600.0, platform_429_path)
     return {
         "hours": series,
         "totals": totals,
         "avg_batch_size": round(avg_batch_size, 1),
         "peak": peak,
+        "platform_429_1h": platform_429_1h,
     }
 
 

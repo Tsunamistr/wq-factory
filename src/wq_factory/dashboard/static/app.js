@@ -310,7 +310,8 @@
        <span><i class="r"></i>SIM FAIL</span>
        <span><i class="a"></i>CHECKS</span>
        <span><i class="d"></i>TOTAL ${fmt(totals.checks)} CHECKS / 24H</span>
-       <span>SUPER ${fmt(totals.super_ok)} OK / ${fmt(totals.super_fail)} FAIL</span>`
+       <span>SUPER ${fmt(totals.super_ok)} OK / ${fmt(totals.super_fail)} FAIL</span>
+       <span>PLATFORM 429 · ${fmt(ts.platform_429_1h)} / 1H</span>`
     );
   }
 

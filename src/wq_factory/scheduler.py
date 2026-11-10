@@ -389,20 +389,19 @@ class Scheduler:
         if remaining_batches is not None and remaining_batches <= 0:
             return 0
 
-        # Platform limit: 8 concurrent simulation SLOTS. One multi-simulation
-        # request occupies one slot and may contain up to 10 children.
+        # Platform limit: 8 concurrent simulation CHILDREN. A multi-simulation
+        # occupies one slot per child, so the planner must only enqueue a batch
+        # when the whole batch fits in the free slots.
         max_slots = int(self.config.get("simulation.max_concurrency", 8))
         active_slots = active_simulation_slots(self.config)
         batch_concurrency = int(self.config.get("simulation.batch_concurrency", 6))
         director_cap = runtime_control.batch_concurrency_cap(self.config)
         if director_cap is not None:
             batch_concurrency = max(1, min(batch_concurrency, director_cap))
-        slots = min(max_slots - active_slots, batch_concurrency)
-        if slots <= 0:
+        free_slots = max(0, max_slots - active_slots)
+        if free_slots <= 0:
             logger.info("Platform slots full: %s/%s active", active_slots, max_slots)
             return 0
-        if remaining_batches is not None:
-            slots = min(slots, remaining_batches)
 
         max_pending = int(self.config.get("simulation.max_pending_evaluations", 80))
         pending = self._pending_evaluations()
@@ -413,8 +412,20 @@ class Scheduler:
         batch_size = min(
             int(self.config.get("simulation.batch_size", 10)),
             pending_capacity,
+            free_slots,
         )
         if batch_size <= 0:
+            return 0
+        slots = min(free_slots // batch_size, batch_concurrency)
+        if remaining_batches is not None:
+            slots = min(slots, remaining_batches)
+        if slots <= 0:
+            logger.info(
+                "Not enough free slots for a %s-child batch: %s/%s active",
+                batch_size,
+                active_slots,
+                max_slots,
+            )
             return 0
         enqueued = 0
 
@@ -990,6 +1001,11 @@ class Scheduler:
 
         # Single-instance daemon: any RUNNING row belongs to a dead process.
         self.queue.recover_stale(stale_after_seconds=0.0)
+        split = self.queue.split_oversized_batches(
+            int(self.config.get("simulation.batch_size", 2))
+        )
+        if split:
+            logger.info("Split %s oversized queued batches to fit slot budget", split)
         removed = cleanup_agent_states(self.config)
         if removed:
             logger.info("Removed %s orphan agent heartbeat files", removed)

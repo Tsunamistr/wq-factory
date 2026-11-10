@@ -25,6 +25,7 @@ from .queue import (
     JOB_SIMULATE_SINGLE,
     JobQueue,
     claim_simulation_job,
+    set_simulation_cooldown,
 )
 
 logger = get_logger("jobs.sim_worker")
@@ -138,7 +139,9 @@ class SimWorker:
         return True
 
     def _timed_out(self, job: dict[str, Any]) -> bool:
-        created = parse_iso(job.get("created_at"))
+        # started_at is refreshed when the simulation is submitted, so the cap
+        # measures the age of this platform simulation, not of the queue row.
+        created = parse_iso(job.get("started_at") or job.get("created_at"))
         if created is None:
             return False
         return (utc_now() - created).total_seconds() > self.poll_max_seconds
@@ -147,8 +150,18 @@ class SimWorker:
 
     def process(self, job: dict[str, Any]) -> None:
         try:
-            if job.get("_resumed") and job.get("platform_location"):
-                self._resume(job)
+            location = job.get("platform_location")
+            if location:
+                # A retry of a job that already reached the platform must keep
+                # polling the existing simulation. Re-submitting creates a
+                # duplicate that holds slots for hours and is never recorded.
+                if self._timed_out(job):
+                    self._cancel_platform_job(job)
+                    raise TimeoutError(
+                        f"Simulation job {job['id']} exceeded poll timeout "
+                        f"({self.poll_max_seconds}s); canceled platform simulation"
+                    )
+                self._poll_and_finalize(job, location)
             else:
                 self._start(job)
         except PlatformError as exc:
@@ -178,34 +191,89 @@ class SimWorker:
             or "CONCURRENT_SIMULATION_LIMIT_EXCEEDED" in text
             or "RATE_LIMIT" in text
         )
-        transient = rate_limited or (
+        if rate_limited:
+            # A 429 is a platform-capacity signal, not a bad expression. Block
+            # new submissions for a while and defer the job without spending
+            # one of its attempts.
+            cooldown = int(
+                self.config.get("simulation.platform_429_cooldown_seconds", 300)
+            )
+            set_simulation_cooldown(
+                self.config, cooldown, reason="platform 429 / concurrent limit"
+            )
+            delay = int(self.config.get("simulation.rate_limit_retry_seconds", 600))
+            self.queue.defer(
+                job["id"],
+                str(exc),
+                delay,
+                keep_waiting=bool(job.get("platform_location")),
+            )
+            logger.warning(
+                "Job %s rate limited; deferred %ss, platform cooldown %ss",
+                job["id"],
+                delay,
+                cooldown,
+            )
+            return
+        transient = (
             "TIMEOUT" in text
             or "TIMED OUT" in text
             or "CONNECTION" in text
             or "HTTP 5" in text
         )
         if transient:
-            status = self.queue.mark_failed(
-                job["id"],
-                str(exc),
-                retry=True,
-                retry_delay_seconds=int(
-                    self.config.get("simulation.rate_limit_retry_seconds", 180)
-                ),
-            )
-            if status == "DEAD_LETTER":
-                self._requeue_exhausted(job, str(exc))
-            logger.warning(
-                "Job %s transient failure; retrying later instead of fallback",
-                job["id"],
-            )
+            if "TIMEOUT" in text or "TIMED OUT" in text:
+                # The platform simulation (if any) was already canceled, so a
+                # retry submits a fresh one instead of leaking a slot.
+                status = self.queue.mark_failed(
+                    job["id"],
+                    str(exc),
+                    retry=True,
+                    retry_delay_seconds=int(
+                        self.config.get("simulation.rate_limit_retry_seconds", 600)
+                    ),
+                )
+                if status == "DEAD_LETTER":
+                    self._requeue_exhausted(job, str(exc))
+                logger.warning(
+                    "Job %s timed out; will retry with a new simulation", job["id"]
+                )
+            else:
+                self.queue.defer(
+                    job["id"],
+                    str(exc),
+                    int(self.config.get("simulation.transient_retry_seconds", 120)),
+                    keep_waiting=bool(job.get("platform_location")),
+                )
+                logger.warning("Job %s transient failure; deferred", job["id"])
             return
+        # Deterministic failure: never retry the same platform simulation.
+        self._cancel_platform_job(job)
         if job["job_type"] == JOB_SIMULATE_BATCH and self.config.get(
             "simulation.fallback_to_single", True
         ):
             self._fallback_batch(job, str(exc))
         else:
-            self.queue.mark_failed(job["id"], str(exc), retry=True)
+            self.queue.mark_failed(
+                job["id"],
+                str(exc),
+                retry=True,
+                retry_delay_seconds=int(
+                    self.config.get("simulation.rate_limit_retry_seconds", 600)
+                ),
+            )
+
+    def _cancel_platform_job(self, job: dict[str, Any]) -> None:
+        """Best-effort cancel plus detach so a retry does not leak a slot."""
+        location = job.get("platform_location")
+        if not location:
+            return
+        canceled = self.client().cancel_simulation(location)
+        if not canceled:
+            logger.warning("Cancel failed for %s; detaching anyway", location)
+        self.queue.clear_platform_location(job["id"])
+        job["platform_location"] = None
+        job["platform_job_id"] = None
 
     def _requeue_exhausted(self, job: dict[str, Any], reason: str) -> None:
         alpha_ids = self._payload_alpha_ids(job)
@@ -247,6 +315,7 @@ class SimWorker:
             )
             mark_by_alpha(self.config, alpha_id, "REJECTED")
         self.queue.mark_failed(job["id"], error, retry=False)
+        self.queue.clear_platform_location(job["id"])
         logger.warning("Job %s rejected by platform; not retrying", job["id"])
 
     def _start(self, job: dict[str, Any]) -> None:
@@ -286,11 +355,7 @@ class SimWorker:
     def _set_location(self, job: dict[str, Any], location: str) -> None:
         job["platform_location"] = location
         job["platform_job_id"] = location.rstrip("/").split("/")[-1]
-
-    def _resume(self, job: dict[str, Any]) -> None:
-        if self._timed_out(job):
-            raise TimeoutError(f"Simulation job {job['id']} exceeded poll timeout")
-        self._poll_and_finalize(job, job["platform_location"])
+        self.queue.set_platform_location(job["id"], location)
 
     def _poll_and_finalize(self, job: dict[str, Any], location: str) -> None:
         response = self.client().get_simulation(location)

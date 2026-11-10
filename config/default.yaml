@@ -36,20 +36,30 @@ simulation:
     visualization: false
     test_period: P0Y0M
     max_trade: "OFF"
-  # Platform hard limit: 8 concurrent simulation slots. A multi-simulation
-  # request occupies ONE slot and may contain up to 10 child simulations.
-  max_concurrency: 7
+  # The platform counts every CHILD simulation against its 8-slot cap, and a
+  # risk-model neutralization (SLOW_AND_FAST / CROWDING / STATISTICAL ...) can
+  # legitimately run for hours. Keep a two-slot margin so a batch of
+  # batch_size children can always be submitted without overshooting.
+  max_concurrency: 6
   batch_concurrency: 2
   worker_threads: 2
-  rate_limit_retry_seconds: 180
-  platform_429_threshold: 10
-  platform_429_cooldown_seconds: 60
-  batch_size: 3
+  # A 429 means the platform is saturated; back off hard instead of burning
+  # the job's attempt budget in one burst.
+  rate_limit_retry_seconds: 600
+  transient_retry_seconds: 120
+  platform_429_threshold: 5
+  platform_429_cooldown_seconds: 300
+  batch_size: 2
   batch_min_children: 2
   batch_max_wait_seconds: 180
   priority_slots: 1
-  fallback_to_single: true
-  poll_max_seconds: 7200
+  # Do not amplify a failed batch into N single jobs: that is what turns one
+  # 429 into a concurrency storm.
+  fallback_to_single: false
+  # Risk-model multi-simulations routinely take 4-6 hours when the platform
+  # is degraded. Timing them out at 2h abandoned finished work and leaked
+  # platform slots on every retry.
+  poll_max_seconds: 28800
   poll_default_seconds: 10
   min_poll_seconds: 10
   # Python simulations can sit at progress=0.35 for 7-8 minutes with

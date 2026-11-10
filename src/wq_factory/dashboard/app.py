@@ -167,7 +167,10 @@ def build_summary(config: Config, cache: TTLCache) -> dict[str, Any]:
 def build_timeseries(config: Config, cache: TTLCache) -> dict[str, Any]:
     def factory() -> dict[str, Any]:
         with queries.connect_ro(config.db_path) as conn:
-            return queries.timeseries(conn)
+            return queries.timeseries(
+                conn,
+                platform_429_path=config.data_dir / "platform_429.json",
+            )
 
     return cache.get("timeseries", 15.0, factory)
 
