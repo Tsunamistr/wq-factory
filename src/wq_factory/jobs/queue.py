@@ -58,26 +58,33 @@ def _new_job_id() -> str:
 
 
 def active_simulation_slots(config: Config, *, include_super: bool = True) -> int:
-    """Count platform simulation slots currently in use.
+    """Count concurrent child simulations currently occupying platform slots.
 
-    The platform limit is concurrent *requests/slots*: a multi-simulation batch
-    occupies one slot even when it contains up to 10 child expressions. Only
-    jobs already submitted (RUNNING / WAITING_PLATFORM) count; QUEUED and RETRY
-    jobs have not consumed a platform slot yet. SuperAlpha simulations share the
-    same platform limit and are included by default.
+    Empirically the platform's ``CONCURRENT_SIMULATION_LIMIT_EXCEEDED`` counts
+    child simulations, so a multi-simulation batch consumes one slot per item.
+    Only jobs already submitted (RUNNING / WAITING_PLATFORM) count; QUEUED and
+    RETRY jobs have not consumed a platform slot yet. SuperAlpha simulations
+    share the same limit and are included by default.
     """
     types = [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
     if include_super:
         types.append(JOB_SUPER_SIMULATE)
     placeholders = ",".join("?" for _ in types)
     with connection(config) as conn:
-        row = conn.execute(
-            f"SELECT COUNT(*) AS n FROM jobs "
+        rows = conn.execute(
+            f"SELECT job_type, payload_json FROM jobs "
             f"WHERE job_type IN ({placeholders}) "
             f"AND status IN ('RUNNING','WAITING_PLATFORM')",
             tuple(types),
-        ).fetchone()
-    return int(row["n"] or 0)
+        ).fetchall()
+    total = 0
+    for row in rows:
+        if row["job_type"] == JOB_SIMULATE_BATCH:
+            payload = loads(row["payload_json"], {}) or {}
+            total += len(payload.get("items") or [])
+        else:
+            total += 1
+    return total
 
 
 _SIM_CLAIM_LOCK = threading.Lock()
