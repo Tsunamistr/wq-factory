@@ -62,6 +62,7 @@ class ResearchWorker:
             0,
             "",
             ttl_seconds=ttl_seconds,
+            refresh_existing=False,
         )
 
     def paused(self) -> bool:
@@ -694,6 +695,27 @@ class ResearchWorker:
                     )
             except Exception:  # noqa: BLE001
                 logger.exception("Generator pool fill failed")
+
+        llm_interval = int(
+            self.config.get("research.llm_brief_interval_seconds", 1800)
+        )
+        if not self._claim_maintenance("llm_brief", llm_interval):
+            release_lease(self.config, self.worker_name, *lease_key)
+            logger.info(
+                "Skipping LLM brief %s: interval %ss not elapsed",
+                self.worker_name,
+                llm_interval,
+            )
+            return {
+                "skipped": "llm_brief_interval",
+                "dataset_id": row["dataset_id"],
+                "region": row["region"],
+                "delay": row["delay"],
+                "universe": row["universe"],
+                "added": generator_added,
+                "generator_added": generator_added,
+                "new_buffer": count_new(self.config),
+            }
 
         try:
             result = run_brief(

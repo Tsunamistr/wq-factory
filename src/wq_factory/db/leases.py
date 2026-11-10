@@ -48,6 +48,8 @@ def acquire_lease(
     delay: int | None,
     universe: str | None,
     ttl_seconds: int = 1800,
+    *,
+    refresh_existing: bool = True,
 ) -> bool:
     dataset_id, region, delay, universe = _key(dataset_id, region, delay, universe)
     now = utc_now()
@@ -63,7 +65,7 @@ def acquire_lease(
             (dataset_id, region, delay, universe),
         ).fetchone()
         if existing:
-            if str(existing["worker"]) != worker:
+            if not refresh_existing or str(existing["worker"]) != worker:
                 return False
             conn.execute(
                 "UPDATE research_leases SET created_at = ?, expires_at = ? WHERE id = ?",

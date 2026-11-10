@@ -222,9 +222,12 @@ research:
   theme_dataset_boost: 0.5
   brief_neutralization: SLOW_AND_FAST
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
-  producer_interval_seconds: 120
+  producer_interval_seconds: 300
   candidate_low_watermark: 20
   candidate_high_watermark: 300
+  # Minimum gap between full scout/hypothesis/engineer LLM briefs. The
+  # deterministic generator pool keeps candidates flowing in between.
+  llm_brief_interval_seconds: 1800
   candidate_requeue_minutes: 60
   gating_min_best_sharpe: 1.0
   gating_min_best_fitness: 0.8
@@ -305,5 +308,5 @@ quota:
 director:
   # Strategy Director coordinates throttle before the hard quota hold.
   enabled: true
-  interval_seconds: 1800
+  interval_seconds: 3600
   timeout_seconds: 120
