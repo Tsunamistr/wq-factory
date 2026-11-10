@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS expression_candidates (
   hypothesis        TEXT,
   priority          INTEGER DEFAULT 100,
   status            TEXT NOT NULL,             -- NEW/QUEUED/SIMULATED/REJECTED
+  retry_count       INTEGER DEFAULT 0,
   alpha_id          TEXT,
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL

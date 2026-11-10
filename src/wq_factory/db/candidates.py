@@ -227,6 +227,66 @@ def mark_by_alpha(config: Config, alpha_id: str, status: str) -> None:
         )
 
 
+def requeue_by_alpha(
+    config: Config,
+    alpha_ids: list[str],
+    *,
+    reason: str,
+    max_retries: int = 2,
+    priority_penalty: int = 20,
+) -> dict[str, int]:
+    """Put transiently failed expressions back into the NEW pool.
+
+    Deterministic validation failures should stay rejected; this helper is for
+    rate-limit/timeout/platform failures. Each expression is retried at most
+    ``max_retries`` times, then marked DEAD so it cannot loop forever. The old
+    alpha is detached from the candidate; the next simulation creates a new
+    alpha from the same expression/settings.
+    """
+    if not alpha_ids:
+        return {"requeued": 0, "dead": 0, "missing": 0}
+    placeholders = ",".join("?" for _ in alpha_ids)
+    now = utc_now_iso()
+    requeued = 0
+    dead = 0
+    missing = 0
+    with transaction(config) as conn:
+        rows = conn.execute(
+            f"SELECT id, retry_count, priority, hypothesis FROM expression_candidates "
+            f"WHERE alpha_id IN ({placeholders})",
+            tuple(alpha_ids),
+        ).fetchall()
+        found = {row["id"] for row in rows}
+        for row in rows:
+            retry_count = int(row["retry_count"] or 0)
+            note = f"requeued after transient simulation failure: {reason}"[:500]
+            hypothesis = str(row["hypothesis"] or "")
+            if note not in hypothesis:
+                hypothesis = f"{hypothesis} | {note}" if hypothesis else note
+            if retry_count >= max_retries:
+                conn.execute(
+                    "UPDATE expression_candidates SET status = 'DEAD', alpha_id = NULL, "
+                    "hypothesis = ?, updated_at = ? WHERE id = ?",
+                    (hypothesis, now, row["id"]),
+                )
+                dead += 1
+                continue
+            conn.execute(
+                "UPDATE expression_candidates SET status = 'NEW', alpha_id = NULL, "
+                "retry_count = ?, priority = ?, hypothesis = ?, updated_at = ? WHERE id = ?",
+                (
+                    retry_count + 1,
+                    int(row["priority"] or 100) + max(0, priority_penalty),
+                    hypothesis,
+                    now,
+                    row["id"],
+                ),
+            )
+            requeued += 1
+    missing = max(0, len(set(alpha_ids)) - len(found))
+    return {"requeued": requeued, "dead": dead, "missing": missing}
+
+
 def link_candidate_alpha(config: Config, candidate_id: str, alpha_id: str) -> None:
     with transaction(config) as conn:
         conn.execute(

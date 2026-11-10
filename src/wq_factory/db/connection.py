@@ -67,6 +67,10 @@ def _apply_light_migrations(conn: sqlite3.Connection) -> None:
     }
     if "dataset_ids" not in candidate_columns:
         conn.execute("ALTER TABLE expression_candidates ADD COLUMN dataset_ids TEXT")
+    if "retry_count" not in candidate_columns:
+        conn.execute(
+            "ALTER TABLE expression_candidates ADD COLUMN retry_count INTEGER DEFAULT 0"
+        )
 
     super_columns = {row["name"] for row in conn.execute("PRAGMA table_info(superalphas)").fetchall()}
     if super_columns and "submitted_at" not in super_columns:

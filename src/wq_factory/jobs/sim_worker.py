@@ -10,7 +10,7 @@ from typing import Any
 
 from ..config import Config
 from ..db.alphas import mark_simulated, set_alpha_status
-from ..db.candidates import mark_by_alpha
+from ..db.candidates import mark_by_alpha, requeue_by_alpha
 from ..db.quota import save_quota
 from ..expressions.hash import expression_hash, simulation_idempotency_key
 from ..expressions.lint import ensure_valid
@@ -157,6 +157,16 @@ class SimWorker:
             logger.exception("Unexpected error processing job %s", job["id"])
             self._handle_failure(job, exc)
 
+    def _payload_alpha_ids(self, job: dict[str, Any]) -> list[str]:
+        payload = self._job_payload(job)
+        ids: list[str] = []
+        if payload.get("alpha_id"):
+            ids.append(str(payload["alpha_id"]))
+        for item in payload.get("items") or []:
+            if item.get("alpha_id"):
+                ids.append(str(item["alpha_id"]))
+        return list(dict.fromkeys(ids))
+
     def _handle_failure(self, job: dict[str, Any], exc: Exception) -> None:
         logger.error("Job %s failed: %s", job["id"], exc)
         if isinstance(exc, SimulationRejected):
@@ -172,7 +182,7 @@ class SimWorker:
             # Do not explode one failed batch into N single jobs while the
             # platform is already at its concurrent-simulation limit. Retry the
             # job after a longer cooldown instead.
-            self.queue.mark_failed(
+            status = self.queue.mark_failed(
                 job["id"],
                 str(exc),
                 retry=True,
@@ -180,6 +190,35 @@ class SimWorker:
                     self.config.get("simulation.rate_limit_retry_seconds", 180)
                 ),
             )
+            if status == "DEAD_LETTER":
+                alpha_ids = self._payload_alpha_ids(job)
+                outcome = requeue_by_alpha(
+                    self.config,
+                    alpha_ids,
+                    reason="platform rate limit / concurrent simulation limit",
+                    max_retries=int(
+                        self.config.get("research.simulation_requeue_max", 2)
+                    ),
+                    priority_penalty=int(
+                        self.config.get(
+                            "research.simulation_requeue_priority_penalty", 20
+                        )
+                    ),
+                )
+                for alpha_id in alpha_ids:
+                    set_alpha_status(
+                        self.config,
+                        alpha_id,
+                        "REJECTED",
+                        decision="requeue",
+                        decision_reason="transient simulation failure; expression requeued",
+                    )
+                logger.info(
+                    "Job %s exhausted retries; candidate requeue=%s dead=%s",
+                    job["id"],
+                    outcome.get("requeued"),
+                    outcome.get("dead"),
+                )
             logger.warning(
                 "Job %s rate-limited; retrying later instead of fallback",
                 job["id"],

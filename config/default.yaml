@@ -228,6 +228,10 @@ research:
   # Minimum gap between full scout/hypothesis/engineer LLM briefs. The
   # deterministic generator pool keeps candidates flowing in between.
   llm_brief_interval_seconds: 1800
+  # Transient simulation failures are put back into the NEW pool instead of
+  # being retried as a special job that competes with fresh factors.
+  simulation_requeue_max: 2
+  simulation_requeue_priority_penalty: 20
   candidate_requeue_minutes: 60
   gating_min_best_sharpe: 1.0
   gating_min_best_fitness: 0.8
