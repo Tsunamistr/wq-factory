@@ -38,6 +38,7 @@ from .jobs.queue import (
     JOB_SUBMIT,
     JobQueue,
     active_simulation_slots,
+    simulation_cooldown,
 )
 from .jobs.service import submit_batch
 from .jobs.research_worker import ResearchWorker
@@ -375,6 +376,7 @@ class Scheduler:
             or self.paused()
             or quota_feedback.hold_active(self.config)
             or runtime_control.is_hold(self.config)
+            or simulation_cooldown(self.config) is not None
         ):
             return 0
         direction = self.ensure_direction()

@@ -11,7 +11,7 @@ from ..config import Config
 from ..db.connection import connection, row_to_dict, transaction
 from ..logging import get_logger
 from ..utils.json import dumps, loads
-from ..utils.time import utc_now, utc_now_iso
+from ..utils.time import parse_iso, utc_now, utc_now_iso
 
 logger = get_logger("jobs.queue")
 
@@ -90,6 +90,31 @@ def active_simulation_slots(config: Config, *, include_super: bool = True) -> in
 _SIM_CLAIM_LOCK = threading.Lock()
 
 
+def simulation_cooldown(config: Config) -> dict[str, Any] | None:
+    """Return an active manual simulation cooldown, if any.
+
+    ``data/SIM_COOLDOWN`` is a small JSON file::
+
+        {"until": "2026-11-10T07:30:00+00:00", "reason": "platform 429"}
+
+    Expired files are removed automatically. Waiting-platform jobs are still
+    polled; only new/retry submissions are blocked.
+    """
+    path = config.data_dir / "SIM_COOLDOWN"
+    try:
+        payload = loads(path.read_text(encoding="utf-8"), {}) or {}
+    except OSError:
+        return None
+    until = parse_iso(str(payload.get("until") or ""))
+    if until is None or until <= utc_now():
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return payload
+
+
 def claim_simulation_job(
     config: Config,
     queue: "JobQueue",
@@ -110,6 +135,8 @@ def claim_simulation_job(
             job = queue.claim_next_waiting(types)
             if job is not None:
                 return job
+        if simulation_cooldown(config) is not None:
+            return None
         max_slots = int(config.get("simulation.max_concurrency", 8))
         if active_simulation_slots(config) >= max_slots:
             return None
