@@ -389,9 +389,9 @@ class Scheduler:
         if remaining_batches is not None and remaining_batches <= 0:
             return 0
 
-        # Platform limit: 8 concurrent simulation CHILDREN. A multi-simulation
-        # occupies one slot per child, so the planner must only enqueue a batch
-        # when the whole batch fits in the free slots.
+        # Platform limit: 8 concurrent simulation REQUESTS (a multi-simulation
+        # with up to 8-10 children is ONE request). Empirically this account
+        # accepts 6 requests; keep a margin. Slots are requests, not children.
         max_slots = int(self.config.get("simulation.max_concurrency", 8))
         active_slots = active_simulation_slots(self.config)
         batch_concurrency = int(self.config.get("simulation.batch_concurrency", 6))
@@ -412,26 +412,20 @@ class Scheduler:
         batch_size = min(
             int(self.config.get("simulation.batch_size", 10)),
             pending_capacity,
-            free_slots,
         )
         if batch_size <= 0:
             return 0
-        slots = min(free_slots // batch_size, batch_concurrency)
+        slots = min(free_slots, batch_concurrency)
         if remaining_batches is not None:
             slots = min(slots, remaining_batches)
         if slots <= 0:
-            logger.info(
-                "Not enough free slots for a %s-child batch: %s/%s active",
-                batch_size,
-                active_slots,
-                max_slots,
-            )
             return 0
         enqueued = 0
 
         # Prefer the research candidate buffer so simulations never starve.
         # Submit at most one batch per tick; the next batch waits until
         # platform children finish.
+        self.queue.combine_small_batches(batch_size)
         candidate_batches = claim_batches(self.config, batch_size=batch_size, max_batches=slots)
         specs = self.operator_specs()
         for batch in candidate_batches:
@@ -1006,6 +1000,11 @@ class Scheduler:
         )
         if split:
             logger.info("Split %s oversized queued batches to fit slot budget", split)
+        merged = self.queue.combine_small_batches(
+            int(self.config.get("simulation.batch_size", 2))
+        )
+        if merged:
+            logger.info("Merged queued singles into %s multi-simulation requests", merged)
         removed = cleanup_agent_states(self.config)
         if removed:
             logger.info("Removed %s orphan agent heartbeat files", removed)

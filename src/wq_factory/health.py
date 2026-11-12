@@ -24,6 +24,7 @@ from .utils.time import date_local, parse_iso, utc_now, utc_now_iso
 logger = get_logger("health")
 
 RESTART_COOLDOWN_SECONDS = 600
+WAL_TRUNCATE_THRESHOLD_BYTES = 2 * 1024**3
 
 
 def _job_counts(config: Config) -> dict[str, dict[str, int]]:
@@ -102,6 +103,26 @@ def _tick_age_seconds(config: Config) -> float | None:
     return (utc_now() - last_tick).total_seconds()
 
 
+def _disk_facts(config: Config) -> dict[str, Any]:
+    """Report root filesystem usage and the size of the SQLite WAL file."""
+    try:
+        usage = os.statvfs(config.db_path.parent)
+        total = usage.f_frsize * usage.f_blocks
+        free = usage.f_frsize * usage.f_bavail
+        used = total - usage.f_frsize * usage.f_bfree
+    except OSError:
+        total = free = used = 0
+    wal_path = Path(str(config.db_path) + "-wal")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    return {
+        "total_bytes": total,
+        "used_bytes": used,
+        "free_bytes": free,
+        "used_pct": round(used / total * 100, 1) if total else 0,
+        "wal_bytes": wal_bytes,
+    }
+
+
 def _agent_run_states(config: Config) -> list[dict[str, Any]]:
     """Return live agent heartbeats and delete orphan files.
 
@@ -149,6 +170,7 @@ def collect_facts(config: Config) -> dict[str, Any]:
             (utc_now() - last_sim_dt).total_seconds() if last_sim_dt else None
         ),
         "quota": latest_quota(config),
+        "disk": _disk_facts(config),
         "agent_runs": _agent_run_states(config),
         "agent_budget_seconds": float(config.get("agents.timeout_seconds", 600)),
         "agent_loop_repeat_limit": int(config.get("agents.loop_repeat_limit", 3)),
@@ -205,6 +227,31 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
     if remaining is not None and int(remaining) < 100:
         issues.append(
             {"severity": "warning", "code": "quota_low", "message": f"only {remaining} simulations remaining"}
+        )
+
+    # Disk pressure: the SQLite WAL can grow without bound when checkpoints are
+    # blocked, so treat a large WAL as its own warning.
+    disk = facts.get("disk") or {}
+    free_bytes = int(disk.get("free_bytes") or 0)
+    if disk and free_bytes < 3 * 1024**3:
+        issues.append(
+            {
+                "severity": "critical" if free_bytes < 1 * 1024**3 else "warning",
+                "code": "disk_low",
+                "message": (
+                    f"root filesystem only {free_bytes / 1024**3:.1f}G free "
+                    f"({disk.get('used_pct')}% used)"
+                ),
+            }
+        )
+    wal_bytes = int(disk.get("wal_bytes") or 0)
+    if wal_bytes > WAL_TRUNCATE_THRESHOLD_BYTES:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "wal_bloat",
+                "message": f"sqlite WAL is {wal_bytes / 1024**3:.1f}G; will truncate on next fix pass",
+            }
         )
     failed_recent = int(facts.get("check_failures_recent") or 0)
     if failed_recent > 20:
@@ -286,6 +333,19 @@ def apply_fixes(config: Config, facts: dict[str, Any], issues: list[dict[str, An
         )
         if cursor.rowcount:
             actions.append(f"requeued {cursor.rowcount} stale candidates")
+
+    if "wal_bloat" in codes:
+        try:
+            with connection(config) as conn:
+                busy, log_frames, checkpointed = conn.execute(
+                    "PRAGMA wal_checkpoint(TRUNCATE)"
+                ).fetchone()
+            if busy:
+                actions.append("wal checkpoint busy (readers active), will retry")
+            else:
+                actions.append(f"truncated sqlite WAL ({log_frames} frames checkpointed)")
+        except Exception as exc:  # pragma: no cover - defensive
+            actions.append(f"wal truncate failed: {exc}")
 
     if "service_down" in codes or "scheduler_stale" in codes or "agent_run_stale" in codes:
         cooldown_path = config.data_dir / "health_last_restart.json"

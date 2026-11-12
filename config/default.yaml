@@ -36,20 +36,29 @@ simulation:
     visualization: false
     test_period: P0Y0M
     max_trade: "OFF"
-  # The platform counts every CHILD simulation against its 8-slot cap, and a
-  # risk-model neutralization (SLOW_AND_FAST / CROWDING / STATISTICAL ...) can
-  # legitimately run for hours. Keep a two-slot margin so a batch of
-  # batch_size children can always be submitted without overshooting.
+  # The platform limit applies to concurrent simulation REQUESTS. One
+  # multi-simulation request (batch_size children) occupies ONE slot and runs
+  # its children in parallel, so big batches are how throughput scales.
+  # Empirically this account accepts 6 concurrent requests and rejects the
+  # 7th; run at 6 with the release grace + submit pacing below.
   max_concurrency: 6
   batch_concurrency: 2
-  worker_threads: 2
+  worker_threads: 3
+  # Minimum gap between simulation POSTs across all workers. Prevents the
+  # burst of submissions that used to happen the moment a batch completed.
+  submit_gap_seconds: 5
+  # After a simulation completes/cancels, wait this long before submitting a
+  # replacement. The platform frees the concurrency slot asynchronously, so
+  # refilling it instantly is what triggered most CONCURRENT_SIMULATION_LIMIT
+  # responses.
+  slot_release_grace_seconds: 8
   # A 429 means the platform is saturated; back off hard instead of burning
   # the job's attempt budget in one burst.
   rate_limit_retry_seconds: 600
   transient_retry_seconds: 120
   platform_429_threshold: 5
   platform_429_cooldown_seconds: 300
-  batch_size: 2
+  batch_size: 8
   batch_min_children: 2
   batch_max_wait_seconds: 180
   priority_slots: 1

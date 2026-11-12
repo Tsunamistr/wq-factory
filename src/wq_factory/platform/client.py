@@ -40,6 +40,47 @@ _check_lock = threading.Lock()
 _last_check_request = 0.0
 
 
+_submit_lock = threading.Lock()
+_last_submit_request = 0.0
+_last_slot_release = 0.0
+
+
+def note_simulation_slot_release() -> None:
+    """Record that a platform concurrency slot was just freed.
+
+    Called when a simulation completes or is canceled. The platform releases
+    the slot asynchronously, so the next submission waits a short grace period
+    before refilling the slot.
+    """
+    global _last_slot_release
+    with _submit_lock:
+        _last_slot_release = time.time()
+
+
+def _wait_submit_gap(seconds: float, release_grace_seconds: float = 0.0) -> None:
+    """Serialize simulation POSTs and pause after a slot is released.
+
+    Two independent guards:
+    * ``seconds``: minimum spacing between two POSTs (avoids bursts);
+    * ``release_grace_seconds``: after a simulation finishes/cancels, wait this
+      long before submitting a replacement (the platform frees the slot
+      asynchronously).
+    """
+    global _last_submit_request
+    if seconds <= 0 and release_grace_seconds <= 0:
+        return
+    with _submit_lock:
+        now = time.time()
+        wait = 0.0
+        if seconds > 0:
+            wait = max(wait, _last_submit_request + seconds - now)
+        if release_grace_seconds > 0:
+            wait = max(wait, _last_slot_release + release_grace_seconds - now)
+        if wait > 0:
+            time.sleep(wait)
+        _last_submit_request = time.time()
+
+
 def _wait_check_slot(rate_per_minute: float) -> None:
     """Global token spacing for the /check endpoint.
 
@@ -133,6 +174,8 @@ class PlatformClient:
         check_rate_per_minute: float = 20.0,
         cache_dir: Path | None = None,
         cache_ttl_seconds: float = 604800.0,
+        submit_gap_seconds: float = 0.0,
+        slot_release_grace_seconds: float = 0.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -141,6 +184,8 @@ class PlatformClient:
         self.check_rate_per_minute = check_rate_per_minute
         self.cache_dir = cache_dir
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.submit_gap_seconds = max(0.0, float(submit_gap_seconds))
+        self.slot_release_grace_seconds = max(0.0, float(slot_release_grace_seconds))
         self.platform_429_path = (
             cache_dir.parent / "platform_429.json" if cache_dir else None
         )
@@ -159,6 +204,10 @@ class PlatformClient:
             check_rate_per_minute=float(config.get("platform.check_rate_per_minute", 20)),
             cache_dir=config.data_dir / "cache",
             cache_ttl_seconds=float(config.get("platform.cache_ttl_seconds", 604800)),
+            submit_gap_seconds=float(config.get("simulation.submit_gap_seconds", 0)),
+            slot_release_grace_seconds=float(
+                config.get("simulation.slot_release_grace_seconds", 0)
+            ),
         )
 
     def _url(self, path: str) -> str:
@@ -210,6 +259,16 @@ class PlatformClient:
                 continue
 
             if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code == 429 and attempt > 2:
+                    # A slot/rate limit will not clear within one request; hand
+                    # it back to the worker for a global cooldown instead of
+                    # hammering the endpoint six times.
+                    raise PlatformError(
+                        f"HTTP 429 after {attempt} attempts: {response.text[:300]}",
+                        status=response.status_code,
+                        body=response.text,
+                        url=url,
+                    )
                 if attempt > self.max_retries:
                     raise PlatformError(
                         f"HTTP {response.status_code} after {attempt} attempts: {response.text[:300]}",
@@ -220,7 +279,7 @@ class PlatformClient:
                 delay = _retry_after_seconds(response, backoff_delay(attempt))
                 if response.status_code == 429:
                     record_platform_429(self.platform_429_path)
-                    delay *= random.uniform(0.8, 1.2)
+                    delay = max(5.0, delay * random.uniform(0.8, 1.2))
                 logger.warning(
                     "HTTP %s on %s %s; retrying in %.1fs",
                     response.status_code,
@@ -289,6 +348,7 @@ class PlatformClient:
     def create_simulation(self, payload: Any) -> str:
         """Submit one or more simulations. Returns the Location header."""
         self.ensure_authenticated()
+        _wait_submit_gap(self.submit_gap_seconds, self.slot_release_grace_seconds)
         response = self.post("/simulations", json_body=payload)
         location = response.headers.get("Location")
         self.last_quota = {
@@ -318,6 +378,7 @@ class PlatformClient:
             return False
         if response.status_code in {200, 202, 204, 404}:
             logger.info("Canceled simulation %s (HTTP %s)", location, response.status_code)
+            note_simulation_slot_release()
             return True
         logger.warning(
             "Could not cancel simulation %s (HTTP %s): %s",

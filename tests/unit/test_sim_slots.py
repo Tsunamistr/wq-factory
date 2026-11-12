@@ -24,51 +24,74 @@ def _items(count: int) -> list[dict[str, str]]:
     ]
 
 
-def test_claim_does_not_overshoot_slot_budget(config):
+def test_batch_counts_as_one_request(config):
     config.data.setdefault("simulation", {})["max_concurrency"] = 2
     queue = JobQueue(config)
-    job_id = queue.enqueue(
+    batch_id = queue.enqueue(
         JOB_SIMULATE_BATCH,
-        {"items": _items(4), "settings": {}},
+        {"items": _items(8), "settings": {}},
     )
-    # A 4-child batch cannot fit in 2 slots; it must stay queued untouched.
-    assert claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH]) is None
-    job = queue.get(job_id)
-    assert job["status"] == STATUS_QUEUED
-    assert job["attempt"] == 0
+    # An 8-child multi-simulation is ONE platform request, so it fits.
+    claimed = claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH])
+    assert claimed is not None
+    assert claimed["id"] == batch_id
 
     single_id = queue.enqueue(JOB_SIMULATE_SINGLE, {"expression": "rank(close)"})
-    claimed = claim_simulation_job(config, queue, [JOB_SIMULATE_SINGLE])
-    assert claimed is not None
-    assert claimed["id"] == single_id
+    second = claim_simulation_job(config, queue, [JOB_SIMULATE_SINGLE])
+    assert second is not None
+    assert second["id"] == single_id
+
+    # Two requests are in flight; a third must wait.
+    queue.enqueue(JOB_SIMULATE_SINGLE, {"expression": "rank(close) + 1"})
+    assert claim_simulation_job(config, queue, [JOB_SIMULATE_SINGLE]) is None
 
 
-def test_claim_fills_remaining_slots(config):
-    config.data.setdefault("simulation", {})["max_concurrency"] = 2
+def test_active_slots_counts_requests_not_children(config):
+    from wq_factory.jobs.queue import active_simulation_slots
+
     queue = JobQueue(config)
-    job_id = queue.enqueue(JOB_SIMULATE_BATCH, {"items": _items(2), "settings": {}})
-    claimed = claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH])
-    assert claimed is not None
-    assert claimed["id"] == job_id
-    # Both children now occupy the budget.
-    assert claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH]) is None
+    batch_id = queue.enqueue(JOB_SIMULATE_BATCH, {"items": _items(8), "settings": {}})
+    claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH])
+    assert active_simulation_slots(config) == 1
+    assert queue.get(batch_id)["status"] == "RUNNING"
 
 
-def test_claim_drains_legacy_oversized_submitted_job(config):
-    config.data.setdefault("simulation", {})["max_concurrency"] = 2
+def test_combine_small_batches(config):
     queue = JobQueue(config)
-    job_id = queue.enqueue(JOB_SIMULATE_BATCH, {"items": _items(4), "settings": {}})
-    # A legacy job that already reached the platform may be drained alone so
-    # its running children are not leaked; nothing else may start meanwhile.
-    with connection(config) as conn:
-        conn.execute(
-            "UPDATE jobs SET platform_location = ?, status = ? WHERE id = ?",
-            ("https://example.test/sim/legacy", STATUS_RETRY, job_id),
+    settings = {"region": "USA", "neutralization": "INDUSTRY"}
+    single_ids = []
+    for index in range(5):
+        single_ids.append(
+            queue.enqueue(
+                JOB_SIMULATE_SINGLE,
+                {
+                    "alpha_id": f"A-{index}",
+                    "expression": f"rank(close) + {index}",
+                    "settings": settings,
+                },
+            )
         )
-    claimed = claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH])
-    assert claimed is not None
-    assert claimed["id"] == job_id
-    assert claim_simulation_job(config, queue, [JOB_SIMULATE_BATCH]) is None
+    other = queue.enqueue(
+        JOB_SIMULATE_SINGLE,
+        {
+            "alpha_id": "A-other",
+            "expression": "rank(open)",
+            "settings": {"region": "EUR", "neutralization": "INDUSTRY"},
+        },
+    )
+    assert queue.combine_small_batches(3) == 2
+
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT id, status, payload_json FROM jobs WHERE job_type = ?",
+            (JOB_SIMULATE_BATCH,),
+        ).fetchall()
+    sizes = sorted(len(json.loads(row["payload_json"])["items"]) for row in rows)
+    assert sizes == [2, 3]
+    for job_id in single_ids:
+        assert queue.get(job_id)["status"] == "CANCELLED"
+    # The single with different settings has no partner and stays queued.
+    assert queue.get(other)["status"] == STATUS_QUEUED
 
 
 def test_split_oversized_batches(config):
@@ -111,3 +134,18 @@ def test_simulation_cooldown_writer(config):
     cooldown = simulation_cooldown(config)
     assert cooldown is not None
     assert cooldown["reason"] == "test"
+
+
+def test_slot_release_grace_delays_next_submit():
+    import time
+
+    from wq_factory.platform.client import (
+        _wait_submit_gap,
+        note_simulation_slot_release,
+    )
+
+    note_simulation_slot_release()
+    started = time.monotonic()
+    _wait_submit_gap(0, 0.25)
+    assert time.monotonic() - started >= 0.2
+

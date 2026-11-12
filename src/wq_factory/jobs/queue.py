@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from datetime import timedelta
@@ -58,33 +59,28 @@ def _new_job_id() -> str:
 
 
 def active_simulation_slots(config: Config, *, include_super: bool = True) -> int:
-    """Count concurrent child simulations currently occupying platform slots.
+    """Count concurrent platform simulation REQUESTS.
 
-    Empirically the platform's ``CONCURRENT_SIMULATION_LIMIT_EXCEEDED`` counts
-    child simulations, so a multi-simulation batch consumes one slot per item.
-    Only jobs already submitted (RUNNING / WAITING_PLATFORM) count; QUEUED and
-    RETRY jobs have not consumed a platform slot yet. SuperAlpha simulations
-    share the same limit and are included by default.
+    BRAIN's ``CONCURRENT_SIMULATION_LIMIT_EXCEEDED`` limit applies to requests:
+    one multi-simulation request (up to 8-10 children) occupies one slot and
+    runs its children in parallel. Empirically this account accepted 6
+    concurrent requests and rejected the 7th, while a 10-child batch was
+    accepted on its own. Only jobs already submitted (RUNNING /
+    WAITING_PLATFORM) count; QUEUED and RETRY jobs have not consumed a slot
+    yet. SuperAlpha simulations share the same limit and are included.
     """
     types = [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
     if include_super:
         types.append(JOB_SUPER_SIMULATE)
     placeholders = ",".join("?" for _ in types)
     with connection(config) as conn:
-        rows = conn.execute(
-            f"SELECT job_type, payload_json FROM jobs "
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM jobs "
             f"WHERE job_type IN ({placeholders}) "
             f"AND status IN ('RUNNING','WAITING_PLATFORM')",
             tuple(types),
-        ).fetchall()
-    total = 0
-    for row in rows:
-        if row["job_type"] == JOB_SIMULATE_BATCH:
-            payload = loads(row["payload_json"], {}) or {}
-            total += len(payload.get("items") or [])
-        else:
-            total += 1
-    return total
+        ).fetchone()
+    return int((row["n"] if row else 0) or 0)
 
 
 _SIM_CLAIM_LOCK = threading.Lock()
@@ -129,17 +125,6 @@ def set_simulation_cooldown(config: Config, seconds: float, reason: str = "") ->
         logger.debug("Could not write simulation cooldown", exc_info=True)
 
 
-def job_child_count(job: dict[str, Any]) -> int:
-    """Number of platform child simulations a job will occupy.
-
-    A single simulation is one child; a multi-simulation is one child per item.
-    """
-    if job.get("job_type") != JOB_SIMULATE_BATCH:
-        return 1
-    payload = loads(job.get("payload_json"), {}) or {}
-    return max(1, len(payload.get("items") or []))
-
-
 def claim_simulation_job(
     config: Config,
     queue: "JobQueue",
@@ -147,13 +132,14 @@ def claim_simulation_job(
     *,
     include_waiting: bool = True,
 ) -> dict[str, Any] | None:
-    """Claim a simulation job without exceeding the shared platform limit.
+    """Claim a simulation request without exceeding the platform limit.
 
     Waiting-platform jobs are already counted in the active slots, so polling
-    them is always allowed. New RUNNING jobs are only claimed when the whole
-    job fits: a 10-child batch must not be started with two free slots. The
-    lock removes the race where several worker threads all see a free slot and
-    submit at once.
+    them is always allowed. A new job is only claimed when fewer than
+    ``simulation.max_concurrency`` requests are already in flight. One
+    multi-simulation request counts as one slot regardless of its child count.
+    The lock removes the race where several worker threads all see a free slot
+    and submit at once.
     """
     types = list(job_types)
     with _SIM_CLAIM_LOCK:
@@ -164,24 +150,9 @@ def claim_simulation_job(
         if simulation_cooldown(config) is not None:
             return None
         max_slots = int(config.get("simulation.max_concurrency", 8))
-        active = active_simulation_slots(config)
-        if active >= max_slots:
+        if active_simulation_slots(config) >= max_slots:
             return None
-        job = queue.claim_next(types)
-        if job is None:
-            return None
-        needed = job_child_count(job)
-        if active + needed > max_slots:
-            # One legacy batch larger than the whole budget (created when
-            # batch_size was 10) can still be drained when nothing else runs;
-            # otherwise put it back untouched. The attempt counter must not be
-            # burned by a claim that never reached the platform.
-            if not (
-                active == 0 and needed > max_slots and job.get("platform_location")
-            ):
-                queue.release(job["id"])
-                return None
-        return job
+        return queue.claim_next(types)
 
 
 class JobQueue:
@@ -527,6 +498,101 @@ class JobQueue:
                 max_children,
             )
         return split
+
+    def combine_small_batches(self, max_children: int) -> int:
+        """Pack queued single/small batches into full multi-simulation requests.
+
+        One multi-simulation request occupies one platform slot, so a request
+        with 8 children is ~8x more productive than a request with 1. Jobs are
+        grouped by settings and bin-packed; a bin is only merged when it holds
+        at least two jobs, so a lone job is never cancelled and re-created on
+        every scheduler tick.
+        """
+        max_children = max(2, int(max_children))
+        with connection(self.config) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, job_type, priority, max_attempts, payload_json, created_at
+                FROM jobs
+                WHERE job_type IN (?, ?) AND status IN (?, ?)
+                  AND platform_location IS NULL
+                ORDER BY priority, created_at
+                """,
+                (
+                    JOB_SIMULATE_SINGLE,
+                    JOB_SIMULATE_BATCH,
+                    STATUS_QUEUED,
+                    STATUS_RETRY,
+                ),
+            ).fetchall()
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            payload = loads(row["payload_json"], {}) or {}
+            settings = payload.get("settings") or {}
+            if row["job_type"] == JOB_SIMULATE_SINGLE:
+                items = [
+                    {
+                        "alpha_id": payload.get("alpha_id"),
+                        "expression": payload.get("expression"),
+                    }
+                ]
+            else:
+                items = list(payload.get("items") or [])
+            items = [item for item in items if item.get("expression") and item.get("alpha_id")]
+            if not items or len(items) >= max_children:
+                continue
+            key = json.dumps(settings, sort_keys=True)
+            groups.setdefault(key, []).append(
+                {
+                    "id": row["id"],
+                    "priority": int(row["priority"] or 100),
+                    "max_attempts": int(row["max_attempts"] or 5),
+                    "items": items,
+                    "settings": settings,
+                }
+            )
+
+        merged = 0
+        for jobs in groups.values():
+            bins: list[list[dict[str, Any]]] = []
+            for job in jobs:
+                for bucket in bins:
+                    if sum(len(j["items"]) for j in bucket) + len(job["items"]) <= max_children:
+                        bucket.append(job)
+                        break
+                else:
+                    bins.append([job])
+            for bucket in bins:
+                if len(bucket) < 2:
+                    continue
+                items = [item for job in bucket for item in job["items"]]
+                first, last = bucket[0]["id"], bucket[-1]["id"]
+                ids = [job["id"] for job in bucket]
+                placeholders = ",".join("?" for _ in ids)
+                # Claim and merge under the same lock the workers use, so a
+                # job cannot move to RUNNING after we selected it and before
+                # we cancel it (which would submit its items twice).
+                with _SIM_CLAIM_LOCK:
+                    with connection(self.config) as conn:
+                        still = conn.execute(
+                            f"SELECT COUNT(*) AS n FROM jobs WHERE id IN ({placeholders}) "
+                            "AND status IN (?, ?)",
+                            (*ids, STATUS_QUEUED, STATUS_RETRY),
+                        ).fetchone()
+                    if int((still["n"] if still else 0) or 0) != len(ids):
+                        continue
+                    self.enqueue(
+                        JOB_SIMULATE_BATCH,
+                        {"items": items, "settings": bucket[0]["settings"]},
+                        priority=min(job["priority"] for job in bucket),
+                        idempotency_key=f"sim-batch-merge:{first}:{last}",
+                        max_attempts=min(job["max_attempts"] for job in bucket),
+                    )
+                    for job_id in ids:
+                        self.cancel(job_id)
+                merged += 1
+        return merged
+
 
     def recover_stale(self, stale_after_seconds: float = 300.0) -> int:
         """Reset RUNNING jobs that have not been updated for a while.

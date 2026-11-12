@@ -15,7 +15,12 @@ from ..db.quota import save_quota
 from ..expressions.hash import expression_hash, simulation_idempotency_key
 from ..expressions.lint import ensure_valid
 from ..logging import get_logger
-from ..platform.client import PlatformClient, PlatformError, recent_platform_429
+from ..platform.client import (
+    PlatformClient,
+    PlatformError,
+    note_simulation_slot_release,
+    recent_platform_429,
+)
 from ..platform.settings import canonical_settings, python_settings
 from ..policies import quota_feedback, runtime_control
 from ..utils.json import loads
@@ -362,6 +367,9 @@ class SimWorker:
         if self._mark_waiting_from(job, response):
             return
 
+        # The platform has finished this simulation, so its slot is about to be
+        # reused. Hold new submissions for a grace period before refilling.
+        note_simulation_slot_release()
         data = response.json()
         if job["job_type"] == JOB_SIMULATE_SINGLE:
             self._finalize_single(job, data)
