@@ -125,6 +125,34 @@ def pipeline_counts(conn: sqlite3.Connection) -> dict[str, Any]:
             """
         ).fetchall()
     }
+    # A/B are actionable only while the alpha is still submittable. Historical
+    # evaluations keep their tier after the alpha is rejected or fails a check,
+    # so counting every latest tier made the pipeline show phantoms.
+    submittable = {"A": 0, "B": 0}
+    for row in conn.execute(
+        """
+        WITH latest AS (
+            SELECT alpha_id, tier, hard_gate, ROW_NUMBER() OVER (
+                PARTITION BY alpha_id ORDER BY created_at DESC, id DESC
+            ) AS rn
+            FROM evaluations
+        )
+        SELECT l.tier, COUNT(*) AS n
+        FROM latest l
+        JOIN alphas a ON a.id = l.alpha_id
+        WHERE l.rn = 1
+          AND l.tier IN ('A', 'B')
+          AND l.hard_gate = 'PASS'
+          AND a.status = 'EVALUATED'
+          AND a.platform_alpha_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM submissions s
+              WHERE s.alpha_id = a.id AND s.status IN ('SUBMITTED', 'SUBMITTING')
+          )
+        GROUP BY l.tier
+        """
+    ).fetchall():
+        submittable[str(row["tier"])] = int(row["n"])
     sim_active = sum(_active_jobs(conn, job_type) for job_type in SIM_TYPES)
     check_active = _active_jobs(conn, "CHECK")
     check_queue = int(
@@ -171,6 +199,7 @@ def pipeline_counts(conn: sqlite3.Connection) -> dict[str, Any]:
         "candidates": candidates,
         "alphas": alphas,
         "tiers": tiers,
+        "submittable": submittable,
         "sim_active": sim_active,
         "check_active": check_active,
         "check_queue": check_queue,

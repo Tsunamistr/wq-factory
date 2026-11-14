@@ -204,6 +204,7 @@
     const c = p.candidates || {};
     const a = p.alphas || {};
     const t = p.tiers || {};
+    const s = p.submittable || {};
     const candTotal = Object.values(c).reduce((total, value) => total + num(value), 0);
     const alphaTotal = Object.values(a).reduce((total, value) => total + num(value), 0);
     const hours = ts?.hours || [];
@@ -221,10 +222,10 @@
         "Alpha 状态 EVALUATED = 已完成模拟和评估、可进入提交候选池。CHECK FAIL = 平台检查失败的 Alpha 累计。"),
       pipeCell("ALPHA / REJECTED", a.REJECTED, `TOTAL ${fmt(alphaTotal)}`, "bad", spark("alphas_rejected"),
         "Alpha 状态 REJECTED = 被研究或评估淘汰。下方 TOTAL = 所有 Alpha 总数。"),
-      pipeCell("TIER / A", t.A, `${fmt(t.PENDING)} PENDING`, "good", spark("tier_a"),
-        "最新一次评估为 Tier A 的 Alpha 数（优先提交）。PENDING = 最新评估仍在等待结果。"),
-      pipeCell("TIER / B", t.B, `${fmt(p.check_queue)} CHECK QUEUE`, "warn", spark("tier_b"),
-        "最新一次评估为 Tier B 的 Alpha 数（备选提交）。CHECK QUEUE = 当前排队中的 CHECK 任务数。"),
+      pipeCell("TIER / A", s.A, `${fmt(t.A)} EVAL A`, "good", spark("tier_a"),
+        "可提交 Tier A = 最新评估为 A + hard gate PASS + Alpha 状态 EVALUATED + 平台 Alpha 存在 + 未提交。副标题是历史最新评估为 A 的总数（含已拒绝/检查失败）。"),
+      pipeCell("TIER / B", s.B, `${fmt(t.B)} EVAL B · ${fmt(p.check_queue)} CHECK Q`, "warn", spark("tier_b"),
+        "可提交 Tier B = 最新评估为 B 且满足同样的可提交条件；副标题是历史最新评估为 B 的总数，以及当前排队中的 CHECK 任务数。"),
       pipeCell("TIER / C", t.C, `${fmt(p.dead_letter_24h)} DEAD 24H`, "", spark("tier_c"),
         "最新一次评估为 Tier C 的 Alpha 数（不达标）。DEAD 24H = 最近 24 小时进入 DEAD_LETTER 的任务数。"),
     ];

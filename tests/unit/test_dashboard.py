@@ -41,6 +41,16 @@ def test_timeseries_has_24_buckets(config):
     assert "candidates" in payload["hours"][0]
 
 
+def test_pipeline_separates_historical_and_submittable_tiers(config):
+    conn = queries.connect_ro(config.db_path)
+    try:
+        payload = queries.pipeline_counts(conn)
+    finally:
+        conn.close()
+    assert payload["submittable"] == {"A": 0, "B": 0}
+    assert "tiers" in payload
+
+
 def test_submission_exposes_superalpha_section(config):
     conn = queries.connect_ro(config.db_path)
     try:
