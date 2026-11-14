@@ -629,6 +629,22 @@ def _candidate_rows(conn: sqlite3.Connection, limit: int = 5) -> list[dict[str, 
     return result
 
 
+def superalpha_daily_count(conn: sqlite3.Connection, config: Config) -> int:
+    """SuperAlpha submissions made on the current platform day."""
+    from zoneinfo import ZoneInfo
+
+    platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
+    today = datetime.now(platform_tz).strftime("%Y-%m-%d")
+    count = 0
+    for row in conn.execute(
+        "SELECT submitted_at FROM superalphas WHERE submitted_at IS NOT NULL"
+    ).fetchall():
+        parsed = parse_iso(row["submitted_at"])
+        if parsed is not None and parsed.astimezone(platform_tz).strftime("%Y-%m-%d") == today:
+            count += 1
+    return count
+
+
 def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
     counts = {"A": 0, "B": 0, "total": 0}
     cycle: dict[str, Any] = {}
@@ -666,10 +682,51 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
         ).fetchall()
     }
 
+    # SuperAlpha has its own daily cap and submission log. It resets on the
+    # platform day (America/New_York by default), not the local quota cycle.
+    from zoneinfo import ZoneInfo
+
+    platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
+    platform_day = datetime.now(platform_tz).strftime("%Y-%m-%d")
+    super_total = superalpha_daily_count(conn, config)
+    super_active = int(
+        (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM superalphas WHERE status = 'ACTIVE'"
+            ).fetchone()
+        )["n"]
+        or 0
+    )
+    super_ready = []
+    for row in conn.execute(
+        """
+        SELECT alpha_id, region, universe, selection, combo, score
+        FROM superalpha_variants
+        WHERE status = 'READY'
+        ORDER BY score DESC
+        LIMIT 3
+        """
+    ).fetchall():
+        item = _dict(row) or {}
+        item["selection"] = _truncate(item.get("selection"), 90)
+        item["combo"] = _truncate(item.get("combo"), 50)
+        super_ready.append(item)
+    super_recent = []
+    for row in conn.execute(
+        "SELECT id, status, result_json, error_message, created_at FROM jobs "
+        "WHERE job_type = 'SUPER_SUBMIT' ORDER BY created_at DESC LIMIT 5"
+    ).fetchall():
+        item = _dict(row) or {}
+        parsed = _parse_super_result(item.pop("result_json", None))
+        item["result_status"] = parsed.get("status", "")
+        item["reason"] = parsed.get("reason") or _truncate(item.get("error_message"), 160)
+        item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        super_recent.append(item)
+
     return {
         "counts": counts,
         "daily_min": int(config.get("submission.daily_min", 1)),
-        "daily_max": int(config.get("submission.daily_max", 3)),
+        "daily_max": int(config.get("submission.daily_max", 4)),
         "auto_submit": bool(config.get("submission.auto_submit", True)),
         "cutoff_reached": cutoff_reached,
         "cutoff_at_cst": cst(cycle.get("cutoff_at"), "%m-%d %H:%M"),
@@ -678,6 +735,16 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
         "candidates": _candidate_rows(conn),
         "recent": recent,
         "by_status": by_status,
+        "superalpha": {
+            "total": super_total,
+            "daily_max": int(config.get("superalpha.daily_max", 1)),
+            "auto_submit": bool(config.get("superalpha.auto_submit", True)),
+            "enabled": bool(config.get("superalpha.enabled", True)),
+            "active_count": super_active,
+            "platform_day": platform_day,
+            "ready": super_ready,
+            "recent": super_recent,
+        },
     }
 
 

@@ -126,6 +126,8 @@ body::before {
 }
 
 .brand {
+  grid-column: 1;
+  grid-row: 1;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -182,6 +184,7 @@ body::before {
 
 .statusline {
   grid-column: 1 / -1;
+  grid-row: 2;
   display: flex;
   align-items: stretch;
   justify-content: flex-start;
@@ -262,6 +265,9 @@ body::before {
 }
 
 .clockbox {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: center;
   text-align: right;
   min-width: 132px;
 }
@@ -1119,6 +1125,40 @@ body::before {
 }
 
 .big-stat .limit { color: var(--dim); }
+
+/* Submission: alpha + superalpha side by side ------------------------------ */
+
+.submission-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.submission-col {
+  min-width: 0;
+}
+
+.submission-col + .submission-col {
+  border-left: 1px solid var(--line);
+  padding-left: 16px;
+}
+
+.submission-grid .big-stat strong {
+  font-size: 24px;
+}
+
+@media (max-width: 900px) {
+  .submission-grid {
+    grid-template-columns: 1fr;
+  }
+  .submission-col + .submission-col {
+    border-left: 0;
+    padding-left: 0;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+}
 
 /* Logs --------------------------------------------------------------------- */
 

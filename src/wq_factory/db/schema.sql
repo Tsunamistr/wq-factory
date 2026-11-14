@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS alphas (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_alphas_hash ON alphas(expression_hash);
 CREATE INDEX IF NOT EXISTS idx_alphas_direction ON alphas(direction_id, status);
 CREATE INDEX IF NOT EXISTS idx_alphas_platform ON alphas(platform_alpha_id);
+CREATE INDEX IF NOT EXISTS idx_alphas_status ON alphas(status, platform_alpha_id);
 
 CREATE TABLE IF NOT EXISTS expression_candidates (
   id                TEXT PRIMARY KEY,
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS expression_candidates (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_hash ON expression_candidates(expression_hash);
 CREATE INDEX IF NOT EXISTS idx_candidates_status ON expression_candidates(status, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_candidates_alpha ON expression_candidates(alpha_id);
 
 CREATE TABLE IF NOT EXISTS jobs (
   id                TEXT PRIMARY KEY,
@@ -207,6 +209,9 @@ CREATE TABLE IF NOT EXISTS submissions (
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_evaluations_alpha ON evaluations(alpha_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_alpha ON submissions(alpha_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS reports (
   id            TEXT PRIMARY KEY,

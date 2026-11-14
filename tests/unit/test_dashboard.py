@@ -41,6 +41,19 @@ def test_timeseries_has_24_buckets(config):
     assert "candidates" in payload["hours"][0]
 
 
+def test_submission_exposes_superalpha_section(config):
+    conn = queries.connect_ro(config.db_path)
+    try:
+        payload = queries.submission(conn, config)
+    finally:
+        conn.close()
+    assert payload["daily_max"] == 4
+    superalpha = payload["superalpha"]
+    assert superalpha["daily_max"] == 1
+    assert superalpha["recent"] == []
+    assert superalpha["active_count"] == 0
+
+
 def test_alpha_panel_empty_database(config):
     conn = queries.connect_ro(config.db_path)
     try:

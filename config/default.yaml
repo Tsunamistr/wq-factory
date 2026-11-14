@@ -80,7 +80,7 @@ submission:
   auto_submit: true
   dry_run: false
   daily_min: 1
-  daily_max: 3
+  daily_max: 4
   # Primary cutoff is derived from X-Ratelimit-Reset (quota reset time).
   cutoff_mode: quota_reset
   cutoff_lead_seconds: 21600

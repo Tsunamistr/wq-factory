@@ -142,7 +142,7 @@
     const quotaPct = quotaLimit ? (quotaRemaining / quotaLimit) * 100 : 0;
     const quotaTone = quotaRemaining < 100 ? "bad" : quotaRemaining < 500 ? "warn" : "";
     const subTotal = num(subs.total);
-    const subTone = subTotal >= num(subs.daily_max, 3) ? "warn" : "good";
+    const subTone = subTotal >= num(subs.daily_max, 5) ? "warn" : "good";
 
     const svc = h.service_active
       ? `<span class="led ok"></span><span class="k">wq-factory</span><span class="v good">ACTIVE</span>`
@@ -565,23 +565,72 @@
         ? "REACHED"
         : "OPEN";
 
+    const sa = s.superalpha || {};
+    const saTotal = num(sa.total);
+    const saMax = num(sa.daily_max, 1);
+    const saPercent = saMax ? (saTotal / saMax) * 100 : 0;
+    const saTone = saTotal >= saMax ? "warn" : "good";
+    const superCandidates = (sa.ready || [])
+      .slice(0, 3)
+      .map(
+        (v) => `<div class="feed-row">
+          <span class="feed-time">${badge("SA", "good")}</span>
+          <span class="feed-dot cyan"></span>
+          <span class="feed-main">
+            <span class="feed-title">${esc(v.region || "--")} · ${esc(v.alpha_id || "--")}</span>
+            <span class="feed-sub" title="${esc(v.selection || v.combo || "")}">SCOPE ${fmtFloat(v.score, 3)} · ${esc(v.combo || "--")}</span>
+          </span>
+        </div>`
+      )
+      .join("");
+    const superRecent = (sa.recent || [])
+      .slice(0, 3)
+      .map((x) => {
+        const tone = toneFor(x.result_status || x.status);
+        const dot = tone === "good" ? "good" : tone === "warn" ? "warn" : tone === "bad" ? "bad" : "";
+        return `<div class="feed-row">
+          <span class="feed-time">${esc((x.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-dot ${dot}"></span>
+          <span class="feed-main">
+            <span class="feed-title">${esc(x.result_status || x.status || "?")}</span>
+            <span class="feed-sub" title="${esc(x.reason || "")}">${esc(x.reason || "no reason recorded")}</span>
+          </span>
+        </div>`;
+      })
+      .join("");
+
     setHTML(
       "#submission-body",
-      `<div class="big-stat">
-         <strong class="${tone}">${fmt(total)}</strong>
-         <span>/ ${fmt(dailyMax)} TODAY</span>
-       </div>
-       ${bar(percent, total >= dailyMax ? "warn" : "")}
-       <div class="kv"><span class="k">CUTOFF</span><span class="v">${esc(s.cutoff_at_cst || "--")} · ${esc(cutoff)}</span></div>
+      `<div class="kv"><span class="k">CUTOFF</span><span class="v">${esc(s.cutoff_at_cst || "--")} · ${esc(cutoff)}</span></div>
        <div class="kv"><span class="k">RESET</span><span class="v">${esc(s.cycle_end_cst || "--")} · ${esc(duration(s.seconds_to_reset))}</span></div>
-       <div class="subhead">CANDIDATES</div>
-       <div class="feed">${candidates || `<div class="empty">no tier A/B candidate right now</div>`}</div>
-       <div class="subhead">RECENT</div>
-       <div class="feed">${recent || `<div class="empty">no submission records</div>`}</div>`
+       <div class="submission-grid">
+         <div class="submission-col">
+           <div class="big-stat">
+             <strong class="${tone}">${fmt(total)}</strong>
+             <span>/ ${fmt(dailyMax)} ALPHA TODAY</span>
+           </div>
+           ${bar(percent, total >= dailyMax ? "warn" : "")}
+           <div class="subhead">CANDIDATES</div>
+           <div class="feed">${candidates || `<div class="empty">no tier A/B candidate right now</div>`}</div>
+           <div class="subhead">RECENT</div>
+           <div class="feed">${recent || `<div class="empty">no submission records</div>`}</div>
+         </div>
+         <div class="submission-col">
+           <div class="big-stat">
+             <strong class="${saTone}">${fmt(saTotal)}</strong>
+             <span>/ ${fmt(saMax)} SUPERALPHA TODAY</span>
+           </div>
+           ${bar(saPercent, saTone)}
+           <div class="subhead">CANDIDATES</div>
+           <div class="feed">${superCandidates || `<div class="empty">no READY superalpha</div>`}</div>
+           <div class="subhead">RECENT</div>
+           <div class="feed">${superRecent || `<div class="empty">no superalpha submissions</div>`}</div>
+         </div>
+       </div>`
     );
 
     const meta = $("#submission-meta");
-    if (meta) meta.textContent = `TODAY ${fmt(total)}/${fmt(dailyMax)} · ${cutoff}`;
+    if (meta) meta.textContent = `ALPHA ${fmt(total)}/${fmt(dailyMax)} · SUPER ${fmt(saTotal)}/${fmt(saMax)} · ${cutoff}`;
   }
 
   // ----------------------------------------------------------------- health

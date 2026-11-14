@@ -853,7 +853,7 @@ class Scheduler:
         if not submission.cutoff_reached(self.config):
             return 0
         counts = submission.daily_counts(self.config)
-        daily_max = int(self.config.get("submission.daily_max", 3))
+        daily_max = int(self.config.get("submission.daily_max", 4))
         remaining = max(0, daily_max - counts["total"])
         if remaining <= 0:
             return 0

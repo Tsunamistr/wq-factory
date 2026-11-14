@@ -50,6 +50,7 @@ STATIC_TYPES = {
 class TTLCache:
     def __init__(self) -> None:
         self._values: dict[str, tuple[float, Any]] = {}
+        self._inflight: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
 
     def get(self, key: str, ttl: float, factory: Callable[[], Any]) -> Any:
@@ -58,7 +59,26 @@ class TTLCache:
             item = self._values.get(key)
             if item is not None and now - item[0] < ttl:
                 return item[1]
-        value = factory()
+            event = self._inflight.get(key)
+            owner = event is None
+            if owner:
+                event = threading.Event()
+                self._inflight[key] = event
+        if not owner:
+            # Another request is already building this payload; wait for it
+            # instead of starting a second expensive query in parallel.
+            event.wait(timeout=120)
+            with self._lock:
+                item = self._values.get(key)
+                if item is not None:
+                    return item[1]
+            return factory()
+        try:
+            value = factory()
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+            event.set()
         with self._lock:
             self._values[key] = (time.monotonic(), value)
         return value
@@ -91,6 +111,7 @@ def build_summary(config: Config, cache: TTLCache) -> dict[str, Any]:
                 "SELECT MAX(created_at) AS t FROM jobs WHERE job_type LIKE 'SIMULATE%'"
             ).fetchone()
             last_sim_at = last_sim_row["t"] if last_sim_row else None
+            super_total = queries.superalpha_daily_count(conn, config)
 
         counts = {"A": 0, "B": 0, "total": 0}
         cycle: dict[str, Any] = {}
@@ -139,11 +160,16 @@ def build_summary(config: Config, cache: TTLCache) -> dict[str, Any]:
                 "paused": bool(facts.get("paused")),
                 "quota": quota,
                 "submissions": {
-                    "total": counts.get("total", 0),
+                    "total": counts.get("total", 0) + super_total,
+                    "alpha_total": counts.get("total", 0),
+                    "super_total": super_total,
                     "A": counts.get("A", 0),
                     "B": counts.get("B", 0),
                     "daily_min": int(config.get("submission.daily_min", 1)),
-                    "daily_max": int(config.get("submission.daily_max", 3)),
+                    "daily_max": int(config.get("submission.daily_max", 4))
+                    + int(config.get("superalpha.daily_max", 1)),
+                    "alpha_daily_max": int(config.get("submission.daily_max", 4)),
+                    "super_daily_max": int(config.get("superalpha.daily_max", 1)),
                 },
                 "cycle_end_cst": _cst(cycle.get("cycle_end"), "%m-%d %H:%M"),
                 "cutoff_at_cst": _cst(cycle.get("cutoff_at"), "%m-%d %H:%M"),

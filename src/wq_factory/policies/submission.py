@@ -63,7 +63,7 @@ def can_submit(config: Config, tier: str) -> tuple[bool, str]:
     if not bool(config.get("submission.auto_submit", True)):
         return False, "auto_submit is disabled"
     counts = daily_counts(config)
-    daily_max = int(config.get("submission.daily_max", 3))
+    daily_max = int(config.get("submission.daily_max", 4))
     if counts["total"] >= daily_max:
         return False, f"daily submission limit reached ({daily_max})"
     if tier == "B":
@@ -223,7 +223,7 @@ def status(config: Config, now: datetime | None = None) -> dict[str, Any]:
         "cutoff_reached": quota_status["cutoff_reached"],
         "auto_submit": bool(config.get("submission.auto_submit", True)),
         "daily_min": int(config.get("submission.daily_min", 1)),
-        "daily_max": int(config.get("submission.daily_max", 3)),
+        "daily_max": int(config.get("submission.daily_max", 4)),
         "counts": counts,
         "candidates": select_candidates(config, limit=5),
     }
