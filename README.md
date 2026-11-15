@@ -109,6 +109,12 @@ systemctl list-timers wq-health.timer
 .venv/bin/wq quota
 .venv/bin/wq quota --history
 
+# Osmosis 点数（scope = region x delay，每 scope 恰好 100k / ≥10 个 Alpha）
+.venv/bin/wq osmosis status
+.venv/bin/wq osmosis plan
+.venv/bin/wq osmosis maintain --dry-run
+.venv/bin/wq osmosis maintain
+
 # 平台文档与论文
 .venv/bin/wq research docs "neutralization" --limit 5
 .venv/bin/wq research doc understanding-simulation-limits
@@ -189,6 +195,7 @@ wq-factory/
 │   ├── README.md             # 报告目录说明与索引
 │   ├── daily/                # 日报 YYYY-MM-DD.md
 │   ├── directions/           # 每个研究方向一份活文档
+│   ├── osmosis/              # Osmosis 分配记录 YYYY-MM-DD.md
 │   ├── weekly/               # 周报 YYYY-Www.md
 │   └── monthly/              # 月报 YYYY-MM.md
 ├── data/                     # 运行时数据：SQLite、缓存、日志（不提交）

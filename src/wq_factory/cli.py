@@ -720,6 +720,48 @@ def cmd_director_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_osmosis_status(args: argparse.Namespace) -> int:
+    from .policies import osmosis
+
+    config = _config()
+    print(dumps(osmosis.status(config)))
+    return 0
+
+
+def cmd_osmosis_plan(args: argparse.Namespace) -> int:
+    from .policies import osmosis
+
+    config = _config()
+    plan, notes, problems, _alphas, _scores = osmosis.build_plan(config)
+    steps = osmosis.diff_plan(plan, osmosis.load_state(config))
+    print(
+        dumps(
+            {
+                "scopes": {
+                    scope: {"alphas": len(members), "points": sum(members.values())}
+                    for scope, members in sorted(plan.items())
+                },
+                "problems": problems,
+                "notes": notes,
+                "changes": [
+                    {"scope": s, "alpha_id": a, "from": o, "to": n}
+                    for s, a, o, n in sorted(steps, key=lambda x: x[2] - x[3])
+                ],
+            }
+        )
+    )
+    return 0
+
+
+def cmd_osmosis_maintain(args: argparse.Namespace) -> int:
+    from .policies import osmosis
+
+    config = _config()
+    result = osmosis.maintain(config, dry_run=args.dry_run, force=True, report=not args.no_report)
+    print(dumps(result))
+    return 0
+
+
 def cmd_quota(args: argparse.Namespace) -> int:
     config = _config()
     if args.history:
@@ -2197,6 +2239,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_sa_run.add_argument("--poll-seconds", type=int, default=10)
     p_sa_run.add_argument("--max-wait", type=int, default=900)
     p_sa_run.set_defaults(func=cmd_superalpha_run)
+
+    p_osmosis = sub.add_parser("osmosis", help="Osmosis allocation maintenance")
+    osmosis_sub = p_osmosis.add_subparsers(dest="osmosis_command", required=True)
+    p_osmosis_status = osmosis_sub.add_parser(
+        "status", help="Live compliance check of the current allocation"
+    )
+    p_osmosis_status.set_defaults(func=cmd_osmosis_status)
+    p_osmosis_plan = osmosis_sub.add_parser(
+        "plan", help="Compute the target allocation without writing it"
+    )
+    p_osmosis_plan.set_defaults(func=cmd_osmosis_plan)
+    p_osmosis_maintain = osmosis_sub.add_parser(
+        "maintain", help="Repair the allocation and top the points up"
+    )
+    p_osmosis_maintain.add_argument(
+        "--dry-run", action="store_true", help="Print the plan without PATCHing the platform"
+    )
+    p_osmosis_maintain.add_argument(
+        "--no-report", action="store_true", help="Do not write reports/osmosis/<date>.md"
+    )
+    p_osmosis_maintain.set_defaults(func=cmd_osmosis_maintain)
 
     p_agent = sub.add_parser("agent", help="Agent team commands")
     agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)

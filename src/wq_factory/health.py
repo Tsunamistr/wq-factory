@@ -133,6 +133,33 @@ def _agent_run_states(config: Config) -> list[dict[str, Any]]:
     return read_agent_states(config, live_only=True, cleanup=True)
 
 
+def _osmosis_facts(config: Config) -> dict[str, Any]:
+    """Local view of the Osmosis maintenance state (no network calls)."""
+    path = config.data_dir / "osmosis_state.json"
+    if not path.exists():
+        return {"present": False}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"present": False}
+    scopes = state.get("scopes") or {}
+    invalid = [
+        scope
+        for scope, entry in scopes.items()
+        if int(entry.get("points") or 0) != 100_000 or len(entry.get("ids") or {}) < 10
+    ]
+    last = parse_iso(state.get("last_run_at"))
+    return {
+        "present": True,
+        "enabled": bool(config.get("osmosis.enabled", True)),
+        "last_run_at": state.get("last_run_at"),
+        "age_days": (utc_now() - last).days if last else None,
+        "status": state.get("last_status"),
+        "scopes": len(scopes),
+        "invalid_scopes": invalid,
+    }
+
+
 def collect_facts(config: Config) -> dict[str, Any]:
     jobs = _job_counts(config)
     candidates = candidate_counts(config)
@@ -172,6 +199,7 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "quota": latest_quota(config),
         "disk": _disk_facts(config),
         "agent_runs": _agent_run_states(config),
+        "osmosis": _osmosis_facts(config),
         "agent_budget_seconds": float(config.get("agents.timeout_seconds", 600)),
         "agent_loop_repeat_limit": int(config.get("agents.loop_repeat_limit", 3)),
     }
@@ -192,6 +220,26 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
         issues.append(
             {"severity": "critical", "code": "opencode_missing", "message": f"opencode binary missing: {facts.get('opencode_bin')}"}
         )
+    osmosis = facts.get("osmosis") or {}
+    if osmosis.get("present") and osmosis.get("enabled"):
+        if osmosis.get("invalid_scopes"):
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "osmosis_scope_invalid",
+                    "message": "Osmosis scope(s) no longer hold 100k over 10 alphas: "
+                    + ", ".join(osmosis["invalid_scopes"]),
+                }
+            )
+        age = osmosis.get("age_days")
+        if age is not None and age > 10:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "osmosis_stale",
+                    "message": f"Osmosis maintenance last ran {age} days ago",
+                }
+            )
     if facts.get("paused"):
         issues.append({"severity": "info", "code": "paused", "message": "scheduler is paused"})
 
