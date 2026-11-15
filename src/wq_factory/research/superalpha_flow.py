@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from ..config import Config
@@ -375,10 +375,20 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
 
 
 def platform_day(config: Config) -> str:
+    """Current BRAIN day.
+
+    The platform day rolls at 03:00 US/Eastern, not midnight. Using midnight
+    made the worker try submissions against the previous day's exhausted quota
+    for three hours every morning.
+    """
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    return datetime.now(platform_tz).strftime("%Y-%m-%d")
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    now = datetime.now(platform_tz)
+    if now.hour < reset_hour:
+        now -= timedelta(days=1)
+    return now.strftime("%Y-%m-%d")
 
 
 def daily_submission_count(config: Config) -> int:
@@ -460,12 +470,41 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             if name == "SUPER_SUBMISSION" and result != "PASS":
                 return {"status": "skipped", "reason": "platform SuperAlpha daily quota not available"}
             if result in {"FAIL", "ERROR"}:
+                if name in {"SELF_CORRELATION", "PROD_CORRELATION"}:
+                    # Correlations only grow as the submitted pool grows, so
+                    # this variant is permanently unsubmittable. Stop picking
+                    # it every retry window.
+                    reason = f"{name}={result}"
+                    _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+                    logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
+                    return {"status": "rejected", "reason": reason}
                 return {"status": "skipped", "reason": f"check {name} is {result}"}
             if result == "PENDING" and name not in {
                 "SELF_CORRELATION",
                 "PROD_CORRELATION",
             }:
                 return {"status": "skipped", "reason": f"check {name} is pending"}
+    # The platform computes self/prod correlation lazily and only rejects after
+    # a submit call, which would burn the one daily SuperAlpha slot. Gate on the
+    # same thresholds the evaluation stage uses.
+    max_self = float(config.get("superalpha.max_self_correlation", 0.75))
+    max_prod = float(config.get("superalpha.max_prod_correlation", 0.7))
+    for kind, limit in (("self", max_self), ("prod", max_prod)):
+        try:
+            correlation = client.get_correlation(
+                alpha_id, kind, poll_seconds=3.0, max_wait=60.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "skipped", "reason": f"{kind} correlation unavailable: {exc}"}
+        value = correlation.get("max")
+        if value is None:
+            return {"status": "skipped", "reason": f"{kind} correlation still pending"}
+        value = float(value)
+        if value >= limit:
+            reason = f"{kind} correlation {value:.4f} >= {limit:.2f}"
+            _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
+            logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
+            return {"status": "rejected", "reason": reason}
     response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
     body = response.text[:1000]
     if not (200 <= response.status_code < 300):
@@ -512,7 +551,7 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             (utc_now_iso(), utc_now_iso(), alpha_id),
         )
         conn.execute(
-            "UPDATE superalpha_variants SET status = 'SUBMITTED', updated_at = ? WHERE alpha_id = ?",
+            "UPDATE superalpha_variants SET status = 'SUBMITTED', reason = 'submitted', updated_at = ? WHERE alpha_id = ?",
             (utc_now_iso(), alpha_id),
         )
     return {"status": "submitted", "alpha_id": alpha_id, "dateSubmitted": final.get("dateSubmitted")}

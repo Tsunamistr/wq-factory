@@ -367,6 +367,77 @@ class ResearchWorker:
             break
         return row, cooldown_skips, lease_skips
 
+    def _generator_pool_fill(self, rows: list[dict[str, Any]]) -> int:
+        """Fill the NEW buffer with deterministic generator candidates.
+
+        Runs before dataset selection so a lack of eligible/leased datasets
+        (the usual starvation case) does not block the only reliable producer.
+        """
+        pool_low = int(self.config.get("research.generator_pool_low", 80))
+        pool_high = int(self.config.get("research.generator_pool_high", 280))
+        pool_batch = int(self.config.get("research.generator_pool_batch", 200))
+        lease_seconds = int(
+            self.config.get("research.generator_pool_lease_seconds", 300)
+        )
+        current_new = count_new(self.config)
+        if (
+            not bool(self.config.get("research.generator_pool_enabled", True))
+            or pool_batch <= 0
+            or current_new >= pool_low
+            or not self._claim_maintenance("generator_pool", lease_seconds)
+        ):
+            return 0
+        target = min(pool_batch, max(1, pool_high - current_new))
+        added_total = 0
+        seen: set[str] = set()
+        try:
+            from ..research.generator_service import generate_for_dataset
+
+            for row in rows:
+                dataset_id = str(row.get("dataset_id") or "")
+                if not dataset_id or dataset_id in seen:
+                    continue
+                seen.add(dataset_id)
+                if len(seen) > 3:
+                    break
+                generated = generate_for_dataset(
+                    self.config,
+                    dataset_id=dataset_id,
+                    region=str(row.get("region") or "USA"),
+                    delay=int(row.get("delay") or 1),
+                    universe=str(row.get("universe") or "TOP3000"),
+                    limit=target,
+                    seed=int(time.time()),
+                )
+                added = int(generated.get("added") or 0)
+                added_total += added
+                logger.info(
+                    "Generator pool %s: dataset=%s %s generated, %s added (target=%s, new_before=%s, skipped=%s)",
+                    self.worker_name,
+                    dataset_id,
+                    generated.get("generated", 0),
+                    added,
+                    target,
+                    current_new,
+                    generated.get("skipped") or "-",
+                )
+                if added > 0:
+                    break
+                if generated.get("skipped") == "no_fields":
+                    self._used_datasets.add(dataset_id)
+            if added_total == 0:
+                release_lease(
+                    self.config,
+                    self.worker_name,
+                    "__generator_pool__",
+                    "GLOBAL",
+                    0,
+                    "",
+                )
+        except Exception:  # noqa: BLE001
+            logger.exception("Generator pool fill failed")
+        return added_total
+
     def run_once(self, direction: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.paused():
             return {"paused": True, "added": 0}
@@ -397,15 +468,18 @@ class ResearchWorker:
             return {"skipped": "buffer_full", "new": current, "added": 0}
 
         self._cycles += 1
+        # Scan the configured multi-region set even when a direction exists.
+        # The direction's region is prioritised, not used as a hard filter.
+        regions = [
+            str(item).upper()
+            for item in (
+                self.config.get("research.brief_regions")
+                or ["EUR", "GLB", "ASI", "USA"]
+            )
+        ]
         if direction and direction.get("region"):
-            regions = [str(direction["region"]).upper()]
-        else:
-            regions = [
-                str(item).upper()
-                for item in (
-                    self.config.get("research.brief_regions") or ["USA", "EUR", "GLB"]
-                )
-            ]
+            region = str(direction["region"]).upper()
+            regions = [region] + [item for item in regions if item != region]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
         preferred = {
             str(item) for item in (self.config.get("research.preferred_datasets") or [])
@@ -418,11 +492,13 @@ class ResearchWorker:
             if direction
             else (max(8, len(allowlist) * 6) if allowlist else 8)
         )
+        max_alpha_count = self.config.get("research.max_dataset_alpha_count")
         rows = scan_matrix(
             self.config,
             regions=regions,
             max_pairs=int(self.config.get("research.brief_max_pairs", 3)),
             min_coverage=0.6,
+            max_alpha_count=int(max_alpha_count) if max_alpha_count else None,
             limit=scan_limit,
         )
         if direction:
@@ -458,6 +534,10 @@ class ResearchWorker:
                     rows = family_rows
         theme_cache: dict[tuple[str, int], set[str]] = {}
         scored_rows = []
+        skipped_rows = []
+        skip_avg_sharpe = float(
+            self.config.get("research.dataset_skip_avg_sharpe", 0.0)
+        )
         for row in rows:
             theme_key = (str(row["region"]), int(row["delay"]))
             if theme_key not in theme_cache:
@@ -480,16 +560,24 @@ class ResearchWorker:
             max_fitness = float(metrics.get("max_fitness") or 0.0)
             min_best_sharpe = float(self.config.get("research.gating_min_best_sharpe", 1.0))
             min_best_fitness = float(self.config.get("research.gating_min_best_fitness", 0.8))
-            min_evaluated = int(self.config.get("research.gating_min_evaluated", 10))
+            min_evaluated = int(self.config.get("research.gating_min_evaluated", 50))
             promising = max_sharpe >= min_best_sharpe or max_fitness >= min_best_fitness
+            row = dict(row)
+            row["_feedback_score"] = avg_sharpe
+            row["_theme_score"] = (
+                float(self.config.get("research.theme_dataset_boost", 0.5))
+                if str(row["dataset_id"]) in theme_preferred
+                else 0.0
+            )
             if (
                 str(row["dataset_id"]) not in allowlist
                 and str(row["dataset_id"]) not in preferred
                 and str(row["dataset_id"]) not in theme_preferred
                 and evaluated >= min_evaluated
                 and not promising
-                and (avg_sharpe < 0.2 or avg_turnover > 0.8)
+                and (avg_sharpe < skip_avg_sharpe or avg_turnover > 0.8)
             ):
+                skipped_rows.append(row)
                 logger.info(
                     "Skipping dataset %s: evaluated=%s avg_sharpe=%.2f max_sharpe=%.2f max_fitness=%.2f",
                     row["dataset_id"],
@@ -499,14 +587,17 @@ class ResearchWorker:
                     max_fitness,
                 )
                 continue
-            row = dict(row)
-            row["_feedback_score"] = avg_sharpe
-            row["_theme_score"] = (
-                float(self.config.get("research.theme_dataset_boost", 0.5))
-                if str(row["dataset_id"]) in theme_preferred
-                else 0.0
-            )
             scored_rows.append(row)
+        # Never let the feedback gate starve research: if too few datasets
+        # survive, reuse the skipped ones instead of returning no candidates.
+        min_eligible = int(self.config.get("research.min_eligible_datasets", 5))
+        if len(scored_rows) < min_eligible and skipped_rows:
+            logger.info(
+                "Only %s eligible datasets; reusing %s skipped datasets to avoid starvation",
+                len(scored_rows),
+                len(skipped_rows),
+            )
+            scored_rows.extend(skipped_rows)
         scored_rows.sort(
             key=lambda item: item.get("score", 0)
             + 0.1 * item.get("_feedback_score", 0)
@@ -517,6 +608,10 @@ class ResearchWorker:
         if not candidates:
             candidates = scored_rows
             self._used_datasets.clear()
+        # Fill the NEW buffer before the dataset lease/cooldown gate. A dataset
+        # outage must not stop the deterministic generator.
+        if scored_rows:
+            self._generator_pool_fill(list(candidates or scored_rows))
         if not candidates:
             added = self._fallback_templates(direction)
             return {"added": added, "source": "template", "reason": "no_matrix_rows"}
@@ -624,78 +719,42 @@ class ResearchWorker:
             or configured_neutralization
         )
         dataset_ids = [row["dataset_id"]]
+        secondary = None
         if bool(self.config.get("research.multi_dataset_enabled", True)):
             secondary = next(
-                (item for item in candidates[1:] if item["dataset_id"] != row["dataset_id"]),
+                (
+                    item
+                    for item in candidates[1:]
+                    if item["dataset_id"] != row["dataset_id"]
+                    and item.get("region") == row.get("region")
+                    and item.get("delay") == row.get("delay")
+                    and item.get("universe") == row.get("universe")
+                ),
                 None,
             )
             if secondary:
                 dataset_ids.append(secondary["dataset_id"])
 
-        # Deterministic pool fill first, before the LLM brief. The target is a
-        # buffer range, not a fixed per-cycle count: fill to generator_pool_high
-        # when NEW falls below generator_pool_low, then let the simulator drain
-        # the pool over time.
-        generator_added = 0
-        pool_low = int(self.config.get("research.generator_pool_low", 80))
-        pool_high = int(self.config.get("research.generator_pool_high", 280))
-        pool_batch = int(self.config.get("research.generator_pool_batch", 200))
-        pool_lease = int(
-            self.config.get("research.generator_pool_lease_seconds", 300)
-        )
-        current_new = count_new(self.config)
-        if (
-            bool(self.config.get("research.generator_pool_enabled", True))
-            and pool_batch > 0
-            and current_new < pool_low
-            and self._claim_maintenance("generator_pool", pool_lease)
-        ):
-            target = min(pool_batch, max(1, pool_high - current_new))
+        # Deterministic pool fill first, before the LLM brief. The early
+        # call above normally already filled the buffer; this keeps the
+        # selected row's context in the mix when the lease is still free.
+        generator_added = self._generator_pool_fill([row] + list(candidates))
+        if secondary and bool(self.config.get("research.cross_dataset_enabled", True)):
             try:
-                from ..research.generator_service import generate_for_dataset
+                from ..research.generator_service import generate_cross_dataset
 
-                pool_rows = [row]
-                for candidate in candidates:
-                    if len(pool_rows) >= 3:
-                        break
-                    if candidate.get("dataset_id") != row.get("dataset_id"):
-                        pool_rows.append(candidate)
-                for pool_row in pool_rows:
-                    generated = generate_for_dataset(
-                        self.config,
-                        dataset_id=str(pool_row["dataset_id"]),
-                        region=str(pool_row["region"]),
-                        delay=int(pool_row["delay"]),
-                        universe=str(pool_row["universe"]),
-                        limit=target,
-                        seed=int(time.time()),
-                    )
-                    generator_added = int(generated.get("added") or 0)
-                    logger.info(
-                        "Generator pool %s: dataset=%s %s generated, %s added (target=%s, new_before=%s, skipped=%s)",
-                        self.worker_name,
-                        pool_row["dataset_id"],
-                        generated.get("generated", 0),
-                        generator_added,
-                        target,
-                        current_new,
-                        generated.get("skipped") or "-",
-                    )
-                    if generator_added > 0:
-                        break
-                    if generated.get("skipped") == "no_fields":
-                        self._used_datasets.add(str(pool_row["dataset_id"]))
-                if generator_added == 0:
-                    release_lease(
-                        self.config,
-                        self.worker_name,
-                        "__generator_pool__",
-                        "GLOBAL",
-                        0,
-                        "",
-                    )
+                cross = generate_cross_dataset(
+                    self.config,
+                    primary_dataset=str(row["dataset_id"]),
+                    secondary_dataset=str(secondary["dataset_id"]),
+                    region=str(row["region"]),
+                    delay=int(row["delay"]),
+                    universe=str(row["universe"]),
+                    limit=int(self.config.get("research.cross_dataset_limit", 12)),
+                )
+                generator_added += int(cross.get("added") or 0)
             except Exception:  # noqa: BLE001
-                logger.exception("Generator pool fill failed")
+                logger.exception("Cross-dataset generation failed")
 
         llm_interval = int(
             self.config.get("research.llm_brief_interval_seconds", 1800)

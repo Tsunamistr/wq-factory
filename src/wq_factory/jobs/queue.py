@@ -210,6 +210,15 @@ class JobQueue:
             logger.info("Enqueued %s %s", job_type, job_id)
             return job_id
 
+    def has_idempotency_key(self, key: str) -> bool:
+        with connection(self.config) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM jobs WHERE idempotency_key = ? LIMIT 1", (key,)
+                ).fetchone()
+                is not None
+            )
+
     def get(self, job_id: str) -> dict[str, Any] | None:
         with connection(self.config) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

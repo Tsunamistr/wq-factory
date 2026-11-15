@@ -79,6 +79,25 @@ def test_catalog_has_expected_generators():
     assert "vector" not in DEFAULT_GENERATORS
 
 
+def test_order_ladder_defaults_to_first_order_probe():
+    items = _generate(generators=["order_ladder"], limit=40, windows=(22, 66))
+    patterns = {str(item["pattern"]) for item in items}
+    assert patterns
+    assert all(pattern.startswith("order1_") for pattern in patterns)
+    for item in items:
+        assert lint_expression(item["expression"]).ok
+
+
+def test_order_ladder_can_expand_to_three_orders():
+    items = _generate(
+        generators=["order_ladder"], limit=40, windows=(22, 66), max_ladder_order=3
+    )
+    patterns = {str(item["pattern"]) for item in items}
+    assert any(pattern.startswith("order1_ts") for pattern in patterns)
+    assert any(pattern.startswith("order2_") for pattern in patterns)
+    assert any(pattern.startswith("order3_") for pattern in patterns)
+
+
 def test_first_order_is_deterministic_and_valid():
     first = _generate(generators=["first_order"], windows=(20, 60))
     second = _generate(generators=["first_order"], windows=(20, 60))

@@ -27,6 +27,7 @@ from ..research.superalpha_flow import (
     enqueue_variants,
     evaluate_superalpha,
     monitor_superalphas,
+    platform_day,
     submit_superalpha,
 )
 from ..research.superalpha_research import generate_research_variants
@@ -101,13 +102,24 @@ class SuperAlphaWorker:
                         "ORDER BY score DESC LIMIT 1"
                     ).fetchone()
                 if row and row["alpha_id"]:
-                    self.queue.enqueue(
-                        JOB_SUPER_SUBMIT,
-                        {"alpha_id": row["alpha_id"]},
-                        priority=15,
-                        idempotency_key=f"super-submit:{row['alpha_id']}:{utc_now_iso()[:10]}",
+                    retry_seconds = max(60, int(retry_seconds))
+                    # Key by BRAIN day and retry bucket: the previous UTC-date
+                    # key was created before 03:00 ET, so it deduped every
+                    # attempt for the new platform day and the worker retried
+                    # the already-finished job in a tight loop.
+                    bucket = int(now.timestamp() // retry_seconds)
+                    key = (
+                        f"super-submit:{row['alpha_id']}:"
+                        f"{platform_day(self.config)}:{bucket}"
                     )
-                    logger.info("Enqueued SUPER_SUBMIT for READY %s", row["alpha_id"])
+                    if not self.queue.has_idempotency_key(key):
+                        self.queue.enqueue(
+                            JOB_SUPER_SUBMIT,
+                            {"alpha_id": row["alpha_id"]},
+                            priority=15,
+                            idempotency_key=key,
+                        )
+                        logger.info("Enqueued SUPER_SUBMIT for READY %s", row["alpha_id"])
 
     # --- control jobs -------------------------------------------------------
 

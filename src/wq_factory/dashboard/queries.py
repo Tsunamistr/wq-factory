@@ -659,11 +659,15 @@ def _candidate_rows(conn: sqlite3.Connection, limit: int = 5) -> list[dict[str, 
 
 
 def superalpha_daily_count(conn: sqlite3.Connection, config: Config) -> int:
-    """SuperAlpha submissions made on the current platform day."""
+    """SuperAlpha submissions made on the current BRAIN day (03:00 ET roll)."""
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    today = datetime.now(platform_tz).strftime("%Y-%m-%d")
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    now = datetime.now(platform_tz)
+    if now.hour < reset_hour:
+        now -= timedelta(days=1)
+    today = now.strftime("%Y-%m-%d")
     count = 0
     for row in conn.execute(
         "SELECT submitted_at FROM superalphas WHERE submitted_at IS NOT NULL"
@@ -716,7 +720,11 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    platform_day = datetime.now(platform_tz).strftime("%Y-%m-%d")
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    platform_now = datetime.now(platform_tz)
+    if platform_now.hour < reset_hour:
+        platform_now -= timedelta(days=1)
+    platform_day = platform_now.strftime("%Y-%m-%d")
     super_total = superalpha_daily_count(conn, config)
     super_active = int(
         (

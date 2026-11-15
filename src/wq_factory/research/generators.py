@@ -360,6 +360,7 @@ MECHANISM_BONUS: dict[str, float] = {
     "relative": 1.10,
     "residual": 1.20,
     "pair": 1.10,
+    "ladder": 1.15,
 }
 
 
@@ -384,6 +385,12 @@ GENERATORS: tuple[GeneratorSpec, ...] = (
         "first_order",
         "Parameterised time-series operators (ts_moment, ts_percentage, ...).",
         "revision",
+    ),
+    GeneratorSpec(
+        "order_ladder",
+        "first_order",
+        "Time-series vs cross-sectional operator ladder: order 1, then a complementary wrap up to order 3.",
+        "ladder",
     ),
     GeneratorSpec(
         "group",
@@ -790,6 +797,93 @@ def _first_order_items(
                             "revision",
                             1.0,
                         )
+        per_field.append(items)
+    return _interleave(per_field, 5000)
+
+
+def _order_ladder_items(
+    fields: Sequence[dict[str, Any]],
+    *,
+    settings: dict[str, Any],
+    known_operators: set[str],
+    dataset_fields: set[str],
+    operator_specs: dict[str, Any] | None,
+    windows: Sequence[int],
+    max_operators: int,
+    max_fields: int,
+    dataset_id: str | None,
+    rationale: str,
+    max_order: int = 1,
+) -> list[dict[str, Any]]:
+    """Build an explicit time-series / cross-sectional operator ladder.
+
+    Order 1 tests the field with a single operator. Order 2 wraps the first
+    signal with the complementary class, and order 3 adds a group transform.
+    By default only order 1 is generated: it is a cheap probe, while order 2/3
+    expansion is reserved for fields that already showed a signal.
+    """
+    ladder_windows = tuple(int(value) for value in (windows or (22, 66)) if int(value) > 0)[:2]
+    if not ladder_windows:
+        ladder_windows = (22, 66)
+    per_field: list[list[dict[str, Any]]] = []
+    for field in fields:
+        field_id = str(field.get("id") or "")
+        if not field_id:
+            continue
+        base = _field_score(field)
+        items: list[dict[str, Any]] = []
+        seen_local: set[str] = set()
+
+        def add(expression: str, pattern: str, bonus: float) -> None:
+            normalized = normalize_expression(expression)
+            if normalized in seen_local:
+                return
+            seen_local.add(normalized)
+            item = _make_item(
+                normalized,
+                settings=settings,
+                known_operators=known_operators,
+                dataset_fields=dataset_fields,
+                operator_specs=operator_specs,
+                max_operators=max_operators,
+                max_fields=max_fields,
+                generator="order_ladder",
+                pattern=pattern,
+                mechanism="ladder",
+                field_id=field_id,
+                score=base + bonus,
+                dataset_id=dataset_id,
+                rationale=rationale,
+                priority=58,
+            )
+            if item:
+                items.append(item)
+
+        for window in ladder_windows:
+            ts = f"ts_zscore({field_id}, {window})"
+            ts_rank = f"ts_rank({field_id}, {window})"
+            # Order 1: single time-series or cross-sectional operator.
+            add(ts, f"order1_ts:{window}", 1.25)
+            add(ts_rank, f"order1_ts_rank:{window}", 1.05)
+            add(f"rank({field_id})", "order1_cs:rank", 1.05)
+            add(f"zscore({field_id})", "order1_cs:zscore", 0.95)
+            # Order 2: wrap with the complementary class.
+            if max_order >= 2:
+                add(f"rank({ts})", f"order2_cs(ts):{window}", 1.35)
+                add(f"ts_zscore(rank({field_id}), {window})", f"order2_ts(cs):{window}", 1.35)
+                add(f"group_rank({ts}, sector)", f"order2_group(ts):{window}", 1.30)
+            # Order 3: add the remaining transform layer.
+            if max_order >= 3:
+                add(
+                    f"group_rank(ts_zscore(rank({field_id}), {window}), sector)",
+                    f"order3_group(ts(cs)):{window}",
+                    1.45,
+                )
+                add(
+                    f"ts_zscore(group_rank({ts_rank}, industry), {window})",
+                    f"order3_ts(group(ts)):{window}",
+                    1.45,
+                )
         per_field.append(items)
     return _interleave(per_field, 5000)
 
@@ -1210,6 +1304,7 @@ def generate(
     seed_per_field: int = 2,
     seed: int = 0,
     custom_priority: int | None = None,
+    max_ladder_order: int = 1,
 ) -> list[dict[str, Any]]:
     """Expand research inputs into a pruned, diverse candidate batch.
 
@@ -1314,6 +1409,25 @@ def generate(
             item["score"] += feedback_bonus.get("first_order_param", 0.0)
         generated["first_order_param"] = items
         auto_seeds.extend(_pick_seeds(items, max(1, seed_per_field - 1)))
+
+    if "order_ladder" in names:
+        items = _order_ladder_items(
+            ranked_fields,
+            settings=settings,
+            known_operators=known_operators,
+            dataset_fields=dataset_fields,
+            operator_specs=operator_specs,
+            windows=windows,
+            max_operators=max_operators,
+            max_fields=max_fields,
+            dataset_id=dataset_id,
+            rationale=rationale,
+            max_order=max_ladder_order,
+        )
+        for item in items:
+            item["score"] += feedback_bonus.get("order_ladder", 0.0)
+        generated["order_ladder"] = items
+        auto_seeds.extend(_pick_seeds(items, max(1, seed_per_field)))
 
     if "vector" in names:
         items = _vector_items(

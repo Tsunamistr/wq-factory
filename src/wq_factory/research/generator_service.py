@@ -274,6 +274,7 @@ def generate_for_dataset(
         seed_per_field=int(config.get("research.generator_seed_per_field", 2)),
         seed=seed,
         custom_priority=priority,
+        max_ladder_order=int(config.get("research.order_ladder_max_order", 1)),
     )
 
     context = {
@@ -341,4 +342,125 @@ def generate_for_dataset(
         "generators": list(dict.fromkeys(item["generator"] for item in items)),
         "context": context,
         "items": items[:50],
+    }
+
+
+def generate_cross_dataset(
+    config: Config,
+    *,
+    primary_dataset: str,
+    secondary_dataset: str,
+    region: str = "USA",
+    delay: int = 1,
+    universe: str = "TOP3000",
+    limit: int = 12,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Pair fields from two datasets that live in the same region/delay.
+
+    Single-field transforms saturate quickly; cross-dataset spreads and
+    time-series correlations are a cheaper source of differentiated signals.
+    """
+    if (config.data_dir / "PAUSED").exists():
+        return {"added": 0, "generated": 0, "skipped": "paused"}
+    if quota_feedback.hold_active(config):
+        return {"added": 0, "generated": 0, "skipped": "quota_hold"}
+    if not runtime_control.research_enabled(config):
+        return {"added": 0, "generated": 0, "skipped": "research_disabled"}
+    max_buffer = int(config.get("research.generator_max_new_buffer", 2000))
+    if count_new(config) >= max_buffer:
+        return {"added": 0, "generated": 0, "skipped": "candidate_buffer_full"}
+
+    primary = build_generation_inputs(
+        config,
+        dataset_id=primary_dataset,
+        region=region,
+        delay=delay,
+        universe=universe,
+        max_fields=12,
+    )
+    secondary_fields = scan_fields(
+        config,
+        dataset_id=secondary_dataset,
+        region=region,
+        delay=delay,
+        universe=universe,
+        limit=12,
+    )
+    first = [str(field["id"]) for field in primary["fields"][:3] if field.get("id")]
+    second = [str(field["id"]) for field in secondary_fields[:3] if field.get("id")]
+    windows = [
+        int(value)
+        for value in (config.get("research.generator_windows") or [5, 22])[:2]
+    ]
+    settings = primary["settings"]
+    items: list[dict[str, Any]] = []
+    for f1 in first:
+        for f2 in second:
+            expression = (
+                f"group_neutralize(subtract(rank({f1}), rank({f2})), sector)"
+            )
+            items.append({"expression": expression, "settings": settings})
+            items.append(
+                {
+                    "expression": (
+                        f"divide(subtract(rank({f1}), rank({f2})), "
+                        f"add(rank({f1}), rank({f2})))"
+                    ),
+                    "settings": settings,
+                }
+            )
+            items.append(
+                {
+                    "expression": (
+                        f"group_rank(divide(rank({f1}), add(rank({f2}), 0.01)), industry)"
+                    ),
+                    "settings": settings,
+                }
+            )
+            for window in windows:
+                items.append(
+                    {"expression": f"ts_corr({f1}, {f2}, {window})", "settings": settings}
+                )
+                items.append(
+                    {
+                        "expression": f"ts_covariance({f1}, {f2}, {window})",
+                        "settings": settings,
+                    }
+                )
+    if not items:
+        return {
+            "added": 0,
+            "generated": 0,
+            "skipped": "no_fields",
+            "primary": primary_dataset,
+            "secondary": secondary_dataset,
+        }
+    items = items[: max(1, int(limit))]
+    added = add_candidates(
+        config,
+        items,
+        source="generator_cross",
+        direction_id=(primary.get("direction") or {}).get("id"),
+        dataset_id=primary_dataset,
+        dataset_ids=[primary_dataset, secondary_dataset],
+        region=str(region or "USA").upper(),
+        delay=int(delay),
+        universe=universe,
+        priority=int(config.get("research.generator_priority", 55)) - 2,
+    )
+    logger.info(
+        "Cross-dataset generator %s x %s region=%s generated=%s added=%s",
+        primary_dataset,
+        secondary_dataset,
+        region,
+        len(items),
+        added,
+    )
+    return {
+        "added": added,
+        "generated": len(items),
+        "primary": primary_dataset,
+        "secondary": secondary_dataset,
+        "region": region,
     }

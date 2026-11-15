@@ -4,7 +4,12 @@ from wq_factory.scheduler import Scheduler
 
 def test_scheduler_plans_one_batch(config):
     config.data.setdefault("research", {}).update(
-        {"daily_batch_limit": 1, "daily_simulation_budget": 10}
+        {
+            "daily_batch_limit": 1,
+            "daily_simulation_budget": 10,
+            "region_priority": ["USA"],
+            "category_rotation": ["fundamental"],
+        }
     )
     config.data.setdefault("simulation", {}).update(
         {"batch_size": 2, "batch_concurrency": 1}

@@ -114,6 +114,39 @@ scheduler:
   reserve_priority_slots: 1
   generate_reports: true
 
+# Osmosis point allocation (consultant quality multiplier).
+# A scope is region x delay; every configured scope needs exactly 100,000
+# points over at least 10 alphas, and at least 3 scopes must be configured or
+# the Daily Osmosis Rank stays blank (multiplier = 1.0). The platform locks the
+# configuration on Sunday 23:59 EST, so the maintenance run happens on Sunday
+# morning local time.
+osmosis:
+  enabled: true
+  auto_apply: true
+  weekday: 6            # 0 = Monday ... 6 = Sunday (local time)
+  run_after: "08:00"    # local time; lock is Sunday 23:59 EST = Monday 12:59 CST
+  min_scopes: 3
+  max_scopes: 4
+  target_alphas_per_scope: 15
+  family_cap: 2
+  super_alpha_cap: 3
+  max_weight: 0.12
+  min_weight: 0.035
+  weight_blend: 0.5     # 0 = pure score weights, 1 = keep current weights
+  max_turnover: 0.40
+  turnover_penalty: 1.6
+  min_alpha_score: 0.0
+  drop_score: -0.75
+  swap_min_gain: 0.5
+  max_swaps_per_scope: 2
+  os_cache_ttl_days: 30
+  max_os_fetches_per_run: 60
+  patch_gap_seconds: 1.0
+  report: true
+  # A failed run is retried later the same day instead of skipping a week.
+  max_attempts: 3
+  retry_minutes: 45
+
 agents:
   enabled: true
   plan_expressions: false
@@ -172,17 +205,43 @@ research:
   active_direction_budget: 0.8
   exploration_budget: 0.2
   direction_min_days: 1
-  direction_no_submittable_days: 3
+  direction_no_submittable_days: 1
   daily_simulation_budget: 5000
   # 0 means unlimited (the 5000 budget is the real cap).
   daily_batch_limit: 0
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   papers_dir: papers
   explorer_enabled: true
+  # USA is the most crowded region; rotate toward EUR/GLB/ASI first.
+  region_priority: [EUR, DEU, GBR, GLB, ASI, USA]
+  category_rotation: [analyst, fundamental, model, pv]
+  region_universes:
+    EUR: TOP2500
+    DEU: TOP500
+    GBR: TOP700
+    GLB: TOP3000
+    ASI: MINVOL1M
+    USA: TOP3000
+  # Candidate priority penalty: higher = researched later.
+  region_priority_penalty:
+    USA: 30
+    EUR: 0
+    GLB: 0
+    ASI: 5
   exploration_regions: [EUR, GLB, ASI]
   exploration_every_n_cycles: 5
   parallel_workers: 2
   dataset_cooldown_minutes: 60
+  # Skip a dataset only after a fair sample and only when it truly looks dead.
+  gating_min_evaluated: 50
+  dataset_skip_avg_sharpe: 0.0
+  min_eligible_datasets: 5
+  # Prefer newer / less crowded datasets (low alphaCount).
+  max_dataset_alpha_count: 20000
+  # Ladder is a first-order probe; expand to order 2/3 only for promising fields.
+  order_ladder_max_order: 1
+  cross_dataset_enabled: true
+  cross_dataset_limit: 12
   lease_ttl_seconds: 1800
   explorer_start_delay_seconds: 45
   explorer_interval_seconds: 21600
@@ -190,9 +249,9 @@ research:
   context_compact: true
   brief_enabled: false
   brief_interval_seconds: 3600
-  brief_regions: [USA, EUR, GLB]
-  brief_max_pairs: 3
-  direction_scan_limit: 40
+  brief_regions: [EUR, DEU, GBR, GLB, ASI, USA]
+  brief_max_pairs: 6
+  direction_scan_limit: 80
   expand_on_starvation: true
   idea_first_enabled: true
   brief_max_fields: 12
@@ -291,7 +350,7 @@ research:
     - analyst_revision_horizons
     - analyst_factor_signals
     - analyst_earnings_ibes
-  preferred_dataset_boost: 0.5
+  preferred_dataset_boost: 0.0
   dataset_allowlist:
     - sentiment23
     - news_sentiment_dl
@@ -304,6 +363,9 @@ superalpha:
   enabled: true
   auto_submit: true
   daily_max: 1
+  # The BRAIN submission day rolls at 03:00 US/Eastern, not midnight.
+  daily_reset_tz: America/New_York
+  daily_reset_hour: 3
   submit_retry_seconds: 900
   max_concurrent: 1
   combined_max_concurrent: 8

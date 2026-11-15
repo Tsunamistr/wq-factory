@@ -9,7 +9,7 @@ import signal
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ from .llm.schedule import llm_allowed
 from .logging import get_logger
 from .notifications import alert
 from .platform.client import PlatformClient
-from .policies import budget, quota, quota_feedback, runtime_control, submission
+from .policies import budget, osmosis, quota, quota_feedback, runtime_control, submission
 from .policies.direction import recompute_direction_stats
 from .reporting.curator import curate_daily
 from .research.brief import run_brief
@@ -101,6 +101,11 @@ class Scheduler:
         )
         self._director_future: Future | None = None
         self._director_lock = threading.Lock()
+        self._osmosis_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="wq-osmosis"
+        )
+        self._osmosis_future: Future | None = None
+        self._osmosis_lock = threading.Lock()
 
     # --- state --------------------------------------------------------------
 
@@ -135,6 +140,10 @@ class Scheduler:
             self._director_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
             logger.debug("Director pool shutdown failed", exc_info=True)
+        try:
+            self._osmosis_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001
+            logger.debug("Osmosis pool shutdown failed", exc_info=True)
         for worker in self._workers:
             try:
                 worker.stop()
@@ -142,6 +151,31 @@ class Scheduler:
                 logger.debug("Worker stop failed", exc_info=True)
 
     # --- direction ----------------------------------------------------------
+
+    def _research_regions(self) -> list[str]:
+        return [
+            str(item).upper()
+            for item in (
+                self.config.get("research.region_priority")
+                or ["EUR", "GLB", "ASI", "USA"]
+            )
+        ]
+
+    def _research_categories(self) -> list[str]:
+        return [
+            str(item).lower()
+            for item in (
+                self.config.get("research.category_rotation")
+                or ["analyst", "fundamental", "model", "pv"]
+            )
+        ]
+
+    def _region_universe(self, region: str) -> str:
+        mapping = self.config.get("research.region_universes") or {}
+        return str(
+            mapping.get(region)
+            or self.config.simulation_defaults.get("universe", "TOP3000")
+        )
 
     def ensure_direction(self) -> dict[str, Any] | None:
         active = get_active_direction(self.config)
@@ -155,18 +189,19 @@ class Scheduler:
             return direction
 
         defaults = self.config.simulation_defaults
-        region = str(defaults.get("region", "USA"))
+        region = self._research_regions()[0]
+        family = self._research_categories()[0]
         delay = int(defaults.get("delay", 1))
-        universe = str(defaults.get("universe", "TOP3000"))
+        universe = self._region_universe(region)
         direction = create_direction(
             self.config,
             region=region,
             delay=delay,
             universe=universe,
-            dataset_family="fundamental",
-            target_pyramids=[f"{region}/D{delay}/FUNDAMENTAL"],
-            hypothesis_family="value_quality",
-            thesis="Default bootstrap direction: fundamental value/quality.",
+            dataset_family=family,
+            target_pyramids=[f"{region}/D{delay}/{family.upper()}"],
+            hypothesis_family=family,
+            thesis=f"Bootstrap direction: {region} {family}.",
             status=STATUS_ACTIVE,
         )
         logger.info("Created bootstrap direction %s", direction["id"])
@@ -177,21 +212,24 @@ class Scheduler:
         if candidates:
             return candidates[0]
         defaults = self.config.simulation_defaults
-        region = str(defaults.get("region", "USA"))
+        regions = self._research_regions()
+        categories = self._research_categories()
+        count = int(self._state.get("direction_count", 0))
+        region = regions[count % len(regions)]
+        family = categories[(count // len(regions)) % len(categories)]
         delay = int(defaults.get("delay", 1))
-        universe = str(defaults.get("universe", "TOP3000"))
-        family = "quality" if (self._state.get("direction_count", 0) % 2 == 0) else "value"
+        universe = self._region_universe(region)
         direction = create_direction(
             self.config,
             region=region,
             delay=delay,
             universe=universe,
             dataset_family=family,
-            target_pyramids=[f"{region}/D{delay}/FUNDAMENTAL"],
+            target_pyramids=[f"{region}/D{delay}/{family.upper()}"],
             hypothesis_family=family,
-            thesis=f"Auto-created next direction: {family}.",
+            thesis=f"Auto-created next direction: {region} {family}.",
         )
-        self._state["direction_count"] = int(self._state.get("direction_count", 0)) + 1
+        self._state["direction_count"] = count + 1
         return direction
 
     def check_switch(self, now: datetime | None = None) -> bool:
@@ -926,6 +964,79 @@ class Scheduler:
 
     # --- tick ---------------------------------------------------------------
 
+    def maybe_maintain_osmosis(self) -> dict[str, Any] | None:
+        """Weekly Osmosis repair on a background thread.
+
+        The platform snapshots the allocation on Sunday 23:59 EST, so the job
+        runs on the configured weekday morning (local time) and is idempotent:
+        a valid configuration is left untouched.
+        """
+        if not bool(self.config.get("osmosis.enabled", True)):
+            return None
+        if self.dry_run or self.paused():
+            return None
+        now = local_now()
+        weekday = int(self.config.get("osmosis.weekday", 6))
+        run_after = str(self.config.get("osmosis.run_after", "08:00"))
+        try:
+            hour, minute = [int(part) for part in run_after.split(":", 1)]
+        except ValueError:
+            hour, minute = 8, 0
+        if now.weekday() != weekday or (now.hour, now.minute) < (hour, minute):
+            return None
+        today = now.strftime("%Y-%m-%d")
+        if self._state.get("last_osmosis_run") == today:
+            return None
+        retry_after = parse_iso(self._state.get("osmosis_retry_after"))
+        if retry_after is not None and utc_now() < retry_after:
+            return None
+        with self._osmosis_lock:
+            if self._osmosis_future is not None and not self._osmosis_future.done():
+                return {"scheduled": False, "inflight": True}
+            self._state["last_osmosis_run"] = today
+            self._state["osmosis_attempts"] = 0
+            self._state["osmosis_retry_after"] = None
+            self._save_state()
+            try:
+                self._osmosis_future = self._osmosis_pool.submit(self._run_osmosis)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not schedule Osmosis maintenance: %s", exc)
+                return None
+        return {"scheduled": True}
+
+    def _run_osmosis(self) -> dict[str, Any] | None:
+        auto_apply = bool(self.config.get("osmosis.auto_apply", True))
+        try:
+            result = osmosis.maintain(self.config, dry_run=not auto_apply)
+            logger.info("Osmosis maintenance: %s", result)
+            if result.get("problems"):
+                # The plan could not be validated: retry later today, a
+                # transient platform hiccup may be the cause.
+                self._schedule_osmosis_retry()
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Osmosis maintenance failed")
+            alert(self.config, "ERROR", "osmosis_failed", str(exc)[:500])
+            self._schedule_osmosis_retry()
+            return {"error": str(exc)[:500]}
+
+    def _schedule_osmosis_retry(self) -> None:
+        """Allow a couple of retries per Sunday instead of skipping a week."""
+        with self._osmosis_lock:
+            attempts = int(self._state.get("osmosis_attempts") or 0) + 1
+            self._state["osmosis_attempts"] = attempts
+            self._state["last_osmosis_run"] = None
+            if attempts >= int(self.config.get("osmosis.max_attempts", 3)):
+                # Give up for this week; the weekly report keeps the failure.
+                self._state["last_osmosis_run"] = local_now().strftime("%Y-%m-%d")
+                self._state["osmosis_retry_after"] = None
+            else:
+                retry_at = utc_now().replace(microsecond=0) + timedelta(
+                    minutes=int(self.config.get("osmosis.retry_minutes", 45))
+                )
+                self._state["osmosis_retry_after"] = retry_at.isoformat(timespec="seconds")
+            self._save_state()
+
     def tick(self) -> dict[str, Any]:
         if bool(self.config.get("quota.feedback_enabled", True)):
             quota_feedback.sync(self.config)
@@ -949,6 +1060,7 @@ class Scheduler:
         checks = self.enqueue_checks()
         submissions = self.submit_due()
         reports = self.maybe_generate_reports()
+        osmosis_run = self.maybe_maintain_osmosis()
         self._state["last_tick_at"] = utc_now_iso()
         self._save_state()
         return {
@@ -963,6 +1075,7 @@ class Scheduler:
             "prefiltered": checks["rejected"],
             "enqueued_submissions": submissions,
             "reports": reports,
+            "osmosis": osmosis_run,
             "dry_run": self.dry_run,
         }
 
