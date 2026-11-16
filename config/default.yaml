@@ -81,6 +81,8 @@ submission:
   dry_run: false
   daily_min: 1
   daily_max: 4
+  # Platform alpha ids kept out of automatic submission for manual review.
+  hold_platform_alphas: []
   # Primary cutoff is derived from X-Ratelimit-Reset (quota reset time).
   cutoff_mode: quota_reset
   cutoff_lead_seconds: 21600
@@ -106,6 +108,10 @@ checks:
   prefilter_min_fitness: 0.4
   enqueue_interval_seconds: 300
   min_interval_seconds: 10
+  # Only check alphas that can match the current theme calendar. The weekly
+  # Power Pool theme currently requires GLB/D1 + AMER Sharpe > 1; checking
+  # every region wastes the check queue and always fails.
+  theme_only: true
 
 scheduler:
   tick_seconds: 30

@@ -54,6 +54,7 @@ from .policies.direction import recompute_direction_stats
 from .reporting.curator import curate_daily
 from .research.brief import run_brief
 from .research.matrix import scan as scan_matrix
+from .research.themes import active_themes
 from .reporting.generate import (
     generate_cycle_report,
     generate_direction_report,
@@ -746,7 +747,7 @@ class Scheduler:
         if signature == last_signature and elapsed is not None and elapsed < interval:
             return {"enqueued": 0, "rejected": 0, "skipped": "pool_unchanged"}
         query = """
-            SELECT a.id, a.platform_alpha_id
+            SELECT a.id, a.platform_alpha_id, a.settings_json
             FROM alphas a
             WHERE a.status = 'SIMULATED'
               AND a.platform_alpha_id IS NOT NULL
@@ -768,6 +769,51 @@ class Scheduler:
             pre_score = score_alpha(self.config, is_metrics)
             scored_rows.append((pre_score, row, raw, is_metrics))
         scored_rows.sort(key=lambda item: item[0], reverse=True)
+
+        # The weekly Power Pool theme is the only thing a check can submit
+        # into. Checking other regions/delays just wastes the queue and always
+        # fails the theme test.
+        if bool(self.config.get("checks.theme_only", False)):
+            theme_keys: dict[tuple[str, int], dict[str, Any]] = {}
+            for theme in active_themes(self.config):
+                region = str(theme.get("region") or "").upper()
+                delay = theme.get("delay")
+                if not region or delay is None:
+                    continue
+                theme_keys[(region, int(delay))] = theme
+            if not theme_keys:
+                logger.warning(
+                    "checks.theme_only is enabled but no theme is active; skipping checks"
+                )
+                return {"enqueued": 0, "rejected": 0, "skipped": "no_active_theme"}
+            filtered = []
+            for item in scored_rows:
+                _pre_score, row, _raw, is_metrics = item
+                settings = loads(row["settings_json"], {}) or {}
+                try:
+                    key = (
+                        str(settings.get("region") or "").upper(),
+                        int(settings.get("delay") or 0),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                theme = theme_keys.get(key)
+                if theme is None:
+                    continue
+                need_amer = theme.get("requires_amer_sharpe")
+                if need_amer is not None and key[0] == "GLB":
+                    amer = float(
+                        (is_metrics.get("glbAmer") or {}).get("sharpe") or 0.0
+                    )
+                    if amer <= float(need_amer):
+                        continue
+                filtered.append(item)
+            scored_rows = filtered
+            logger.info(
+                "Theme filter: %s matching alphas (themes=%s)",
+                len(scored_rows),
+                ", ".join(f"{r}/D{d}" for r, d in sorted(theme_keys)),
+            )
 
         enqueued = 0
         rejected_hard = 0

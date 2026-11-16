@@ -117,43 +117,22 @@ class CheckWorker:
         if not platform_alpha_id:
             raise ValueError(f"Alpha {alpha_id} has no platform_alpha_id")
 
-        # Time the platform-check wait from the first time we actually looked
-        # at this alpha, not from enqueue time. Otherwise a busy check queue
-        # kills strong alphas before their turn.
+        # A slow platform check (correlations can stay PENDING for hours) must
+        # never kill the alpha. Reset the deadline and try again later.
         created = parse_iso(job.get("started_at") or job.get("created_at"))
         if created and (utc_now() - created).total_seconds() > self.pending_timeout:
-            raw = get_latest_simulation_result(self.config, alpha_id) or {}
-            is_metrics = raw.get("is") or {}
-            quality = score_alpha(self.config, is_metrics)
-            save_evaluation(
-                self.config,
-                {
-                    "id": f"EV-TIMEOUT-{alpha_id}",
-                    "alpha_id": alpha_id,
-                    "hard_gate": "FAIL",
-                    "tier": "C",
-                    "quality_score": quality,
-                    "sharpe": is_metrics.get("sharpe"),
-                    "fitness": is_metrics.get("fitness"),
-                    "returns": is_metrics.get("returns"),
-                    "turnover": is_metrics.get("turnover"),
-                    "drawdown": is_metrics.get("drawdown"),
-                    "margin": is_metrics.get("margin"),
-                    "checks_summary": {"timeout": True},
-                    "reason": "platform check unavailable before timeout",
-                    "decision": "kill",
-                },
+            self.queue.reset_deadline(job["id"])
+            next_poll = (utc_now() + timedelta(seconds=1800)).isoformat(
+                timespec="seconds"
             )
-            set_alpha_status(
-                self.config,
-                alpha_id,
-                "CHECK_FAILED",
-                tier="C",
-                quality_score=quality,
-                decision="kill",
-                decision_reason="platform check unavailable before timeout",
+            self.queue.mark_waiting(
+                job["id"], next_poll, detail={"reason": "check timeout; retry"}
             )
-            self.queue.mark_failed(job["id"], "Check did not complete before timeout", retry=False)
+            logger.warning(
+                "Check job %s exceeded %.0fs without a verdict; retrying later",
+                job["id"],
+                self.pending_timeout,
+            )
             return
 
         client = self.client()
@@ -195,10 +174,12 @@ class CheckWorker:
         # A pure Power Pool Alpha needs an active theme. If the theme is not
         # matched we must still learn whether the Alpha is [PP + Regular],
         # because that combination is exempt from the pure-PP theme quota.
-        if definitive or (prelim_pp and theme_ok):
+        if definitive or prelim_pp:
             # A single non-blocking attempt at the platform check. For Power
             # Pool alphas the correlation checks are exempt, so a missing
-            # /check response must not block classification.
+            # /check response must not block classification. Waiting for the
+            # direct self/prod endpoints can deadlock PP candidates even when
+            # /check already returns POWER_POOL_CORRELATION=PASS.
             platform_check = client.get_alpha_check_once(platform_alpha_id)
             if platform_check is not None:
                 checks = extract_checks(alpha_details, platform_check, region=region)
@@ -363,12 +344,24 @@ class CheckWorker:
             record_submittable(self.config, alpha.get("direction_id"))
 
         if tier == "PENDING":
-            # Time the platform-check wait from the first time we actually
-            # looked at this alpha, not from enqueue time.
+            # Keep the job alive: PENDING correlations are not a failure.
             created = parse_iso(job.get("started_at") or job.get("created_at"))
             elapsed = (utc_now() - created).total_seconds() if created else 0
             if elapsed > self.pending_timeout:
-                self.queue.mark_failed(job["id"], "Checks still pending after timeout", retry=False)
+                self.queue.reset_deadline(job["id"])
+                next_poll = (utc_now() + timedelta(seconds=1800)).isoformat(
+                    timespec="seconds"
+                )
+                self.queue.mark_waiting(
+                    job["id"],
+                    next_poll,
+                    detail={"reason": "checks pending; retry"},
+                )
+                logger.warning(
+                    "Check job %s still PENDING after %.0fs; retrying later",
+                    job["id"],
+                    elapsed,
+                )
                 return
             next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
             self.queue.mark_waiting(job["id"], next_poll, detail={"reason": evaluation["reason"]})

@@ -61,10 +61,15 @@ def classify(
         return "C", [f"hard check failure: {names}"]
 
     threshold = float(config.get("submission.correlation_threshold", 0.7))
-    for kind, name in (("self", "SELF_CORRELATION"), ("prod", "PROD_CORRELATION")):
-        value = _correlation_value(correlations, kind)
-        if value is not None and value > threshold:
-            return "C", [f"{name} max {value:.4f} > {threshold}"]
+    # Power Pool has its own correlation rule (POWER_POOL_CORRELATION plus the
+    # 10% Sharpe exception), and the platform exempts regular self/prod
+    # correlation for PP submissions. Do not kill a PP candidate on the
+    # regular threshold.
+    if pool != POWER_POOL:
+        for kind, name in (("self", "SELF_CORRELATION"), ("prod", "PROD_CORRELATION")):
+            value = _correlation_value(correlations, kind)
+            if value is not None and value > threshold:
+                return "C", [f"{name} max {value:.4f} > {threshold}"]
 
     # PENDING correlation checks are resolved by the direct correlation data.
     unresolved: list[str] = []

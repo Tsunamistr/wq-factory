@@ -54,6 +54,16 @@ def test_high_correlation_is_tier_c(config):
     assert tier == "C"
 
 
+def test_power_pool_ignores_regular_correlation_gate(config):
+    checks = [_check("PROD_CORRELATION", "PASS"), _check("LOW_FITNESS", "WARNING")]
+    correlations = {"self": {"max": 0.2}, "prod": {"max": 0.72}}
+    tier, reasons = classify(
+        config, checks, correlations, 0.4, _metrics(sharpe=1.98, fitness=0.42), pool="POWER_POOL"
+    )
+    assert tier == "B"
+    assert not any("PROD_CORRELATION" in reason for reason in reasons)
+
+
 def test_score_rewards_better_metrics(config):
     low = score_alpha(config, _metrics(sharpe=0.5, fitness=0.2))
     high = score_alpha(config, _metrics(sharpe=2.0, fitness=1.2))

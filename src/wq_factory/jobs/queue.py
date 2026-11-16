@@ -314,6 +314,15 @@ class JobQueue:
             job["_resumed"] = True
             return job
 
+    def reset_deadline(self, job_id: str) -> None:
+        """Restart the job's elapsed-time budget without changing its status."""
+        with transaction(self.config) as conn:
+            conn.execute(
+                "UPDATE jobs SET started_at = ? WHERE id = ?",
+                (utc_now_iso(), job_id),
+            )
+            self._event(conn, job_id, "job.deadline_reset")
+
     def mark_waiting(
         self,
         job_id: str,

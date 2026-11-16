@@ -231,6 +231,21 @@ def description_template(
 
     fields = sorted(expression_fields(expression, operator_names or set()))
     idea = (hypothesis or "").strip()
+    if idea.lower().startswith("generator=") or "pattern=" in idea:
+        # Generator candidates carry an audit string, not a prose idea.
+        meta: dict[str, str] = {}
+        for part in idea.split(";"):
+            if "=" in part:
+                key, value = part.split("=", 1)
+                meta[key.strip()] = value.strip()
+        field_name = meta.get("field") or (fields[0] if fields else "the selected field")
+        dataset = meta.get("dataset") or "the selected dataset"
+        mechanism = meta.get("mechanism") or "relative"
+        idea = (
+            f"{mechanism.capitalize()} signal in {field_name} from {dataset}: "
+            f"the alpha compares each instrument's {field_name} with its own history "
+            f"and with peer groups to capture persistent relative {mechanism}."
+        )
     if idea:
         idea = idea.split("\n")[0].strip()
         if len(idea) > 220:

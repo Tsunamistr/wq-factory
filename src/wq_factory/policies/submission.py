@@ -175,8 +175,20 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
                     )
 
     if not bool(config.get("submission.family_dedup", True)):
-        return [row_to_dict(row) for row in rows[:limit]]
+        hold = {
+            str(item)
+            for item in (config.get("submission.hold_platform_alphas") or [])
+        }
+        return [
+            row_to_dict(row)
+            for row in rows
+            if str(row["platform_alpha_id"]) not in hold
+        ][:limit]
 
+    hold = {
+        str(item) for item in (config.get("submission.hold_platform_alphas") or [])
+    }
+    rows = [row for row in rows if str(row["platform_alpha_id"]) not in hold]
     max_per_dataset = int(config.get("submission.max_per_dataset_per_day", 1))
     dataset_counts = dict(submitted_datasets_today)
     seen_families: set[str] = set()

@@ -219,19 +219,27 @@ class SubmitWorker:
 
         if 200 <= response.status_code < 300:
             # A 2xx from /submit does not always mean the alpha entered OS.
-            # Re-read the alpha and only record SUBMITTED when the platform
-            # actually shows a submission.
-            try:
-                refreshed = self.client().get_alpha(platform_alpha_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Could not verify submission for %s: %s", platform_alpha_id, exc)
-                refreshed = {}
-            platform_status = str(refreshed.get("status") or "").upper()
-            submitted = bool(refreshed.get("dateSubmitted")) or platform_status in {
-                "SUBMITTED",
-                "ACTIVE",
-                "OS",
-            }
+            # The platform applies the submission asynchronously, so poll for
+            # a short window before recording a rejection.
+            deadline = time.time() + 90
+            refreshed: dict[str, Any] = {}
+            submitted = False
+            platform_status = ""
+            while time.time() < deadline:
+                try:
+                    refreshed = self.client().get_alpha(platform_alpha_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not verify submission for %s: %s", platform_alpha_id, exc)
+                    refreshed = {}
+                platform_status = str(refreshed.get("status") or "").upper()
+                if refreshed.get("dateSubmitted") or platform_status in {
+                    "SUBMITTED",
+                    "ACTIVE",
+                    "OS",
+                }:
+                    submitted = True
+                    break
+                time.sleep(5)
             if not submitted:
                 reason = f"platform did not submit (status={platform_status or 'unknown'})"
                 update_submission(
