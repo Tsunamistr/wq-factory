@@ -102,6 +102,20 @@ def list_directions(config: Config, status: str | None = None) -> list[dict[str,
 def activate_direction(config: Config, direction_id: str) -> dict[str, Any]:
     now = utc_now_iso()
     with transaction(config) as conn:
+        # Exactly one direction may be ACTIVE. The CLI's `create --activate`
+        # used to leave the previous direction active, which made the scheduler
+        # and the dashboard disagree about the current region.
+        conn.execute(
+            "UPDATE directions SET status = ?, switch_reason = ?, updated_at = ? "
+            "WHERE status = ? AND id != ?",
+            (
+                STATUS_ABANDONED,
+                f"superseded_by_{direction_id}",
+                now,
+                STATUS_ACTIVE,
+                direction_id,
+            ),
+        )
         conn.execute(
             "UPDATE directions SET status = ?, started_at = COALESCE(started_at, ?), updated_at = ? "
             "WHERE id = ?",

@@ -378,7 +378,8 @@ def timeseries(
 def research(conn: sqlite3.Connection, *, note_limit: int = 12, candidate_limit: int = 16) -> dict[str, Any]:
     direction = _dict(
         conn.execute(
-            "SELECT * FROM directions WHERE status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1"
+            "SELECT * FROM directions WHERE status = 'ACTIVE' "
+            "ORDER BY COALESCE(started_at, created_at) DESC LIMIT 1"
         ).fetchone()
     )
     if direction:

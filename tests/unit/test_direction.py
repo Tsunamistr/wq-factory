@@ -26,6 +26,23 @@ def test_create_and_activate_direction(config):
     assert get_active_direction(config)["id"] == direction["id"]
 
 
+def test_activate_closes_previous_active(config):
+    first = create_direction(
+        config, region="USA", delay=1, universe="TOP3000", dataset_family="fundamental"
+    )
+    activate_direction(config, first["id"])
+    second = create_direction(
+        config, region="EUR", delay=1, universe="TOP2500", dataset_family="analyst"
+    )
+    activate_direction(config, second["id"])
+
+    from wq_factory.policies.direction import get_direction, list_directions
+
+    assert get_active_direction(config)["id"] == second["id"]
+    assert [item["id"] for item in list_directions(config, status="ACTIVE")] == [second["id"]]
+    assert get_direction(config, first["id"])["status"] == "ABANDONED"
+
+
 def test_switch_when_pyramid_lit(config):
     first = create_direction(config, region="USA", delay=1, universe="TOP3000", dataset_family="fundamental")
     activate_direction(config, first["id"])
