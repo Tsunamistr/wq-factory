@@ -758,6 +758,7 @@ class Scheduler:
     def enqueue_checks(self, limit: int = 50) -> dict[str, int]:
         if self.dry_run or self.paused():
             return {"enqueued": 0, "rejected": 0}
+        from .evaluation.local_correlation import record_local_check
         # Re-scoring reads every simulation result, so only do it when the pool
         # actually changed or the minimum interval elapsed. Checks themselves
         # take minutes; re-sorting every 30s would usually be a no-op.
@@ -799,6 +800,12 @@ class Scheduler:
         local_corr_prefilter = bool(self.config.get("checks.local_corr_prefilter", False))
         local_corr_cap = int(self.config.get("checks.local_corr_max_per_cycle", 20))
         local_checked = 0
+        local_gate_required = bool(
+            self.config.get("checks.local_gate_required", True)
+        )
+        local_pnl_prefilter = bool(self.config.get("checks.local_pnl_prefilter", False))
+        local_pnl_cap = int(self.config.get("checks.local_pnl_max_per_cycle", 5))
+        local_pnl_checked = 0
         theme_keys: dict[tuple[str, int], dict[str, Any]] = {}
         if theme_only:
             for theme in active_themes(self.config):
@@ -858,77 +865,7 @@ class Scheduler:
             except (TypeError, ValueError):
                 region, delay = "", 0
             theme = theme_keys.get((region, delay)) if theme_only else None
-
-            if local_corr_prefilter and local_checked < local_corr_cap:
-                local_checked += 1
-                try:
-                    from .evaluation.local_correlation import correlations_for
-
-                    corr = correlations_for(
-                        self.config,
-                        row["platform_alpha_id"],
-                        region=region,
-                        allow_fetch=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Local correlation prefilter failed for %s: %s",
-                        row["platform_alpha_id"],
-                        exc,
-                    )
-                    corr = None
-                if corr:
-                    if theme and theme.get("requires_power_pool"):
-                        value = corr.get("pp_max")
-                        limit_value = float(
-                            self.config.get("checks.local_corr_pp_max", 0.5)
-                        )
-                        label = "local PP correlation"
-                    else:
-                        value = corr.get("self_max")
-                        limit_value = float(
-                            self.config.get("checks.local_corr_self_max", 0.7)
-                        )
-                        label = "local self-correlation"
-                    if value is not None and float(value) > limit_value:
-                        reason = f"{label} {float(value):.4f} > {limit_value:.2f}"
-                        quality = score_alpha(self.config, is_metrics)
-                        save_evaluation(
-                            self.config,
-                            {
-                                "id": f"EV-LOCALCORR-{alpha_id}",
-                                "alpha_id": alpha_id,
-                                "hard_gate": "FAIL",
-                                "tier": "C",
-                                "quality_score": quality,
-                                "sharpe": sharpe,
-                                "fitness": fitness,
-                                "returns": is_metrics.get("returns"),
-                                "turnover": is_metrics.get("turnover"),
-                                "drawdown": is_metrics.get("drawdown"),
-                                "margin": is_metrics.get("margin"),
-                                "checks_summary": {"prefilter": "local_correlation"},
-                                "reason": reason,
-                                "decision": "kill",
-                            },
-                        )
-                        set_alpha_status(
-                            self.config,
-                            alpha_id,
-                            "REJECTED",
-                            tier="C",
-                            quality_score=quality,
-                            decision="kill",
-                            decision_reason=reason,
-                        )
-                        self._cancel_check_jobs(alpha_id)
-                        rejected_metric += 1
-                        logger.info(
-                            "Local correlation prefilter rejected %s: %s",
-                            alpha_id,
-                            reason,
-                        )
-                        continue
+            corr = None
 
             if prefilter and bool(self.config.get("checks.prefilter_use_is_checks", True)):
                 failed_is = [
@@ -966,7 +903,139 @@ class Scheduler:
                         decision_reason=evaluation["reason"],
                     )
                     self._cancel_check_jobs(alpha_id)
+                    record_local_check(
+                        self.config,
+                        alpha_id,
+                        passed=False,
+                        reason=evaluation["reason"],
+                    )
                     rejected_hard += 1
+                    continue
+
+            if local_gate_required and (
+                local_checked >= local_corr_cap
+                or local_pnl_checked >= local_pnl_cap
+            ):
+                # Keep the rest of the batch for the next cycle; the local
+                # gate must pass before anything enters the platform queue.
+                continue
+
+            if (local_corr_prefilter or local_gate_required) and local_checked < local_corr_cap:
+                local_checked += 1
+                try:
+                    from .evaluation.local_correlation import correlations_for
+
+                    corr = correlations_for(
+                        self.config,
+                        row["platform_alpha_id"],
+                        region=region,
+                        allow_fetch=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Local correlation prefilter failed for %s: %s",
+                        row["platform_alpha_id"],
+                        exc,
+                    )
+                    corr = None
+                if corr is None or not corr.get("candidate"):
+                    if local_gate_required:
+                        logger.info(
+                            "Local gate deferred %s: correlation data unavailable",
+                            alpha_id,
+                        )
+                        record_local_check(
+                            self.config,
+                            alpha_id,
+                            passed=False,
+                            reason="local correlation data unavailable",
+                        )
+                        continue
+                if corr:
+                    if theme and theme.get("requires_power_pool"):
+                        value = corr.get("pp_max")
+                        limit_value = float(
+                            self.config.get("checks.local_corr_pp_max", 0.5)
+                        )
+                        label = "local PP correlation"
+                    else:
+                        value = corr.get("self_max")
+                        limit_value = float(
+                            self.config.get("checks.local_corr_self_max", 0.7)
+                        )
+                        label = "local self-correlation"
+                    if value is not None and float(value) > limit_value:
+                        reason = f"{label} {float(value):.4f} > {limit_value:.2f}"
+                        # Only skip the platform check. Keep the alpha in the
+                        # SIMULATED pool so it can be checked later or handled
+                        # manually; do not mark it REJECTED.
+                        self._cancel_check_jobs(alpha_id)
+                        record_local_check(
+                            self.config,
+                            alpha_id,
+                            passed=False,
+                            reason=reason,
+                            sc=corr.get("self_max"),
+                            pp=corr.get("pp_max"),
+                        )
+                        rejected_metric += 1
+                        logger.info(
+                            "Local correlation prefilter skipped check for %s: %s",
+                            alpha_id,
+                            reason,
+                        )
+                        continue
+
+            if (local_pnl_prefilter or local_gate_required) and local_pnl_checked < local_pnl_cap:
+                local_pnl_checked += 1
+                try:
+                    from .evaluation.local_correlation import quality_for
+
+                    pnl_quality = quality_for(
+                        self.config,
+                        row["platform_alpha_id"],
+                        allow_fetch=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Local PnL quality prefilter failed for %s: %s",
+                        row["platform_alpha_id"],
+                        exc,
+                    )
+                    pnl_quality = None
+                if pnl_quality is None:
+                    if local_gate_required:
+                        logger.info(
+                            "Local gate deferred %s: PnL data unavailable",
+                            alpha_id,
+                        )
+                        record_local_check(
+                            self.config,
+                            alpha_id,
+                            passed=False,
+                            reason="local PnL data unavailable",
+                        )
+                        continue
+                if pnl_quality and pnl_quality.get("spike"):
+                    reason = f"spike PnL: {pnl_quality.get('reason')}"
+                    # Skip only the platform check; keep the alpha SIMULATED
+                    # for a later manual or automatic review.
+                    self._cancel_check_jobs(alpha_id)
+                    record_local_check(
+                        self.config,
+                        alpha_id,
+                        passed=False,
+                        reason=reason,
+                        sc=(corr or {}).get("self_max"),
+                        pp=(corr or {}).get("pp_max"),
+                        pnl_spike=True,
+                    )
+                    rejected_metric += 1
+                    logger.info(
+                        "Local PnL prefilter skipped check for %s: %s",
+                        alpha_id,
+                        reason,
+                    )
                     continue
 
             metric_gate = bool(

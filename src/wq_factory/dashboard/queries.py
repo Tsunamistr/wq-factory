@@ -950,6 +950,7 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
                 WHERE e2.alpha_id = a.id
                 ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1
             )
+            JOIN local_checks lc ON lc.alpha_id = a.id AND lc.passed = 1
             WHERE a.platform_alpha_id IS NOT NULL
               AND (a.status = 'SIMULATED' OR e.tier = 'PENDING')
               AND COALESCE(e.hard_gate, 'PENDING') <> 'FAIL'
@@ -973,6 +974,7 @@ def alpha_panel(conn: sqlite3.Connection) -> dict[str, Any]:
                     WHERE e2.alpha_id = a.id
                     ORDER BY e2.created_at DESC, e2.id DESC LIMIT 1
                 )
+                JOIN local_checks lc ON lc.alpha_id = a.id AND lc.passed = 1
                 WHERE a.platform_alpha_id IS NOT NULL
                   AND (a.status = 'SIMULATED' OR e.tier = 'PENDING')
                   AND COALESCE(e.hard_gate, 'PENDING') <> 'FAIL'

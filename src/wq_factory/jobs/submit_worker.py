@@ -278,6 +278,16 @@ class SubmitWorker:
                 if row and str(row["result"]).upper() == "PASS":
                     pyramids_lit = 1
             record_submitted(self.config, alpha.get("direction_id"), pyramids_lit=pyramids_lit)
+            try:
+                from ..evaluation.local_correlation import save_submitted_pnl
+
+                save_submitted_pnl(
+                    self.config, platform_alpha_id, refreshed, client=self.client()
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "Could not persist submitted PnL for %s", platform_alpha_id, exc_info=True
+                )
             self.queue.mark_succeeded(
                 job["id"],
                 {"submission_id": submission_id, "tier": tier, "response": body},

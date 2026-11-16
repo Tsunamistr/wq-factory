@@ -120,6 +120,17 @@ checks:
   local_corr_pp_max: 0.5
   local_corr_max_per_cycle: 5
   local_corr_prefetch: 10
+  # Reject curves whose headline metrics come from a short burst.
+  local_pnl_prefilter: true
+  # Only enqueue a platform CHECK after the local PnL + correlation gate.
+  local_gate_required: true
+  local_pnl_max_per_cycle: 5
+  pnl_top5_share_max: 0.85
+  pnl_best_month_share_max: 0.50
+  pnl_best_20d_share_max: 0.50
+  pnl_best_year_share_max: 0.60
+  pnl_sharpe_ex_top5_min: 0.50
+  pnl_min_sharpe: 1.20
 
 scheduler:
   tick_seconds: 30

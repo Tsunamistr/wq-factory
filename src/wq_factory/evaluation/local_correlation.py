@@ -18,7 +18,9 @@ overlapping days exist, the caller proceeds with the platform check.
 
 from __future__ import annotations
 
+import json
 import pickle
+import time
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +40,8 @@ MIN_OVERLAP_DAYS = 60
 LOOKBACK_YEARS = 4
 
 _CACHE_LOCK = threading.Lock()
+_PNL_LOCK = threading.Lock()
+_PNL_COOLDOWN_UNTIL = 0.0
 
 
 def _cache_path(config: Config) -> Path:
@@ -70,6 +74,94 @@ def _save_cache(config: Config, data: dict[str, Any]) -> None:
         logger.debug("Could not write local correlation cache", exc_info=True)
 
 
+def _pnl_dir(config: Config) -> Path:
+    return config.data_dir / "pnl"
+
+
+def save_pnl_record(
+    config: Config,
+    platform_alpha_id: str,
+    series: dict[str, float],
+    *,
+    region: str = "",
+    pp: bool = False,
+) -> None:
+    """Persist one submitted alpha's PnL for long-term local use."""
+    if not platform_alpha_id or not series:
+        return
+    path = _pnl_dir(config) / f"{platform_alpha_id}.json"
+    payload = {
+        "platform_alpha_id": platform_alpha_id,
+        "region": str(region or "").upper(),
+        "pp": bool(pp),
+        "saved_at": utc_now_iso(),
+        "pnl": series,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        logger.debug("Could not save PnL for %s", platform_alpha_id, exc_info=True)
+
+
+def load_saved_pnls(config: Config) -> dict[str, dict[str, Any]]:
+    directory = _pnl_dir(config)
+    saved: dict[str, dict[str, Any]] = {}
+    if not directory.exists():
+        return saved
+    for path in directory.glob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        alpha_id = str(payload.get("platform_alpha_id") or path.stem)
+        pnl = payload.get("pnl") or {}
+        if not isinstance(pnl, dict) or not pnl:
+            continue
+        saved[alpha_id] = {
+            "region": str(payload.get("region") or "").upper(),
+            "pp": bool(payload.get("pp")),
+            "pnl": {str(date): float(value) for date, value in pnl.items()},
+        }
+    return saved
+
+
+def save_submitted_pnl(
+    config: Config,
+    platform_alpha_id: str,
+    alpha_details: dict[str, Any] | None = None,
+    *,
+    client: PlatformClient | None = None,
+) -> bool:
+    """Fetch and persist the PnL of an alpha that just entered OS."""
+    client = client or PlatformClient.from_config(config)
+    client.ensure_authenticated()
+    details = alpha_details or {}
+    if not details:
+        try:
+            details = client.get_alpha(platform_alpha_id) or {}
+        except Exception:  # noqa: BLE001
+            details = {}
+    series = _pnl_series(client, platform_alpha_id, max_wait=20.0)
+    if not series:
+        logger.warning("Could not fetch PnL for submitted alpha %s", platform_alpha_id)
+        return False
+    settings = details.get("settings") or {}
+    save_pnl_record(
+        config,
+        platform_alpha_id,
+        series,
+        region=str(settings.get("region") or ""),
+        pp=is_power_pool_alpha(details),
+    )
+    logger.info(
+        "Saved submitted PnL for %s (%s rows)", platform_alpha_id, len(series)
+    )
+    return True
+
+
 def is_power_pool_alpha(alpha: dict[str, Any]) -> bool:
     for classification in alpha.get("classifications") or []:
         cid = str(classification.get("id") or "").upper()
@@ -89,11 +181,26 @@ def _pnl_series(
     refresh. For a prefilter it is better to skip this attempt and retry on
     the next background cycle than to block a scheduler tick.
     """
+    global _PNL_COOLDOWN_UNTIL
+    now = time.time()
+    with _PNL_LOCK:
+        if now < _PNL_COOLDOWN_UNTIL:
+            return {}
     try:
         response = client.auth.session.get(
             client._url(f"/alphas/{alpha_id}/recordsets/pnl"), timeout=max_wait
         )
     except Exception:  # noqa: BLE001
+        return {}
+    if response.status_code == 429:
+        try:
+            retry_after = float(response.headers.get("Retry-After") or 60)
+        except (TypeError, ValueError):
+            retry_after = 60.0
+        with _PNL_LOCK:
+            _PNL_COOLDOWN_UNTIL = max(
+                _PNL_COOLDOWN_UNTIL, time.time() + min(max(retry_after, 60.0), 3600.0)
+            )
         return {}
     if response.status_code != 200 or not response.text.strip():
         return {}
@@ -203,6 +310,10 @@ def refresh(config: Config, client: PlatformClient | None = None, *, force: bool
             for item in _fetch_os_alphas(client)
         }
         pnls: dict[str, dict[str, float]] = dict(cache.get("pnls") or {})
+        saved = load_saved_pnls(config)
+        for alpha_id in alphas:
+            if alpha_id not in pnls and alpha_id in saved:
+                pnls[alpha_id] = saved[alpha_id]["pnl"]
         missing = [alpha_id for alpha_id in alphas if alpha_id not in pnls]
         max_fetch = int(config.get("checks.local_corr_max_fetch", 100))
         missing = missing[:max_fetch]
@@ -228,6 +339,14 @@ def refresh(config: Config, client: PlatformClient | None = None, *, force: bool
                 for alpha_id, series in pool.map(fetch, missing):
                     if series:
                         pnls[alpha_id] = series
+                        meta = alphas.get(alpha_id) or {}
+                        save_pnl_record(
+                            config,
+                            alpha_id,
+                            series,
+                            region=str(meta.get("region") or ""),
+                            pp=bool(meta.get("pp")),
+                        )
                         fetched += 1
         # Drop PnL for alphas that are no longer in the submitted pool.
         pnls = {alpha_id: series for alpha_id, series in pnls.items() if alpha_id in alphas}
@@ -274,13 +393,13 @@ def correlations_for(
     client = client or PlatformClient.from_config(config)
     cache = refresh(config, client) if refresh_cache else _load_cache(config)
     if not cache.get("alphas"):
-        return {"self_max": None, "pp_max": None, "self_count": 0, "pp_count": 0}
+        return {"self_max": None, "pp_max": None, "self_count": 0, "pp_count": 0, "candidate": False}
     if allow_fetch:
         candidate_pnl = _candidate_pnl(config, client, cache, platform_alpha_id)
     else:
         candidate_pnl = (cache.get("pnls") or {}).get(platform_alpha_id)
     if not candidate_pnl:
-        return {"self_max": None, "pp_max": None, "self_count": 0, "pp_count": 0}
+        return {"self_max": None, "pp_max": None, "self_count": 0, "pp_count": 0, "candidate": False}
     returns = _returns(candidate_pnl)
     target_region = str(region or "").upper()
     alphas = cache.get("alphas") or {}
@@ -309,6 +428,7 @@ def correlations_for(
         "self_count": len(self_values),
         "pp_count": len(pp_values),
         "region": target_region,
+        "candidate": True,
     }
 
 
@@ -340,3 +460,159 @@ def prefetch_candidates(
     if added:
         _save_cache(config, cache)
     return added
+
+
+def pnl_quality(series: dict[str, float], *, thresholds: dict[str, float] | None = None) -> dict[str, Any]:
+    """Detect curves whose headline metrics are driven by a short burst.
+
+    Returns concentration metrics plus a ``spike`` flag. The default rule is
+    intentionally conservative: a curve is flagged when one short window
+    dominates the total PnL, or when removing the best 5% of days destroys the
+    Sharpe.
+    """
+    limits = {
+        "top5_share": 0.85,
+        "best_month_share": 0.50,
+        "best_20d_share": 0.50,
+        "best_year_share": 0.60,
+        "sharpe_ex_top5": 0.50,
+        "min_sharpe": 1.20,
+    }
+    limits.update(thresholds or {})
+    dates = sorted(series)
+    values = [series[date] for date in dates]
+    if len(values) < 120:
+        return {"spike": False, "reason": "too few days", "days": len(values)}
+    total = values[-1] - values[0]
+    rets = [values[index] - values[index - 1] for index in range(1, len(values))]
+    if total <= 0:
+        return {"spike": False, "reason": "non-positive pnl", "days": len(values), "total": total}
+    positive = sorted((ret for ret in rets if ret > 0), reverse=True)
+    top_count = max(1, int(len(positive) * 0.05))
+    top5_share = sum(positive[:top_count]) / total
+    monthly: dict[str, float] = {}
+    yearly: dict[str, float] = {}
+    for date, ret in zip(dates[1:], rets):
+        monthly[date[:7]] = monthly.get(date[:7], 0.0) + ret
+        yearly[date[:4]] = yearly.get(date[:4], 0.0) + ret
+    best_month_share = max(monthly.values()) / total if monthly else 0.0
+    best_year_share = max(yearly.values()) / total if yearly else 0.0
+    best_20d = max(
+        (sum(rets[index : index + 20]) for index in range(0, max(1, len(rets) - 20))),
+        default=0.0,
+    )
+    best_20d_share = best_20d / total
+    cutoff = positive[top_count - 1] if positive else 0.0
+    kept = [ret for ret in rets if ret < cutoff]
+    kept_mean = float(np.mean(kept)) if kept else 0.0
+    kept_std = float(np.std(kept)) if kept else 0.0
+    sharpe_ex = kept_mean / kept_std * (252 ** 0.5) if kept_std else 0.0
+    mean = float(np.mean(rets))
+    std = float(np.std(rets))
+    sharpe = mean / std * (252 ** 0.5) if std else 0.0
+    # Largest 60-day burst and how flat the two years before it were.
+    best_60d = 0.0
+    best_60d_end = 0
+    for index in range(0, max(1, len(rets) - 60)):
+        value = sum(rets[index : index + 60])
+        if value > best_60d:
+            best_60d = value
+            best_60d_end = index
+    prior = sum(rets[max(0, best_60d_end - 504) : best_60d_end])
+    prior_share = abs(prior) / total if total else 0.0
+    best_60d_share = best_60d / total if total else 0.0
+    flat_then_jump = best_60d_share >= 0.50 and prior_share <= 0.15
+    reasons = []
+    if top5_share >= limits["top5_share"]:
+        reasons.append(f"top5 days {top5_share:.2f} of PnL")
+    if best_month_share >= limits["best_month_share"]:
+        reasons.append(f"best month {best_month_share:.2f}")
+    if best_20d_share >= limits["best_20d_share"]:
+        reasons.append(f"best 20d {best_20d_share:.2f}")
+    if len(yearly) >= 3 and best_year_share >= limits["best_year_share"]:
+        reasons.append(f"best year {best_year_share:.2f}")
+    if flat_then_jump:
+        reasons.append(f"flat then jump: 60d {best_60d_share:.2f}, prior {prior_share:.2f}")
+    if sharpe >= limits["min_sharpe"] and sharpe_ex < limits["sharpe_ex_top5"]:
+        reasons.append(f"sharpe {sharpe:.2f} -> {sharpe_ex:.2f} without top 5%")
+    return {
+        "spike": bool(reasons),
+        "reason": "; ".join(reasons),
+        "days": len(values),
+        "total": total,
+        "sharpe": round(sharpe, 3),
+        "sharpe_ex_top5": round(sharpe_ex, 3),
+        "top5_share": round(top5_share, 3),
+        "best_month_share": round(best_month_share, 3),
+        "best_20d_share": round(best_20d_share, 3),
+        "best_year_share": round(best_year_share, 3),
+        "best_60d_share": round(best_60d_share, 3),
+        "prior_2y_share": round(prior_share, 3),
+        "flat_then_jump": flat_then_jump,
+    }
+
+
+def quality_for(
+    config: Config,
+    platform_alpha_id: str,
+    *,
+    client: PlatformClient | None = None,
+    allow_fetch: bool = False,
+) -> dict[str, Any] | None:
+    cache = _load_cache(config)
+    series = (cache.get("pnls") or {}).get(platform_alpha_id)
+    if series is None and allow_fetch:
+        client = client or PlatformClient.from_config(config)
+        series = _candidate_pnl(config, client, cache, platform_alpha_id)
+    if not series:
+        return None
+    thresholds = {
+        "top5_share": float(config.get("checks.pnl_top5_share_max", 0.85)),
+        "best_month_share": float(config.get("checks.pnl_best_month_share_max", 0.50)),
+        "best_20d_share": float(config.get("checks.pnl_best_20d_share_max", 0.50)),
+        "best_year_share": float(config.get("checks.pnl_best_year_share_max", 0.60)),
+        "sharpe_ex_top5": float(config.get("checks.pnl_sharpe_ex_top5_min", 0.50)),
+        "min_sharpe": float(config.get("checks.pnl_min_sharpe", 1.20)),
+    }
+    return pnl_quality(series, thresholds=thresholds)
+
+
+def record_local_check(
+    config: Config,
+    alpha_id: str,
+    *,
+    passed: bool,
+    reason: str = "",
+    sc: float | None = None,
+    pp: float | None = None,
+    pnl_spike: bool | None = None,
+) -> None:
+    """Persist the local PnL/SC gate result for the dashboard check pool."""
+    from ..db.connection import transaction
+
+    spike = None if pnl_spike is None else (1 if pnl_spike else 0)
+    now = utc_now_iso()
+    with transaction(config) as conn:
+        conn.execute(
+            """
+            INSERT INTO local_checks(
+                alpha_id, passed, reason, sc_value, pp_value, pnl_spike, checked_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(alpha_id) DO UPDATE SET
+                passed = excluded.passed,
+                reason = excluded.reason,
+                sc_value = excluded.sc_value,
+                pp_value = excluded.pp_value,
+                pnl_spike = excluded.pnl_spike,
+                checked_at = excluded.checked_at
+            """,
+            (
+                alpha_id,
+                1 if passed else 0,
+                (reason or "")[:500],
+                sc,
+                pp,
+                spike,
+                now,
+            ),
+        )

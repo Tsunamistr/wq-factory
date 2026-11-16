@@ -195,6 +195,16 @@ CREATE TABLE IF NOT EXISTS evaluations (
   created_at        TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS local_checks (
+  alpha_id          TEXT PRIMARY KEY,
+  passed            INTEGER NOT NULL DEFAULT 0,
+  reason            TEXT,
+  sc_value          REAL,
+  pp_value          REAL,
+  pnl_spike         INTEGER,
+  checked_at        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS submissions (
   id                TEXT PRIMARY KEY,
   alpha_id          TEXT NOT NULL REFERENCES alphas(id),
