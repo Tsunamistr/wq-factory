@@ -74,7 +74,7 @@ simulation:
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
   # lookback 60 and multiple fields. Cancel only after a long grace period.
   python_stuck_seconds: 900
-  max_pending_evaluations: 160
+  max_pending_evaluations: 1000
 
 submission:
   auto_submit: true
@@ -98,7 +98,7 @@ submission:
 checks:
   pending_timeout_seconds: 3600
   poll_seconds: 60
-  concurrency: 1
+  concurrency: 2
   prefilter_enabled: true
   prefilter_use_is_checks: true
   # Hard FAIL/ERROR checks still reject before the queue. This optional
@@ -111,7 +111,15 @@ checks:
   # Only check alphas that can match the current theme calendar. The weekly
   # Power Pool theme currently requires GLB/D1 + AMER Sharpe > 1; checking
   # every region wastes the check queue and always fails.
-  theme_only: true
+  theme_only: false
+  # Check the PnL-based self / Power Pool correlation locally before
+  # spending a platform check. Fail open if the PnL cache is unavailable.
+  local_corr_prefilter: true
+  local_corr_refresh_hours: 24
+  local_corr_self_max: 0.7
+  local_corr_pp_max: 0.5
+  local_corr_max_per_cycle: 5
+  local_corr_prefetch: 10
 
 scheduler:
   tick_seconds: 30

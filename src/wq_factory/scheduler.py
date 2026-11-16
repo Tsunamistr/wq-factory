@@ -271,14 +271,36 @@ class Scheduler:
 
     def _pending_evaluations(self) -> int:
         with connection(self.config) as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
-                SELECT COUNT(*) AS n FROM alphas a
+                SELECT a.settings_json FROM alphas a
                 WHERE a.status = 'SIMULATED'
                   AND NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id)
                 """
-            ).fetchone()
-            return int(row["n"] or 0)
+            ).fetchall()
+        if not bool(self.config.get("checks.theme_only", False)):
+            return len(rows)
+        theme_keys = set()
+        for theme in active_themes(self.config):
+            region = str(theme.get("region") or "").upper()
+            delay = theme.get("delay")
+            if region and delay is not None:
+                theme_keys.add((region, int(delay)))
+        if not theme_keys:
+            return 0
+        pending = 0
+        for row in rows:
+            settings = loads(row["settings_json"], {}) or {}
+            try:
+                key = (
+                    str(settings.get("region") or "").upper(),
+                    int(settings.get("delay") or 0),
+                )
+            except (TypeError, ValueError):
+                continue
+            if key in theme_keys:
+                pending += 1
+        return pending
 
     def _batches_today(self) -> int:
         with connection(self.config) as conn:
@@ -773,8 +795,12 @@ class Scheduler:
         # The weekly Power Pool theme is the only thing a check can submit
         # into. Checking other regions/delays just wastes the queue and always
         # fails the theme test.
-        if bool(self.config.get("checks.theme_only", False)):
-            theme_keys: dict[tuple[str, int], dict[str, Any]] = {}
+        theme_only = bool(self.config.get("checks.theme_only", False))
+        local_corr_prefilter = bool(self.config.get("checks.local_corr_prefilter", False))
+        local_corr_cap = int(self.config.get("checks.local_corr_max_per_cycle", 20))
+        local_checked = 0
+        theme_keys: dict[tuple[str, int], dict[str, Any]] = {}
+        if theme_only:
             for theme in active_themes(self.config):
                 region = str(theme.get("region") or "").upper()
                 delay = theme.get("delay")
@@ -825,6 +851,84 @@ class Scheduler:
             alpha_id = row["id"]
             sharpe = float(is_metrics.get("sharpe") or 0.0)
             fitness = float(is_metrics.get("fitness") or 0.0)
+            settings = loads(row["settings_json"], {}) or {}
+            try:
+                region = str(settings.get("region") or "").upper()
+                delay = int(settings.get("delay") or 0)
+            except (TypeError, ValueError):
+                region, delay = "", 0
+            theme = theme_keys.get((region, delay)) if theme_only else None
+
+            if local_corr_prefilter and local_checked < local_corr_cap:
+                local_checked += 1
+                try:
+                    from .evaluation.local_correlation import correlations_for
+
+                    corr = correlations_for(
+                        self.config,
+                        row["platform_alpha_id"],
+                        region=region,
+                        allow_fetch=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Local correlation prefilter failed for %s: %s",
+                        row["platform_alpha_id"],
+                        exc,
+                    )
+                    corr = None
+                if corr:
+                    if theme and theme.get("requires_power_pool"):
+                        value = corr.get("pp_max")
+                        limit_value = float(
+                            self.config.get("checks.local_corr_pp_max", 0.5)
+                        )
+                        label = "local PP correlation"
+                    else:
+                        value = corr.get("self_max")
+                        limit_value = float(
+                            self.config.get("checks.local_corr_self_max", 0.7)
+                        )
+                        label = "local self-correlation"
+                    if value is not None and float(value) > limit_value:
+                        reason = f"{label} {float(value):.4f} > {limit_value:.2f}"
+                        quality = score_alpha(self.config, is_metrics)
+                        save_evaluation(
+                            self.config,
+                            {
+                                "id": f"EV-LOCALCORR-{alpha_id}",
+                                "alpha_id": alpha_id,
+                                "hard_gate": "FAIL",
+                                "tier": "C",
+                                "quality_score": quality,
+                                "sharpe": sharpe,
+                                "fitness": fitness,
+                                "returns": is_metrics.get("returns"),
+                                "turnover": is_metrics.get("turnover"),
+                                "drawdown": is_metrics.get("drawdown"),
+                                "margin": is_metrics.get("margin"),
+                                "checks_summary": {"prefilter": "local_correlation"},
+                                "reason": reason,
+                                "decision": "kill",
+                            },
+                        )
+                        set_alpha_status(
+                            self.config,
+                            alpha_id,
+                            "REJECTED",
+                            tier="C",
+                            quality_score=quality,
+                            decision="kill",
+                            decision_reason=reason,
+                        )
+                        self._cancel_check_jobs(alpha_id)
+                        rejected_metric += 1
+                        logger.info(
+                            "Local correlation prefilter rejected %s: %s",
+                            alpha_id,
+                            reason,
+                        )
+                        continue
 
             if prefilter and bool(self.config.get("checks.prefilter_use_is_checks", True)):
                 failed_is = [
@@ -1128,6 +1232,71 @@ class Scheduler:
     def run_once(self) -> dict[str, Any]:
         return self.tick()
 
+    def _local_corr_loop(self) -> None:
+        """Refresh the OS PnL cache and prefetch candidate PnLs off-tick."""
+        from .evaluation.local_correlation import prefetch_candidates, refresh
+
+        self._stop.wait(30)
+        while not self._stop.is_set():
+            try:
+                refresh(self.config)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Local correlation cache refresh failed: %s", exc)
+            try:
+                prefetch = int(self.config.get("checks.local_corr_prefetch", 10))
+                ids = self._local_corr_candidate_ids(limit=prefetch)
+                if ids:
+                    added = prefetch_candidates(self.config, ids, limit=prefetch)
+                    if added:
+                        logger.info(
+                            "Local correlation prefetched %s candidate PnLs", added
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Local correlation candidate prefetch failed: %s", exc)
+            self._stop.wait(1800)
+
+    def _local_corr_candidate_ids(self, limit: int = 10) -> list[str]:
+        theme_only = bool(self.config.get("checks.theme_only", False))
+        theme_keys: set[tuple[str, int]] = set()
+        if theme_only:
+            for theme in active_themes(self.config):
+                region = str(theme.get("region") or "").upper()
+                delay = theme.get("delay")
+                if region and delay is not None:
+                    theme_keys.add((region, int(delay)))
+            if not theme_keys:
+                return []
+        ids: list[str] = []
+        with connection(self.config) as conn:
+            rows = conn.execute(
+                """
+                SELECT platform_alpha_id, settings_json FROM alphas
+                WHERE status = 'SIMULATED'
+                  AND platform_alpha_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM evaluations e WHERE e.alpha_id = alphas.id
+                  )
+                ORDER BY updated_at DESC
+                LIMIT 500
+                """
+            ).fetchall()
+        for row in rows:
+            if theme_only:
+                settings = loads(row["settings_json"], {}) or {}
+                try:
+                    key = (
+                        str(settings.get("region") or "").upper(),
+                        int(settings.get("delay") or 0),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if key not in theme_keys:
+                    continue
+            ids.append(str(row["platform_alpha_id"]))
+            if len(ids) >= limit:
+                break
+        return ids
+
     def run_forever(self, with_workers: bool = True) -> None:
         lock_path = self.config.data_dir / "wq.lock"
         if lock_path.exists():
@@ -1170,6 +1339,14 @@ class Scheduler:
         recompute_direction_stats(self.config)
 
         threads: list[threading.Thread] = []
+        if bool(self.config.get("checks.local_corr_prefilter", False)):
+            local_corr_thread = threading.Thread(
+                target=self._local_corr_loop,
+                name="wq-local-corr",
+                daemon=True,
+            )
+            local_corr_thread.start()
+            threads.append(local_corr_thread)
         if with_workers:
             controller = None
             if bool(self.config.get("agents.dynamic_concurrency.enabled", True)):
