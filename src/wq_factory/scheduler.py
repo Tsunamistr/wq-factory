@@ -276,6 +276,9 @@ class Scheduler:
                 SELECT a.settings_json FROM alphas a
                 WHERE a.status = 'SIMULATED'
                   AND NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM local_checks lc WHERE lc.alpha_id = a.id
+                  )
                 """
             ).fetchall()
         if not bool(self.config.get("checks.theme_only", False)):
@@ -777,6 +780,17 @@ class Scheduler:
               AND NOT EXISTS (
                   SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id
               )
+              AND NOT EXISTS (
+                  SELECT 1 FROM local_checks lc
+                  WHERE lc.alpha_id = a.id
+                    AND (
+                        lc.passed = 1
+                        OR COALESCE(lc.reason, '') NOT IN (
+                            'local correlation data unavailable',
+                            'local PnL data unavailable'
+                        )
+                    )
+              )
             ORDER BY a.updated_at ASC
             LIMIT ?
         """
@@ -1037,6 +1051,17 @@ class Scheduler:
                         reason,
                     )
                     continue
+
+            if local_gate_required:
+                record_local_check(
+                    self.config,
+                    alpha_id,
+                    passed=True,
+                    reason="local PnL + SC pass",
+                    sc=(corr or {}).get("self_max"),
+                    pp=(corr or {}).get("pp_max"),
+                    pnl_spike=False,
+                )
 
             metric_gate = bool(
                 self.config.get("checks.prefilter_metric_gate", False)

@@ -74,7 +74,7 @@ simulation:
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
   # lookback 60 and multiple fields. Cancel only after a long grace period.
   python_stuck_seconds: 900
-  max_pending_evaluations: 1000
+  max_pending_evaluations: 1500
 
 submission:
   auto_submit: true
@@ -118,14 +118,14 @@ checks:
   local_corr_refresh_hours: 24
   local_corr_self_max: 0.7
   local_corr_pp_max: 0.5
-  local_corr_max_per_cycle: 5
-  local_corr_prefetch: 10
+  local_corr_max_per_cycle: 10
+  local_corr_prefetch: 20
   # Reject curves whose headline metrics come from a short burst.
   local_pnl_prefilter: true
   # Only enqueue a platform CHECK after the local PnL + correlation gate.
   local_gate_required: true
-  local_pnl_max_per_cycle: 5
-  pnl_top5_share_max: 0.85
+  local_pnl_max_per_cycle: 10
+  pnl_top5_share_max: 1.30
   pnl_best_month_share_max: 0.50
   pnl_best_20d_share_max: 0.50
   pnl_best_year_share_max: 0.60

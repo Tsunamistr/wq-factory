@@ -181,28 +181,47 @@ def _pnl_series(
     refresh. For a prefilter it is better to skip this attempt and retry on
     the next background cycle than to block a scheduler tick.
     """
+    client.ensure_authenticated()
     global _PNL_COOLDOWN_UNTIL
-    now = time.time()
-    with _PNL_LOCK:
-        if now < _PNL_COOLDOWN_UNTIL:
-            return {}
-    try:
-        response = client.auth.session.get(
-            client._url(f"/alphas/{alpha_id}/recordsets/pnl"), timeout=max_wait
-        )
-    except Exception:  # noqa: BLE001
-        return {}
-    if response.status_code == 429:
-        try:
-            retry_after = float(response.headers.get("Retry-After") or 60)
-        except (TypeError, ValueError):
-            retry_after = 60.0
+    for _attempt in range(4):
         with _PNL_LOCK:
-            _PNL_COOLDOWN_UNTIL = max(
-                _PNL_COOLDOWN_UNTIL, time.time() + min(max(retry_after, 60.0), 3600.0)
+            if time.time() < _PNL_COOLDOWN_UNTIL:
+                return {}
+        try:
+            response = client.auth.session.get(
+                client._url(f"/alphas/{alpha_id}/recordsets/pnl"), timeout=max_wait
             )
+        except Exception:  # noqa: BLE001
+            return {}
+        if response.status_code == 429:
+            try:
+                retry_after = float(response.headers.get("Retry-After") or 60)
+            except (TypeError, ValueError):
+                retry_after = 60.0
+            with _PNL_LOCK:
+                _PNL_COOLDOWN_UNTIL = max(
+                    _PNL_COOLDOWN_UNTIL,
+                    time.time() + min(max(retry_after, 60.0), 3600.0),
+                )
+            return {}
+        if response.status_code == 200 and response.text.strip():
+            break
+        retry_after = response.headers.get("Retry-After")
+        if response.status_code == 200 and retry_after is not None:
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                delay = 1.0
+            if delay > 15:
+                with _PNL_LOCK:
+                    _PNL_COOLDOWN_UNTIL = max(
+                        _PNL_COOLDOWN_UNTIL, time.time() + min(delay, 3600.0)
+                    )
+                return {}
+            time.sleep(min(max(delay, 0.5), 5.0))
+            continue
         return {}
-    if response.status_code != 200 or not response.text.strip():
+    else:
         return {}
     try:
         payload = response.json()
@@ -391,6 +410,7 @@ def correlations_for(
 ) -> dict[str, Any]:
     """Return max local self / Power Pool correlation for one candidate."""
     client = client or PlatformClient.from_config(config)
+    client.ensure_authenticated()
     cache = refresh(config, client) if refresh_cache else _load_cache(config)
     if not cache.get("alphas"):
         return {"self_max": None, "pp_max": None, "self_count": 0, "pp_count": 0, "candidate": False}
@@ -471,7 +491,7 @@ def pnl_quality(series: dict[str, float], *, thresholds: dict[str, float] | None
     Sharpe.
     """
     limits = {
-        "top5_share": 0.85,
+        "top5_share": 1.30,
         "best_month_share": 0.50,
         "best_20d_share": 0.50,
         "best_year_share": 0.60,
@@ -563,6 +583,7 @@ def quality_for(
     series = (cache.get("pnls") or {}).get(platform_alpha_id)
     if series is None and allow_fetch:
         client = client or PlatformClient.from_config(config)
+        client.ensure_authenticated()
         series = _candidate_pnl(config, client, cache, platform_alpha_id)
     if not series:
         return None
