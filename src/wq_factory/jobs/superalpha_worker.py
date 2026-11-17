@@ -20,12 +20,14 @@ from ..jobs.queue import (
     claim_simulation_job,
 )
 from ..logging import get_logger
+from ..platform.client import note_simulation_slot_release
 from ..policies import quota_feedback, runtime_control
 from ..research.superalpha import record_superalpha, simulate_superalpha, sync_platform_alphas
 from ..research.superalpha_flow import (
     daily_submission_count,
     enqueue_variants,
     evaluate_superalpha,
+    expire_stale_variants,
     monitor_superalphas,
     platform_day,
     submit_superalpha,
@@ -132,6 +134,7 @@ class SuperAlphaWorker:
                 self.queue.mark_succeeded(job["id"], {"synced": count})
                 logger.info("SuperAlpha sync complete: %s alphas", count)
             elif job_type == JOB_SUPER_PLAN:
+                expire_stale_variants(self.config)
                 variants = generate_research_variants(self.config)
                 limit = int(self.config.get("superalpha.max_variants_per_plan", 6))
                 enqueued = enqueue_variants(self.config, variants, limit=limit)
@@ -231,6 +234,10 @@ class SuperAlphaWorker:
                     (str(exc)[:500], utc_now_iso(), variant_id),
                 )
             self.queue.mark_failed(job["id"], str(exc), retry=False)
+        finally:
+            # The platform frees a concurrency slot asynchronously; hold the
+            # next submission for the configured grace period.
+            note_simulation_slot_release()
 
     def _check_loop(self) -> None:
         while not self._stop.is_set():
@@ -259,6 +266,13 @@ class SuperAlphaWorker:
                 self.queue,
                 [JOB_SUPER_SIMULATE],
                 include_waiting=False,
+                max_slots=int(
+                    self.config.get("superalpha.simulation_concurrency", 3)
+                ),
+                count_regular=False,
+                combined_max=int(
+                    self.config.get("superalpha.combined_max_concurrent", 8)
+                ),
             )
             if job is None:
                 time.sleep(2)

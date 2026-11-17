@@ -58,7 +58,12 @@ def _new_job_id() -> str:
     return f"JOB-{utc_now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:8]}"
 
 
-def active_simulation_slots(config: Config, *, include_super: bool = True) -> int:
+def active_simulation_slots(
+    config: Config,
+    *,
+    include_super: bool = True,
+    include_regular: bool = True,
+) -> int:
     """Count concurrent platform simulation REQUESTS.
 
     BRAIN's ``CONCURRENT_SIMULATION_LIMIT_EXCEEDED`` limit applies to requests:
@@ -67,11 +72,19 @@ def active_simulation_slots(config: Config, *, include_super: bool = True) -> in
     concurrent requests and rejected the 7th, while a 10-child batch was
     accepted on its own. Only jobs already submitted (RUNNING /
     WAITING_PLATFORM) count; QUEUED and RETRY jobs have not consumed a slot
-    yet. SuperAlpha simulations share the same limit and are included.
+    yet.
+
+    SuperAlpha simulations have their own concurrency pool on the platform
+    (3 requests), so callers pass ``include_regular=False`` or
+    ``include_super=False`` to enforce the two pools separately.
     """
-    types = [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH]
+    types: list[str] = []
+    if include_regular:
+        types.extend([JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH])
     if include_super:
         types.append(JOB_SUPER_SIMULATE)
+    if not types:
+        return 0
     placeholders = ",".join("?" for _ in types)
     with connection(config) as conn:
         row = conn.execute(
@@ -131,15 +144,23 @@ def claim_simulation_job(
     job_types: Iterable[str],
     *,
     include_waiting: bool = True,
+    max_slots: int | None = None,
+    count_super: bool = True,
+    count_regular: bool = True,
+    combined_max: int | None = None,
 ) -> dict[str, Any] | None:
     """Claim a simulation request without exceeding the platform limit.
 
     Waiting-platform jobs are already counted in the active slots, so polling
     them is always allowed. A new job is only claimed when fewer than
-    ``simulation.max_concurrency`` requests are already in flight. One
-    multi-simulation request counts as one slot regardless of its child count.
-    The lock removes the race where several worker threads all see a free slot
-    and submit at once.
+    ``max_slots`` (default ``simulation.max_concurrency``) requests are already
+    in flight. One multi-simulation request counts as one slot regardless of
+    its child count. The lock removes the race where several worker threads all
+    see a free slot and submit at once.
+
+    Regular and SuperAlpha simulations use separate platform pools:
+    ``count_regular=False`` limits against the SuperAlpha pool only and
+    ``count_super=False`` keeps SuperAlpha requests out of the regular budget.
     """
     types = list(job_types)
     with _SIM_CLAIM_LOCK:
@@ -149,8 +170,19 @@ def claim_simulation_job(
                 return job
         if simulation_cooldown(config) is not None:
             return None
-        max_slots = int(config.get("simulation.max_concurrency", 8))
-        if active_simulation_slots(config) >= max_slots:
+        if max_slots is None:
+            max_slots = int(config.get("simulation.max_concurrency", 8))
+        active = active_simulation_slots(
+            config, include_super=count_super, include_regular=count_regular
+        )
+        if active >= int(max_slots):
+            return None
+        if combined_max is not None and active_simulation_slots(config) >= int(
+            combined_max
+        ):
+            # Regular and SuperAlpha have separate pools, but the account still
+            # has one global concurrency ceiling (CONCURRENT_SIMULATION_LIMIT_EXCEEDED
+            # at 9 requests with 6 regular + 3 SuperAlpha).
             return None
         return queue.claim_next(types)
 

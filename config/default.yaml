@@ -41,17 +41,17 @@ simulation:
   # its children in parallel, so big batches are how throughput scales.
   # Empirically this account accepts 6 concurrent requests and rejects the
   # 7th; run at 6 with the release grace + submit pacing below.
-  max_concurrency: 6
+  max_concurrency: 5
   batch_concurrency: 2
   worker_threads: 3
   # Minimum gap between simulation POSTs across all workers. Prevents the
   # burst of submissions that used to happen the moment a batch completed.
-  submit_gap_seconds: 5
+  submit_gap_seconds: 8
   # After a simulation completes/cancels, wait this long before submitting a
   # replacement. The platform frees the concurrency slot asynchronously, so
   # refilling it instantly is what triggered most CONCURRENT_SIMULATION_LIMIT
   # responses.
-  slot_release_grace_seconds: 8
+  slot_release_grace_seconds: 20
   # A 429 means the platform is saturated; back off hard instead of burning
   # the job's attempt budget in one burst.
   rate_limit_retry_seconds: 600
@@ -415,8 +415,16 @@ superalpha:
   daily_reset_tz: America/New_York
   daily_reset_hour: 3
   submit_retry_seconds: 900
-  max_concurrent: 1
-  combined_max_concurrent: 8
+  # SuperAlpha has its own 3-slot pool, but the account still 429s when
+  # regular + SuperAlpha requests reach 7-8, so run 2 and leave headroom.
+  max_concurrent: 2
+  simulation_concurrency: 2
+  min_components: 8
+  stale_queued_hours: 24
+  # Regular and SuperAlpha have separate pools, but the account still has a
+  # global ceiling: submissions 429 at 7-8 in flight. Keep 5 regular + 2
+  # SuperAlpha, with a hard stop at 6 combined requests.
+  combined_max_concurrent: 6
   sync_interval_hours: 2
   monitor_interval_hours: 6
   plan_interval_hours: 2

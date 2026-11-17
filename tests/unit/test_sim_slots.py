@@ -46,6 +46,39 @@ def test_batch_counts_as_one_request(config):
     assert claim_simulation_job(config, queue, [JOB_SIMULATE_SINGLE]) is None
 
 
+def test_super_slots_are_separate_from_regular(config):
+    """A full regular pool must not block a SuperAlpha request."""
+    from wq_factory.jobs.queue import JOB_SUPER_SIMULATE
+
+    config.data.setdefault("simulation", {})["max_concurrency"] = 1
+    config.data.setdefault("superalpha", {})["simulation_concurrency"] = 3
+    queue = JobQueue(config)
+    queue.enqueue(JOB_SIMULATE_SINGLE, {"expression": "rank(close)"})
+    assert (
+        claim_simulation_job(config, queue, [JOB_SIMULATE_SINGLE], count_super=False)
+        is not None
+    )
+    super_id = queue.enqueue(
+        JOB_SUPER_SIMULATE,
+        {
+            "variant_id": "SAV-test",
+            "selection": "own",
+            "combo": "combo_a",
+            "settings": {},
+        },
+    )
+    claimed = claim_simulation_job(
+        config,
+        queue,
+        [JOB_SUPER_SIMULATE],
+        include_waiting=False,
+        max_slots=3,
+        count_regular=False,
+    )
+    assert claimed is not None
+    assert claimed["id"] == super_id
+
+
 def test_active_slots_counts_requests_not_children(config):
     from wq_factory.jobs.queue import active_simulation_slots
 

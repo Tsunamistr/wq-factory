@@ -487,6 +487,10 @@ class SimWorker:
                 self.config,
                 self.queue,
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH],
+                count_super=False,
+                combined_max=int(
+                    self.config.get("superalpha.combined_max_concurrent", 8)
+                ),
             )
             if job is None:
                 break
@@ -521,6 +525,10 @@ class SimWorker:
                 self.config,
                 self.queue,
                 [JOB_SIMULATE_SINGLE, JOB_SIMULATE_BATCH],
+                count_super=False,
+                combined_max=int(
+                    self.config.get("superalpha.combined_max_concurrent", 8)
+                ),
             )
             if job is None:
                 time.sleep(2.0)

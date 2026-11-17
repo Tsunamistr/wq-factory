@@ -25,9 +25,10 @@ logger = get_logger("research.superalpha_research")
 NEUTRALIZATIONS = ("SECTOR", "STATISTICAL", "CROWDING", "SLOW_AND_FAST")
 SUPER_COMBO_EXTRA = {
     "combo_a", "generate_stats", "self_corr", "alpha",
-    "reduce_avg", "reduce_choose", "reduce_count", "reduce_ir", "reduce_kurtosis",
-    "reduce_max", "reduce_min", "reduce_norm", "reduce_percentage", "reduce_powersum",
-    "reduce_range", "reduce_skewness", "reduce_stddev", "reduce_sum",
+    # reduce_* is a SuperAlpha operator but the platform rejects it in the
+    # combo field ("Input must be a single expression, not a set of
+    # expressions"); every attempt failed, so proposals using it are refused
+    # before they consume a simulation slot.
 }
 
 SUPER_UNIVERSES = {
@@ -297,7 +298,8 @@ def _validate_variant(config: Config, raw: dict[str, Any], source: str) -> dict[
         return None
     delay = int(raw.get("delay") or 1)
     available = _selection_component_count(config, region, delay, universe, selection)
-    if available < 10:
+    min_components = int(config.get("superalpha.min_components", 8))
+    if available < min_components:
         logger.info(
             "Rejecting SuperAlpha variant %s/%s: only %s components match filters",
             region,
@@ -490,7 +492,7 @@ def mutate_variants(config: Config) -> list[dict[str, Any]]:
                         universe=spec["universe"],
                     )
                 )
-                < 10
+                < int(config.get("superalpha.min_components", 8))
             ):
                 continue
             mutated = dict(settings)

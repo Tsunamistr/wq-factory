@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..config import Config
@@ -46,13 +46,8 @@ COMBOS = (
     "1",
     "combo_a(alpha)",
     "combo_a(alpha,mode='algo2')",
-    "reduce_avg(alpha)",
-    "reduce_choose(alpha, nth=1)",
-    "reduce_ir(alpha)",
-    "reduce_max(alpha)",
-    "reduce_min(alpha)",
-    "reduce_norm(alpha)",
-    "reduce_stddev(alpha)",
+    "combo_a(alpha, mode='algo1')",
+    "combo_a(alpha, mode='algo2')",
 )
 
 
@@ -116,7 +111,7 @@ def generate_variants(config: Config) -> list[dict[str, Any]]:
             delay=spec["delay"],
             universe=spec["universe"],
         )
-        if len(components) < 10:
+        if len(components) < int(config.get("superalpha.min_components", 8)):
             logger.info(
                 "SuperAlpha skip %s/D%s/%s: only %s components",
                 spec["region"],
@@ -237,6 +232,49 @@ def enqueue_variants(config: Config, variants: list[dict[str, Any]], limit: int 
     for job_payload in jobs:
         queue.enqueue(JOB_SUPER_SIMULATE, job_payload, priority=50)
     return enqueued
+
+
+def expire_stale_variants(
+    config: Config, max_age_hours: float | None = None
+) -> int:
+    """Reject QUEUED variants that never received a platform slot.
+
+    A variant left in QUEUED for a day is dead weight: it counts against
+    ``superalpha.max_pending`` so every new plan enqueues nothing, and its
+    component set has usually drifted. The matching simulation jobs never
+    reached the platform, so they are cancelled rather than counted.
+    """
+    hours = float(
+        max_age_hours
+        if max_age_hours is not None
+        else config.get("superalpha.stale_queued_hours", 24)
+    )
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(hours=max(1.0, hours))
+    ).isoformat(timespec="seconds")
+    now = utc_now_iso()
+    with transaction(config) as conn:
+        rows = conn.execute(
+            "SELECT id FROM superalpha_variants WHERE status = 'QUEUED' AND created_at < ?",
+            (cutoff,),
+        ).fetchall()
+        ids = [str(row["id"]) for row in rows]
+        if not ids:
+            return 0
+        for variant_id in ids:
+            conn.execute(
+                "UPDATE superalpha_variants SET status = 'REJECTED', reason = ?, "
+                "updated_at = ? WHERE id = ?",
+                ("stale: never received a platform slot", now, variant_id),
+            )
+            conn.execute(
+                "UPDATE jobs SET status = 'CANCELLED', finished_at = ? "
+                "WHERE job_type = ? AND status IN ('QUEUED', 'RETRY') "
+                "AND payload_json LIKE ?",
+                (now, JOB_SUPER_SIMULATE, f'%"{variant_id}"%'),
+            )
+    logger.info("Expired %s stale SuperAlpha variants", len(ids))
+    return len(ids)
 
 
 def score_superalpha(details: dict[str, Any]) -> float:
