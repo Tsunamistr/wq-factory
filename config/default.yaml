@@ -237,8 +237,17 @@ research:
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   papers_dir: papers
   explorer_enabled: true
-  # USA is the most crowded region; rotate toward EUR/GLB/ASI first.
-  region_priority: [EUR, DEU, GBR, GLB, ASI, USA]
+  # GLB/D1 is the current Power Pool theme, so it leads the rotation.
+  # USA stays last: it is the most crowded region.
+  region_priority: [GLB, EUR, DEU, GBR, ASI, USA]
+  # Weighted direction rotation: GLB takes half of the new directions.
+  region_cycle_weights:
+    GLB: 6
+    EUR: 2
+    DEU: 1
+    GBR: 1
+    ASI: 1
+    USA: 1
   category_rotation: [analyst, fundamental, model, pv]
   region_universes:
     EUR: TOP2500
@@ -247,12 +256,15 @@ research:
     GLB: TOP3000
     ASI: MINVOL1M
     USA: TOP3000
-  # Candidate priority penalty: higher = researched later.
+  # Candidate priority penalty: higher = researched later. GLB gets a
+  # negative value so its candidates are simulated before every other region.
   region_priority_penalty:
-    USA: 30
-    EUR: 0
-    GLB: 0
-    ASI: 5
+    GLB: -40
+    EUR: 10
+    DEU: 20
+    GBR: 20
+    ASI: 25
+    USA: 40
   exploration_regions: [EUR, GLB, ASI]
   exploration_every_n_cycles: 5
   parallel_workers: 2
@@ -274,7 +286,7 @@ research:
   context_compact: true
   brief_enabled: false
   brief_interval_seconds: 3600
-  brief_regions: [EUR, DEU, GBR, GLB, ASI, USA]
+  brief_regions: [GLB, EUR, DEU, GBR, ASI, USA]
   brief_max_pairs: 6
   direction_scan_limit: 80
   expand_on_starvation: true
@@ -360,6 +372,17 @@ research:
   repair_max_children: 6
   repair_max_depth: 2
   repair_sub_universe_max_failures: 3
+  # A strong negative Sharpe usually means the signal is inverted, not dead:
+  # flipping the sign turns it into a positive-Sharpe candidate.
+  signflip_enabled: true
+  signflip_max_sharpe: -1.0
+  signflip_min_abs_fitness: 0.5
+  signflip_limit: 6
+  signflip_variants_per_alpha: 2
+  signflip_max_children: 2
+  # Skip sign flips whose long horizon already failed a hard check that a
+  # negation cannot repair (e.g. LOW_TURNOVER or CONCENTRATED_WEIGHT).
+  signflip_blocked_checks: [LOW_TURNOVER, CONCENTRATED_WEIGHT, UNITS]
   # Manual focus list. When non-empty, only these datasets are considered by
   # the research producer. Used to steer away from families that overlap with
   # historical Power Pool alphas.

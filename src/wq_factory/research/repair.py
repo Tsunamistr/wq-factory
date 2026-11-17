@@ -308,14 +308,139 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
     return items
 
 
-def run_repair(config: Config, limit: int = 5) -> int:
-    if not bool(config.get("research.repair_enabled", True)):
+def find_signflips(config: Config, limit: int = 6) -> list[dict[str, Any]]:
+    """Strongly negative alphas whose sign, not their information, is wrong.
+
+    A factor at Sharpe -3 is usually the same signal with the opposite
+    polarity. Negating the expression flips Sharpe, fitness, returns and the
+    Sharpe-based checks at once, so this is a cheaper path to a strong alpha
+    than researching a new family.
+    """
+    max_sharpe = float(config.get("research.signflip_max_sharpe", -1.0))
+    min_abs_fitness = float(config.get("research.signflip_min_abs_fitness", 0.5))
+    max_children = int(config.get("research.signflip_max_children", 2))
+    blocked = [
+        str(name)
+        for name in (
+            config.get("research.signflip_blocked_checks")
+            or ["CONCENTRATED_WEIGHT", "UNITS"]
+        )
+    ]
+    with connection(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.expression, a.settings_json, a.status,
+                   e.sharpe, e.fitness, e.turnover, e.reason
+            FROM evaluations e
+            JOIN alphas a ON a.id = e.alpha_id
+            WHERE e.sharpe <= ?
+              AND e.fitness <= ?
+              AND e.id = (
+                  SELECT e2.id FROM evaluations e2
+                  WHERE e2.alpha_id = a.id ORDER BY e2.rowid DESC LIMIT 1
+              )
+              AND a.status NOT IN ('SUBMITTED')
+              AND (
+                  SELECT COUNT(*) FROM expression_candidates c
+                  WHERE c.source = 'signflip:' || a.id
+              ) < ?
+            ORDER BY e.sharpe ASC
+            LIMIT ?
+            """,
+            (max_sharpe, -abs(min_abs_fitness), max_children, max(limit * 4, limit)),
+        ).fetchall()
+    picked: list[dict[str, Any]] = []
+    for row in rows:
+        item = row_to_dict(row)
+        reason = str(item.get("reason") or "")
+        # Flipping the sign cannot fix these: weights use absolute values.
+        if any(name and name in reason for name in blocked):
+            continue
+        picked.append(item)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def _signflip_items(
+    config: Config, alpha: dict[str, Any], max_variants: int = 2
+) -> list[dict[str, Any]]:
+    expression = str(alpha.get("expression") or "").strip()
+    if not expression:
+        return []
+    base = merge_settings(config, loads(alpha.get("settings_json"), {}) or {})
+    flipped = f"-({expression})"
+    sharpe = float(alpha.get("sharpe") or 0.0)
+    reason = str(alpha.get("reason") or "")[:100]
+    items: list[dict[str, Any]] = [
+        {
+            "expression": flipped,
+            "settings": dict(base),
+            "hypothesis": (
+                f"signflip {alpha.get('id')}: negate a {sharpe:+.2f} Sharpe signal; "
+                f"original failures: {reason}"
+            ),
+        }
+    ]
+    if max_variants > 1 and float(alpha.get("turnover") or 0.0) > 0.20:
+        for decay in (12, 20, 30):
+            if decay == base.get("decay"):
+                continue
+            settings = dict(base)
+            settings["decay"] = decay
+            items.append(
+                {
+                    "expression": flipped,
+                    "settings": settings,
+                    "hypothesis": (
+                        f"signflip {alpha.get('id')}: negate and raise decay to "
+                        f"{decay} to cut turnover"
+                    ),
+                }
+            )
+            break
+    return items[:max_variants]
+
+
+def run_signflip(config: Config, limit: int = 6) -> int:
+    if not bool(config.get("research.signflip_enabled", True)):
         return 0
+    max_variants = int(config.get("research.signflip_variants_per_alpha", 2))
+    added = 0
+    for alpha in find_signflips(config, limit=limit):
+        items = _signflip_items(config, alpha, max_variants=max_variants)
+        if not items:
+            continue
+        settings = loads(alpha.get("settings_json"), {}) or {}
+        added += add_candidates(
+            config,
+            items,
+            source=f"signflip:{alpha['id']}",
+            region=settings.get("region"),
+            delay=settings.get("delay"),
+            universe=settings.get("universe"),
+            priority=15,
+        )
+        logger.info(
+            "Signflip %s: %s variants (sharpe=%s fitness=%s)",
+            alpha.get("id"),
+            len(items),
+            alpha.get("sharpe"),
+            alpha.get("fitness"),
+        )
+    return added
+
+
+def run_repair(config: Config, limit: int = 5) -> int:
+    added = run_signflip(
+        config, limit=int(config.get("research.signflip_limit", 6))
+    )
+    if not bool(config.get("research.repair_enabled", True)):
+        return added
     near_misses = find_near_misses(config, limit=limit)
     if not near_misses:
-        return 0
+        return added
     max_variants = int(config.get("research.repair_variants_per_alpha", 3))
-    added = 0
     for alpha in near_misses:
         items = _mutations(config, alpha, max_variants=max_variants)
         if not items:

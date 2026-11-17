@@ -36,6 +36,11 @@ def _suggestions(failure_counts: dict[str, int], metrics: dict[str, float]) -> l
         suggestions.append("整体换手偏高：下一轮优先低换手结构。")
     if metrics.get("avg_sharpe", 0) < 1.0:
         suggestions.append("整体 Sharpe 偏低：不要在同一字段族继续扫窗口，换信息源。")
+    if float(metrics.get("min_sharpe") or 0.0) <= -1.0:
+        suggestions.append(
+            "有一批强负 Sharpe：多数情况是信号方向反了，先在表达式最前面加一个负号"
+            "（`-(...)`）再回测，Sharpe/Fitness 往往直接翻正；确认翻转后的经济逻辑仍然成立。"
+        )
     return suggestions
 
 
@@ -76,6 +81,7 @@ def dataset_feedback(config: Config, dataset_id: str, limit: int = 50) -> dict[s
         "avg_fitness": round(sum(float(row.get("fitness") or 0) for row in evaluated) / len(evaluated), 3) if evaluated else 0.0,
         "avg_turnover": round(sum(float(row.get("turnover") or 0) for row in evaluated) / len(evaluated), 3) if evaluated else 0.0,
         "max_sharpe": round(max(float(row.get("sharpe") or 0) for row in evaluated), 3) if evaluated else 0.0,
+        "min_sharpe": round(min(float(row.get("sharpe") or 0) for row in evaluated), 3) if evaluated else 0.0,
         "max_fitness": round(max(float(row.get("fitness") or 0) for row in evaluated), 3) if evaluated else 0.0,
         "max_turnover": round(max(float(row.get("turnover") or 0) for row in evaluated), 3) if evaluated else 0.0,
     }

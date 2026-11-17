@@ -178,6 +178,24 @@ class Scheduler:
             or self.config.simulation_defaults.get("universe", "TOP3000")
         )
 
+    def _research_region_cycle(self) -> list[str]:
+        """Expand the region order into a weighted rotation.
+
+        `region_priority` sets the order; `region_cycle_weights` repeats a
+        region so the leading one (GLB, the current Power Pool theme) gets a
+        larger share of new directions, not just an earlier position.
+        """
+        regions = self._research_regions()
+        weights = self.config.get("research.region_cycle_weights") or {}
+        sequence: list[str] = []
+        for region in regions:
+            try:
+                weight = max(1, int(weights.get(region, 1)))
+            except (TypeError, ValueError):
+                weight = 1
+            sequence.extend([region] * weight)
+        return sequence or regions
+
     def ensure_direction(self) -> dict[str, Any] | None:
         active = get_active_direction(self.config)
         if active:
@@ -213,7 +231,7 @@ class Scheduler:
         if candidates:
             return candidates[0]
         defaults = self.config.simulation_defaults
-        regions = self._research_regions()
+        regions = self._research_region_cycle()
         categories = self._research_categories()
         count = int(self._state.get("direction_count", 0))
         region = regions[count % len(regions)]
