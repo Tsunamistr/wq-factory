@@ -17,6 +17,7 @@ from ..jobs.queue import (
     JOB_SUPER_SUBMIT,
     JOB_SUPER_SYNC,
     JobQueue,
+    active_simulation_slots,
     claim_simulation_job,
 )
 from ..logging import get_logger
@@ -259,6 +260,14 @@ class SuperAlphaWorker:
                 or runtime_control.is_hold(self.config)
                 or not runtime_control.superalpha_enabled(self.config)
             ):
+                time.sleep(5)
+                continue
+            # SuperAlpha shares the account-wide simulation ceiling with regular
+            # alphas. Only take a slot while regular backtests leave headroom,
+            # otherwise every SuperAlpha run steals a backtest slot and the
+            # platform answers 429 CONCURRENT_SIMULATION_LIMIT_EXCEEDED.
+            headroom = int(self.config.get("superalpha.regular_headroom", 3))
+            if active_simulation_slots(self.config, include_super=False) >= headroom:
                 time.sleep(5)
                 continue
             job = claim_simulation_job(

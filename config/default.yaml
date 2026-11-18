@@ -437,12 +437,14 @@ superalpha:
   # SuperAlpha request at a time and keep 5 slots for regular alphas.
   max_concurrent: 1
   simulation_concurrency: 1
+  # Regular backtests always win: run a SuperAlpha simulation only while at
+  # most this many regular requests are in flight (the account ceiling is 4).
+  regular_headroom: 3
   min_components: 8
   stale_queued_hours: 24
-  # Regular and SuperAlpha have separate pools, but the account still rejects
-  # submissions while 5+ requests are in flight. Keep 4 regular + 1
-  # SuperAlpha in flight, with a hard stop at 5 combined requests.
-  combined_max_concurrent: 5
+  # The platform counts SuperAlpha and regular requests against one ceiling of
+  # 4 on this account: 4 regular + 1 SuperAlpha produced steady 429 bursts.
+  combined_max_concurrent: 4
   sync_interval_hours: 2
   monitor_interval_hours: 6
   plan_interval_hours: 2
