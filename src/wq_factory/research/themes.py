@@ -21,7 +21,9 @@ from typing import Any
 import yaml
 
 from ..config import Config
+from ..expressions.validate import identifiers
 from ..logging import get_logger
+from ..policies.pools import expression_fields
 
 logger = get_logger("research.themes")
 
@@ -317,3 +319,22 @@ def theme_context(
         "rule": "sum(multipliers) - count(multipliers) + 1; then multiply by Osmosis",
         "note": "Theme matches are confirmed by the platform MATCHES_THEMES check after simulation.",
     }
+
+
+def power_pool_shape(
+    expression: str, operator_names: set[str]
+) -> tuple[bool, str]:
+    """Check the expression-level Power Pool constraints before simulating.
+
+    BRAIN's Power Pool eligibility is decided after simulation, but an
+    expression with more than 3 unique data fields or 8 operators can never
+    qualify. GLB candidates are only worth a simulation when they can match the
+    Power Pool theme, so reject the impossible shapes up front.
+    """
+    fields = expression_fields(expression, operator_names)
+    operators = identifiers(expression) & operator_names
+    if len(fields) > 3:
+        return False, f"{len(fields)} unique fields > 3"
+    if len(operators) > 8:
+        return False, f"{len(operators)} operators > 8"
+    return True, ""

@@ -190,9 +190,12 @@ class Scheduler:
         sequence: list[str] = []
         for region in regions:
             try:
-                weight = max(1, int(weights.get(region, 1)))
+                weight = int(weights.get(region, 1))
             except (TypeError, ValueError):
                 weight = 1
+            if weight <= 0:
+                # A zero weight removes the region from the rotation entirely.
+                continue
             sequence.extend([region] * weight)
         return sequence or regions
 
@@ -510,8 +513,13 @@ class Scheduler:
         self.queue.combine_small_batches(batch_size)
         candidate_batches = claim_batches(self.config, batch_size=batch_size, max_batches=slots)
         specs = self.operator_specs()
+        operator_names = set(specs)
+        glb_theme_only = bool(
+            self.config.get("research.glb_power_pool_only", True)
+        )
         for batch in candidate_batches:
             settings = loads(batch["settings_json"], {}) or {}
+            region = str(settings.get("region") or "").upper()
             items = batch["items"]
             valid_items = []
             for item in items:
@@ -527,6 +535,18 @@ class Scheduler:
                         arity_errors,
                     )
                     continue
+                if glb_theme_only and region == "GLB":
+                    from .research.themes import power_pool_shape
+
+                    ok, reason = power_pool_shape(expression, operator_names)
+                    if not ok:
+                        mark_candidate_status(self.config, item["id"], "REJECTED")
+                        logger.info(
+                            "Skipping GLB candidate %s: not Power Pool shaped (%s)",
+                            item["id"],
+                            reason,
+                        )
+                        continue
                 valid_items.append(item)
             if not valid_items:
                 continue

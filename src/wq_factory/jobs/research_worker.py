@@ -504,7 +504,19 @@ class ResearchWorker:
         if direction:
             target_universe = str(direction.get("universe") or "")
             target_delay = direction.get("delay")
+            target_region = str(direction.get("region") or "").upper()
             target_family = str(direction.get("dataset_family") or "").lower()
+            if target_region:
+                # The direction's region is the priority, not just the first
+                # entry of the scan list: otherwise a high-scoring GLB pair can
+                # fill the whole buffer while the direction is USA.
+                region_rows = [
+                    row
+                    for row in rows
+                    if str(row.get("region") or "").upper() == target_region
+                ]
+                if len(region_rows) >= 3:
+                    rows = region_rows
             filtered = []
             for row in rows:
                 if target_universe and str(row.get("universe") or "") != target_universe:

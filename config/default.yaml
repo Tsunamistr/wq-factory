@@ -254,17 +254,18 @@ research:
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   papers_dir: papers
   explorer_enabled: true
-  # GLB/D1 is the current Power Pool theme, so it leads the rotation.
-  # USA stays last: it is the most crowded region.
-  region_priority: [GLB, EUR, DEU, GBR, ASI, USA]
-  # Weighted direction rotation: GLB takes half of the new directions.
+  # GLB only produces Power Pool-theme candidates (its sub-region checks are
+  # brutal), so the volume goes to USA/EUR where the local gate passes ~25%.
+  region_priority: [USA, EUR, GLB, ASI, DEU, GBR]
   region_cycle_weights:
-    GLB: 6
-    EUR: 2
-    DEU: 1
-    GBR: 1
+    USA: 3
+    EUR: 3
+    GLB: 1
     ASI: 1
-    USA: 1
+    DEU: 1
+    GBR: 0
+  # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
+  glb_power_pool_only: true
   category_rotation: [analyst, fundamental, model, pv]
   region_universes:
     EUR: TOP2500
@@ -273,15 +274,16 @@ research:
     GLB: TOP3000
     ASI: MINVOL1M
     USA: TOP3000
-  # Candidate priority penalty: higher = researched later. GLB gets a
-  # negative value so its candidates are simulated before every other region.
+  # Candidate priority penalty: higher = researched later. GLB still jumps
+  # the queue when a theme-shaped candidate exists, but it no longer dominates
+  # generation.
   region_priority_penalty:
-    GLB: -40
-    EUR: 10
-    DEU: 20
-    GBR: 20
-    ASI: 25
-    USA: 40
+    USA: 0
+    EUR: 0
+    GLB: 5
+    ASI: 10
+    DEU: 15
+    GBR: 25
   exploration_regions: [EUR, GLB, ASI]
   exploration_every_n_cycles: 5
   parallel_workers: 2
@@ -303,7 +305,7 @@ research:
   context_compact: true
   brief_enabled: false
   brief_interval_seconds: 3600
-  brief_regions: [GLB, EUR, DEU, GBR, ASI, USA]
+  brief_regions: [USA, EUR, GLB, ASI, DEU, GBR]
   brief_max_pairs: 6
   direction_scan_limit: 80
   expand_on_starvation: true
