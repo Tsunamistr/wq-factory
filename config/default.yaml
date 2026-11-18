@@ -106,6 +106,16 @@ checks:
   pending_timeout_seconds: 3600
   poll_seconds: 60
   concurrency: 2
+  # BRAIN computes these only when an Alpha is submitted; before that they stay
+  # PENDING for ~20 hours on this account. Classify on the simulation-time
+  # checks and let the submit endpoint be the final gate for them.
+  ignore_pending_pre_submit:
+    - SELF_CORRELATION
+    - PROD_CORRELATION
+    - DATA_DIVERSITY
+    - REGULAR_SUBMISSION
+    - POWER_POOL_CORRELATION
+    - MATCHES_THEMES
   prefilter_enabled: true
   prefilter_use_is_checks: true
   # Hard FAIL/ERROR checks still reject before the queue. This optional

@@ -68,3 +68,40 @@ def test_score_rewards_better_metrics(config):
     low = score_alpha(config, _metrics(sharpe=0.5, fitness=0.2))
     high = score_alpha(config, _metrics(sharpe=2.0, fitness=1.2))
     assert high > low
+
+
+def test_ignore_pending_submission_checks_before_submit(config):
+    checks = [
+        _check("LOW_SHARPE", "PASS"),
+        _check("SELF_CORRELATION", "PENDING"),
+        _check("PROD_CORRELATION", "PENDING"),
+        _check("DATA_DIVERSITY", "PENDING"),
+        _check("POWER_POOL_CORRELATION", "PENDING"),
+    ]
+    correlations = {"self": {"max": 0.2}}
+    tier, reasons = classify(
+        config,
+        checks,
+        correlations,
+        1.0,
+        _metrics(),
+        ignore_pending={"PROD_CORRELATION", "DATA_DIVERSITY", "POWER_POOL_CORRELATION"},
+    )
+    assert tier == "A"
+    assert reasons
+
+    blocked, _ = classify(
+        config,
+        checks,
+        {"self": {"max": 0.2}, "prod": {"max": 0.2}},
+        1.0,
+        _metrics(),
+        ignore_pending={"DATA_DIVERSITY", "POWER_POOL_CORRELATION"},
+    )
+    assert blocked == "A"
+
+
+def test_pending_checks_still_block_without_ignore_list(config):
+    checks = [_check("LOW_SHARPE", "PASS"), _check("DATA_DIVERSITY", "PENDING")]
+    tier, _ = classify(config, checks, {"self": {"max": 0.1}}, 1.0, _metrics())
+    assert tier == "PENDING"

@@ -11,7 +11,6 @@ from typing import Any
 from ..config import Config
 from ..db.alphas import get_alpha, get_latest_simulation_result, set_alpha_status
 from ..db.checks import save_checks, save_correlation, save_evaluation
-from ..evaluation.correlation import summarize
 from ..evaluation.scoring import score_alpha
 from ..evaluation.tiers import classify
 from ..logging import get_logger
@@ -103,6 +102,21 @@ class CheckWorker:
             return max(base, 300)
         return max(base, 900)
 
+    def _local_self_correlation(self, alpha_id: str) -> float | None:
+        """Self-correlation computed locally from the Alpha's daily PnL."""
+        from ..db.connection import connection
+
+        with connection(self.config) as conn:
+            row = conn.execute(
+                "SELECT sc_value FROM local_checks WHERE alpha_id = ?", (alpha_id,)
+            ).fetchone()
+        if row is None or row["sc_value"] is None:
+            return None
+        try:
+            return float(row["sc_value"])
+        except (TypeError, ValueError):
+            return None
+
     def operator_names(self, client: PlatformClient) -> set[str]:
         if self._operator_names is None:
             try:
@@ -152,6 +166,12 @@ class CheckWorker:
             )
             return
 
+        ignored_pending = {
+            str(name)
+            for name in (
+                self.config.get("checks.ignore_pending_pre_submit") or []
+            )
+        }
         client = self.client()
         alpha_details = client.get_alpha_once(platform_alpha_id)
         if alpha_details is None:
@@ -163,7 +183,6 @@ class CheckWorker:
         region = (alpha_details.get("settings") or {}).get("region")
         threshold = float(self.config.get("submission.correlation_threshold", 0.7))
         correlations: dict[str, Any] = {}
-        not_ready: list[str] = []
 
         is_metrics = (alpha_details.get("is") or {})
         quality = score_alpha(self.config, is_metrics)
@@ -221,42 +240,22 @@ class CheckWorker:
                 "definitive hard failure" if definitive else "power pool eligible",
             )
         else:
-            # Request correlations before /check. The /check endpoint returns
-            # 429 THROTTLED while correlations are still pending, so waiting
-            # for it first would deadlock the check forever.
-            for kind in ("self", "prod"):
-                try:
-                    data = client.get_correlation_once(platform_alpha_id, kind)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Correlation %s for %s failed: %s", kind, platform_alpha_id, exc)
-                    data = None
-                if data is None:
-                    not_ready.append(kind)
-                    continue
-                summary = summarize(data)
-                correlations[kind] = summary
-                save_correlation(self.config, alpha_id, kind, summary, threshold)
-
-            if not_ready:
-                next_poll = (
-                    utc_now() + timedelta(seconds=self._poll_seconds(job))
-                ).isoformat(timespec="seconds")
-                self.queue.mark_waiting(
-                    job["id"],
-                    next_poll,
-                    detail={"correlation_not_ready": not_ready},
-                )
-                logger.info("Check job %s waiting for correlation: %s", job["id"], not_ready)
-                return
+            # BRAIN computes the submission-time checks (self/prod correlation,
+            # data diversity, theme match) when an Alpha is submitted, not after
+            # the simulation. /correlations/* answers 429 THROTTLED for this
+            # account and /check stays PENDING for ~20 hours, so waiting for it
+            # stalls the whole pool. Use the local PnL self-correlation that the
+            # local gate already computed and classify on the simulation checks
+            # that are available; the submit endpoint stays the final gate.
+            local_self = self._local_self_correlation(alpha_id)
+            if local_self is not None:
+                summary = {"max": local_self, "min": None, "max_value": local_self}
+                correlations["self"] = summary
+                save_correlation(self.config, alpha_id, "self", summary, threshold)
 
             platform_check = client.get_alpha_check_once(platform_alpha_id)
-            if platform_check is None:
-                next_poll = (utc_now() + timedelta(seconds=30)).isoformat(timespec="seconds")
-                self.queue.mark_waiting(job["id"], next_poll, detail={"check": False})
-                logger.info("Check job %s waiting for check data", job["id"])
-                return
-
-            checks = extract_checks(alpha_details, platform_check, region=region)
+            if platform_check is not None:
+                checks = extract_checks(alpha_details, platform_check, region=region)
             save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
             definitive = _definitive_failures(checks)
 
@@ -290,6 +289,7 @@ class CheckWorker:
                     is_metrics,
                     exempt_checks=set(),
                     pool=REGULAR,
+                    ignore_pending=ignored_pending,
                 )
                 if regular_tier not in {"A", "B"} and not _theme_matches(checks):
                     pp_eligible = False
@@ -306,6 +306,7 @@ class CheckWorker:
             is_metrics,
             exempt_checks=exempted_checks(pool),
             pool=pool,
+            ignore_pending=ignored_pending,
         )
         checks_summary = summarize_checks(checks)
         matched_themes = themes_from_checks(checks)

@@ -36,13 +36,21 @@ def classify(
     *,
     exempt_checks: set[str] | None = None,
     pool: str | None = None,
+    ignore_pending: set[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Return (tier, reasons).
 
     Tier values: A, B, C, PENDING.
+
+    Some checks are only computed by the platform when an Alpha is submitted
+    (correlations, data diversity, theme match). Before submission they stay
+    PENDING forever, so ``ignore_pending`` lets the caller classify on the
+    simulation-time checks it can actually observe. The submission endpoint is
+    still the final gate.
     """
     reasons: list[str] = []
     exempt = set(exempt_checks or ())
+    ignored = set(ignore_pending or ())
 
     def is_exempt(check: dict[str, Any]) -> bool:
         name = str(check.get("name"))
@@ -75,7 +83,7 @@ def classify(
     unresolved: list[str] = []
     for check in pending_checks(checks):
         name = str(check.get("name"))
-        if is_exempt(check):
+        if is_exempt(check) or name in ignored:
             continue
         if name in CORRELATION_NAMES:
             kind = "self" if name == "SELF_CORRELATION" else "prod"
