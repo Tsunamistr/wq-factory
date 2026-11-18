@@ -12,6 +12,11 @@ platform:
   support_url: https://support.worldquantbrain.com
   timeout_seconds: 30
   max_retries: 5
+  # BRAIN allows 2000 requests per rolling hour and every endpoint shares that
+  # bucket: checks, correlations, PnL recordsets, dataset scans and simulation
+  # POSTs. Pace this process below the limit so a busy check queue can never
+  # starve simulations.
+  max_requests_per_hour: 1500
   correlation_rate_per_minute: 20
   check_rate_per_minute: 20
   cache_ttl_seconds: 604800

@@ -318,7 +318,7 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     client.ensure_authenticated()
     details = client.get_alpha(alpha_id)
     _ensure_descriptions(client, alpha_id, details)
-    response = client.auth.session.get(client._url(f"/alphas/{alpha_id}/check"), timeout=30)
+    response = client.request_once("GET", client._url(f"/alphas/{alpha_id}/check"))
     if response.status_code != 200 or not response.text.strip() or response.headers.get("Retry-After"):
         return {"status": "pending", "alpha_id": alpha_id}
     checks = (response.json().get("is") or {}).get("checks") or []
@@ -467,7 +467,8 @@ def _ensure_descriptions(client: PlatformClient, alpha_id: str, details: dict[st
         "historical PnL and risk statistics. Rationale for operators used: combo_a implements "
         "the platform's algorithmic weighting and keeps the final portfolio diversified."
     )
-    client.auth.session.patch(
+    client.request_once(
+        "PATCH",
         client._url(f"/alphas/{alpha_id}"),
         json={
             "selection": {
@@ -497,7 +498,7 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     if str(details.get("status") or "").upper() != "UNSUBMITTED":
         return {"status": "skipped", "reason": f"status is {details.get('status')}"}
     _ensure_descriptions(client, alpha_id, details)
-    check_response = client.auth.session.get(
+    check_response = client.request_once("GET",
         client._url(f"/alphas/{alpha_id}/check"), timeout=30
     )
     if check_response.status_code == 200 and check_response.text.strip():
@@ -543,7 +544,7 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
             logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
             return {"status": "rejected", "reason": reason}
-    response = client.auth.session.post(client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
+    response = client.request_once("POST", client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
     body = response.text[:1000]
     if not (200 <= response.status_code < 300):
         return {"status": "rejected", "http": response.status_code, "body": body}
@@ -567,7 +568,7 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     if not submitted:
         reason = "platform did not enter OS"
         try:
-            check_response = client.auth.session.get(
+            check_response = client.request_once("GET",
                 client._url(f"/alphas/{alpha_id}/check"), timeout=30
             )
             if check_response.status_code == 200 and check_response.text.strip():

@@ -40,6 +40,76 @@ _check_lock = threading.Lock()
 _last_check_request = 0.0
 
 
+# --- global hourly request budget -------------------------------------------
+# BRAIN exposes RateLimit-Remaining / X-RateLimit-Remaining-Hour (2000 per
+# rolling hour on this account). Checks, correlations, PnL recordsets, dataset
+# scans and simulation POSTs all draw from the same bucket, so a busy check
+# queue can starve simulations even though it never occupies a simulation
+# slot. Keep a local sliding-window cap with headroom.
+_HOURLY_LOCK = threading.Lock()
+_HOURLY_TIMES: list[float] = []
+_RATE_STATE: dict[str, float] = {}
+_LAST_RATE_LOG = 0.0
+
+
+def _hourly_slot(max_per_hour: float) -> None:
+    """Block until this process is below the hourly request budget."""
+    budget = max(1.0, float(max_per_hour))
+    while True:
+        with _HOURLY_LOCK:
+            now = time.time()
+            cutoff = now - 3600.0
+            _HOURLY_TIMES[:] = [ts for ts in _HOURLY_TIMES if ts >= cutoff]
+            if len(_HOURLY_TIMES) < budget:
+                _HOURLY_TIMES.append(now)
+                return
+            wait = _HOURLY_TIMES[0] + 3600.0 - now
+        # Sleep in slices so a shutdown is not delayed by an hour-long wait.
+        time.sleep(min(max(wait, 0.5), 30.0))
+
+
+def note_rate_limit(response) -> None:
+    """Record the platform's hourly request budget from response headers."""
+    global _LAST_RATE_LOG
+    limit = response.headers.get("X-RateLimit-Limit-Hour") or response.headers.get(
+        "RateLimit-Limit"
+    )
+    remaining = response.headers.get(
+        "X-RateLimit-Remaining-Hour"
+    ) or response.headers.get("RateLimit-Remaining")
+    if limit is None or remaining is None:
+        return
+    try:
+        limit_value = float(limit)
+        remaining_value = float(remaining)
+    except (TypeError, ValueError):
+        return
+    with _HOURLY_LOCK:
+        _RATE_STATE["limit"] = limit_value
+        _RATE_STATE["remaining"] = remaining_value
+        reset = response.headers.get("RateLimit-Reset")
+        if reset is not None:
+            try:
+                _RATE_STATE["reset"] = float(reset)
+            except (TypeError, ValueError):
+                pass
+    if limit_value > 0 and remaining_value / limit_value <= 0.15:
+        now = time.time()
+        if now - _LAST_RATE_LOG >= 60:
+            _LAST_RATE_LOG = now
+            logger.warning(
+                "Platform request budget low: %.0f/%.0f left this hour (reset in %ss)",
+                remaining_value,
+                limit_value,
+                response.headers.get("RateLimit-Reset", "?"),
+            )
+
+
+def rate_limit_state() -> dict[str, float]:
+    with _HOURLY_LOCK:
+        return dict(_RATE_STATE)
+
+
 _submit_lock = threading.Lock()
 _last_submit_request = 0.0
 _last_slot_release = 0.0
@@ -176,6 +246,7 @@ class PlatformClient:
         cache_ttl_seconds: float = 604800.0,
         submit_gap_seconds: float = 0.0,
         slot_release_grace_seconds: float = 0.0,
+        max_requests_per_hour: float = 1500.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -186,6 +257,7 @@ class PlatformClient:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.submit_gap_seconds = max(0.0, float(submit_gap_seconds))
         self.slot_release_grace_seconds = max(0.0, float(slot_release_grace_seconds))
+        self.max_requests_per_hour = max(60.0, float(max_requests_per_hour))
         self.platform_429_path = (
             cache_dir.parent / "platform_429.json" if cache_dir else None
         )
@@ -207,6 +279,9 @@ class PlatformClient:
             submit_gap_seconds=float(config.get("simulation.submit_gap_seconds", 0)),
             slot_release_grace_seconds=float(
                 config.get("simulation.slot_release_grace_seconds", 0)
+            ),
+            max_requests_per_hour=float(
+                config.get("platform.max_requests_per_hour", 1500)
             ),
         )
 
@@ -235,6 +310,7 @@ class PlatformClient:
 
         while True:
             attempt += 1
+            _hourly_slot(self.max_requests_per_hour)
             try:
                 response = self.auth.session.request(
                     method,
@@ -251,6 +327,8 @@ class PlatformClient:
                 logger.warning("Network error on %s %s: %s; retrying in %.1fs", method, url, exc, delay)
                 time.sleep(delay)
                 continue
+
+            note_rate_limit(response)
 
             if response.status_code == 401 and allow_reauth and not reauthed:
                 reauthed = True
@@ -373,7 +451,7 @@ class PlatformClient:
         """Best-effort cancel for a stuck simulation."""
         self.ensure_authenticated()
         try:
-            response = self.auth.session.delete(location, timeout=self.timeout)
+            response = self.request_once("DELETE", location)
         except requests.RequestException:
             return False
         if response.status_code in {200, 202, 204, 404}:
@@ -393,7 +471,7 @@ class PlatformClient:
         self.ensure_authenticated()
         url = self._url(path)
         try:
-            response = self.auth.session.get(url, timeout=self.timeout)
+            response = self.request_once("GET", url)
         except requests.RequestException:
             return None
         if response.status_code == 401:
@@ -416,6 +494,20 @@ class PlatformClient:
         if not response.text.strip():
             return None
         return response.json()
+
+    def request_once(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        """One raw request that still respects the global hourly budget.
+
+        Some endpoints (recordsets, correlations, checks, SuperAlpha) are
+        polled with their own retry logic instead of ``request()``. They must
+        still draw from the same per-hour platform budget, otherwise a large
+        check queue silently starves simulations.
+        """
+        _hourly_slot(self.max_requests_per_hour)
+        kwargs.setdefault("timeout", self.timeout)
+        response = self.auth.session.request(method, url, **kwargs)
+        note_rate_limit(response)
+        return response
 
     def get_alpha(self, alpha_id: str) -> dict[str, Any]:
         self.ensure_authenticated()
@@ -444,7 +536,7 @@ class PlatformClient:
             _wait_correlation_slot(self.correlation_rate_per_minute)
             attempts += 1
             try:
-                response = self.auth.session.get(url, timeout=self.timeout)
+                response = self.request_once("GET", url)
             except requests.RequestException as exc:
                 if time.time() > deadline:
                     raise PlatformError(f"Correlation request failed for {alpha_id} ({kind}): {exc}") from exc
@@ -511,7 +603,7 @@ class PlatformClient:
         url = self._url(f"/alphas/{alpha_id}/correlations/{kind}")
         _wait_correlation_slot(self.correlation_rate_per_minute)
         try:
-            response = self.auth.session.get(url, timeout=self.timeout)
+            response = self.request_once("GET", url)
         except requests.RequestException:
             return None
         if response.status_code == 401:

@@ -26,7 +26,8 @@ def sync_platform_alphas(config: Config, status: str = "ACTIVE") -> int:
     while True:
         response = None
         for attempt in range(5):
-            response = client.auth.session.get(
+            response = client.request_once(
+                "GET",
                 client._url("/users/self/alphas"),
                 params={"status": status, "limit": limit, "offset": offset},
                 timeout=30,

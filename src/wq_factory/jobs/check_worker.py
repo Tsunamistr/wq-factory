@@ -86,6 +86,23 @@ class CheckWorker:
     def _payload(self, job: dict[str, Any]) -> dict[str, Any]:
         return loads(job.get("payload_json"), {}) or {}
 
+    def _poll_seconds(self, job: dict[str, Any], base: int = 60) -> int:
+        """Back off polling for checks that stay PENDING for a long time.
+
+        Every poll costs 2-4 platform requests from the shared 2000-per-hour
+        budget. A platform correlation can stay PENDING for hours, so polling it
+        every minute for 200 alphas would starve simulations.
+        """
+        created = parse_iso(job.get("started_at") or job.get("created_at"))
+        elapsed = (utc_now() - created).total_seconds() if created else 0.0
+        if elapsed < 300:
+            return base
+        if elapsed < 900:
+            return max(base, 120)
+        if elapsed < 1800:
+            return max(base, 300)
+        return max(base, 900)
+
     def operator_names(self, client: PlatformClient) -> set[str]:
         if self._operator_names is None:
             try:
@@ -221,7 +238,9 @@ class CheckWorker:
                 save_correlation(self.config, alpha_id, kind, summary, threshold)
 
             if not_ready:
-                next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
+                next_poll = (
+                    utc_now() + timedelta(seconds=self._poll_seconds(job))
+                ).isoformat(timespec="seconds")
                 self.queue.mark_waiting(
                     job["id"],
                     next_poll,
@@ -363,7 +382,9 @@ class CheckWorker:
                     elapsed,
                 )
                 return
-            next_poll = (utc_now() + timedelta(seconds=60)).isoformat(timespec="seconds")
+            next_poll = (
+                utc_now() + timedelta(seconds=self._poll_seconds(job))
+            ).isoformat(timespec="seconds")
             self.queue.mark_waiting(job["id"], next_poll, detail={"reason": evaluation["reason"]})
             logger.info("Check job %s pending: %s", job["id"], evaluation["reason"])
             return

@@ -188,8 +188,10 @@ def _pnl_series(
             if time.time() < _PNL_COOLDOWN_UNTIL:
                 return {}
         try:
-            response = client.auth.session.get(
-                client._url(f"/alphas/{alpha_id}/recordsets/pnl"), timeout=max_wait
+            response = client.request_once(
+                "GET",
+                client._url(f"/alphas/{alpha_id}/recordsets/pnl"),
+                timeout=max_wait,
             )
         except Exception:  # noqa: BLE001
             return {}
