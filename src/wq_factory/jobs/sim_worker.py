@@ -79,6 +79,15 @@ class SimWorker:
         self.config = config
         self.queue = JobQueue(config)
         self.concurrency = concurrency or int(config.get("simulation.worker_threads", 6))
+        max_slots = int(config.get("simulation.max_concurrency", 8))
+        if self.concurrency < max_slots:
+            logger.warning(
+                "simulation.worker_threads=%s < max_concurrency=%s: only %s platform "
+                "slots can ever be used",
+                self.concurrency,
+                max_slots,
+                self.concurrency,
+            )
         self.once = once
         self._stop = threading.Event()
         self._local = threading.local()

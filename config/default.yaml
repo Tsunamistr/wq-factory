@@ -37,13 +37,15 @@ simulation:
     test_period: P0Y0M
     max_trade: "OFF"
   # The platform limit applies to concurrent simulation REQUESTS. One
-  # multi-simulation request (batch_size children) occupies ONE slot and runs
-  # its children in parallel, so big batches are how throughput scales.
-  # Empirically this account accepts 6 concurrent requests and rejects the
-  # 7th; run at 6 with the release grace + submit pacing below.
-  max_concurrency: 5
+  # A multi-simulation request (batch_size children) occupies ONE slot and
+  # runs its children sequentially, so big batches are how throughput scales.
+  # 5 regular + 1 SuperAlpha in flight still produced steady
+  # CONCURRENT_SIMULATION_LIMIT_EXCEEDED; 4 + 1 runs without 429s.
+  max_concurrency: 4
   batch_concurrency: 2
-  worker_threads: 3
+  # One worker thread holds one platform slot; keep this equal to
+  # max_concurrency or the threads, not the limit, become the bottleneck.
+  worker_threads: 4
   # Minimum gap between simulation POSTs across all workers. Prevents the
   # burst of submissions that used to happen the moment a batch completed.
   submit_gap_seconds: 8
@@ -54,10 +56,10 @@ simulation:
   slot_release_grace_seconds: 20
   # A 429 means the platform is saturated; back off hard instead of burning
   # the job's attempt budget in one burst.
-  rate_limit_retry_seconds: 600
+  rate_limit_retry_seconds: 180
   transient_retry_seconds: 120
   platform_429_threshold: 5
-  platform_429_cooldown_seconds: 300
+  platform_429_cooldown_seconds: 90
   batch_size: 8
   batch_min_children: 2
   batch_max_wait_seconds: 180
@@ -415,16 +417,17 @@ superalpha:
   daily_reset_tz: America/New_York
   daily_reset_hour: 3
   submit_retry_seconds: 900
-  # SuperAlpha has its own 3-slot pool, but the account still 429s when
-  # regular + SuperAlpha requests reach 7-8, so run 2 and leave headroom.
-  max_concurrent: 2
-  simulation_concurrency: 2
+  # SuperAlpha has its own 3-slot pool on paper, but this account rejects
+  # submissions once regular + SuperAlpha in flight reaches 7, so run one
+  # SuperAlpha request at a time and keep 5 slots for regular alphas.
+  max_concurrent: 1
+  simulation_concurrency: 1
   min_components: 8
   stale_queued_hours: 24
-  # Regular and SuperAlpha have separate pools, but the account still has a
-  # global ceiling: submissions 429 at 7-8 in flight. Keep 5 regular + 2
-  # SuperAlpha, with a hard stop at 6 combined requests.
-  combined_max_concurrent: 6
+  # Regular and SuperAlpha have separate pools, but the account still rejects
+  # submissions while 5+ requests are in flight. Keep 4 regular + 1
+  # SuperAlpha in flight, with a hard stop at 5 combined requests.
+  combined_max_concurrent: 5
   sync_interval_hours: 2
   monitor_interval_hours: 6
   plan_interval_hours: 2
