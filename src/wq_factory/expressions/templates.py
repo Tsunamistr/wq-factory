@@ -10,7 +10,7 @@ from typing import Any
 
 from .lint import ensure_valid
 
-_WINDOWS = (20, 30, 60)
+_WINDOWS = (10, 20, 30, 60, 120)
 
 _TEMPLATES = {
     "fundamental": [

@@ -381,6 +381,10 @@ research:
   gating_min_best_sharpe: 1.0
   gating_min_best_fitness: 0.8
   gating_min_evaluated: 10
+  # Curated templates pass the local gate ~10x more often than generator
+  # permutations, so keep a small buffer seeded at a higher priority.
+  template_low_watermark: 40
+  template_priority: 30
   repair_enabled: true
   repair_interval_seconds: 1800
   repair_min_sharpe: 1.0

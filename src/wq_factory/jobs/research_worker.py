@@ -82,8 +82,8 @@ class ResearchWorker:
         universe = (direction or {}).get("universe") or defaults.get("universe", "TOP3000")
         items = []
         # A small safety buffer only; the research producer is the main source.
-        for neutralization in ("NONE", "INDUSTRY", "SLOW_AND_FAST"):
-            for decay in (0, 4):
+        for neutralization in ("NONE", "INDUSTRY", "SUBINDUSTRY", "SLOW_AND_FAST"):
+            for decay in (0, 4, 12):
                 for expression in expressions:
                     items.append(
                         {
@@ -113,7 +113,7 @@ class ResearchWorker:
             region=region,
             delay=delay,
             universe=universe,
-            priority=300,
+            priority=int(self.config.get("research.template_priority", 30)),
         )
 
     def _fallback_from_fields(
@@ -449,11 +449,34 @@ class ResearchWorker:
             return {"director_hold": True, "added": 0}
         direction = direction or get_active_direction(self.config)
         current = count_new(self.config)
-        if current == 0:
-            seeded = self.seed_templates(direction)
-            if seeded:
-                logger.info("Seeded %s template candidates", seeded)
-            current = count_new(self.config)
+        template_buffer = int(
+            self.config.get("research.template_low_watermark", 40)
+        )
+        if template_buffer > 0:
+            # Curated templates convert ~10x better than generator permutations
+            # (47% vs 2% gate pass). Keep them topped up independently of the
+            # generator pool, otherwise hundreds of weak permutations keep the
+            # total buffer above the watermark and templates never get seeded.
+            from ..db.connection import connection
+
+            with connection(self.config) as conn:
+                template_new = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS n FROM expression_candidates "
+                        "WHERE status = 'NEW' AND source = 'template'"
+                    ).fetchone()["n"]
+                    or 0
+                )
+            if template_new < template_buffer:
+                seeded = self.seed_templates(direction)
+                if seeded:
+                    logger.info(
+                        "Seeded %s template candidates (template buffer %s/%s)",
+                        seeded,
+                        template_new,
+                        template_buffer,
+                    )
+                current = count_new(self.config)
         if current < self.high_watermark and self._claim_maintenance(
             "repair", int(self.config.get("research.repair_interval_seconds", 1800))
         ):
