@@ -123,6 +123,37 @@ class SuperAlphaWorker:
                             idempotency_key=key,
                         )
                         logger.info("Enqueued SUPER_SUBMIT for READY %s", row["alpha_id"])
+                elif bool(self.config.get("superalpha.daily_fallback", True)):
+                    # No READY variant: still fill the daily SuperAlpha slot with
+                    # the strongest unsubmitted simulation.
+                    self._fallback_daily_submit(now)
+
+    def _fallback_daily_submit(self, now) -> None:
+        throttle = self.config.data_dir / "last_superalpha_fallback"
+        try:
+            last = float(throttle.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            last = 0.0
+        interval = float(
+            self.config.get("superalpha.daily_fallback_interval_seconds", 21600)
+        )
+        if now.timestamp() - last < interval:
+            return
+        try:
+            throttle.parent.mkdir(parents=True, exist_ok=True)
+            throttle.write_text(str(now.timestamp()), encoding="utf-8")
+        except OSError:
+            pass
+        from ..research.superalpha_flow import submit_best_unsubmitted
+
+        result = submit_best_unsubmitted(
+            self.config,
+            limit=int(self.config.get("superalpha.daily_fallback_attempts", 3)),
+        )
+        if result.get("status") == "submitted":
+            logger.info(
+                "SuperAlpha daily fallback submitted %s", result.get("alpha_id")
+            )
 
     # --- control jobs -------------------------------------------------------
 

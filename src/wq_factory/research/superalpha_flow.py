@@ -628,6 +628,128 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     return {"status": "submitted", "alpha_id": alpha_id, "dateSubmitted": final.get("dateSubmitted")}
 
 
+def _post_submit_and_follow(
+    client: PlatformClient, alpha_id: str, timeout: float = 180.0
+) -> dict[str, Any]:
+    """Submit one SuperAlpha and follow the async Location to its verdict."""
+    response = client.request_once(
+        "POST", client._url(f"/alphas/{alpha_id}/submit"), timeout=60
+    )
+    if not (200 <= response.status_code < 300):
+        return {
+            "submitted": False,
+            "reason": f"submission blocked: HTTP {response.status_code}",
+        }
+    location = response.headers.get("Location")
+    deadline = time.time() + timeout
+    while location and time.time() < deadline:
+        try:
+            retry_after = float(response.headers.get("Retry-After") or 2)
+        except (TypeError, ValueError):
+            retry_after = 2.0
+        time.sleep(min(max(retry_after, 1.0), 10.0))
+        try:
+            response = client.request_once("GET", location, timeout=60)
+        except Exception:  # noqa: BLE001
+            continue
+        if response.status_code >= 400:
+            break
+        if not response.headers.get("Retry-After"):
+            break
+    if response.status_code >= 400:
+        failures: list[str] = []
+        try:
+            payload = response.json()
+            checks = (payload.get("is") or {}).get("checks") or []
+            failures = [
+                f"{check.get('name')}={check.get('result')} {check.get('value')}"
+                for check in checks
+                if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
+            ]
+        except ValueError:
+            pass
+        reason = (
+            "submission blocked: " + ", ".join(failures)
+            if failures
+            else f"submission blocked: HTTP {response.status_code}"
+        )
+        return {"submitted": False, "reason": reason}
+    time.sleep(5)
+    details = client.get_alpha(alpha_id)
+    submitted = bool(details.get("dateSubmitted")) or str(details.get("status")).upper() in {
+        "SUBMITTED",
+        "ACTIVE",
+        "OS",
+    }
+    return {
+        "submitted": submitted,
+        "details": details,
+        "reason": "" if submitted else "platform did not enter OS",
+    }
+
+
+def submit_best_unsubmitted(config: Config, *, limit: int = 3) -> dict[str, Any]:
+    """Submit the strongest unsubmitted SuperAlpha when no READY variant exists.
+
+    Older simulations with strong IS metrics are otherwise never retried, so the
+    daily SuperAlpha slot goes unused even though several candidates would pass.
+    Each attempt follows the async Location and records the failing checks.
+    """
+    daily_max = int(config.get("superalpha.daily_max", 1))
+    if daily_submission_count(config) >= daily_max:
+        return {"status": "skipped", "reason": "daily quota used"}
+    client = PlatformClient.from_config(config)
+    client.ensure_authenticated()
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT id, sharpe FROM superalphas "
+            "WHERE status = 'UNSUBMITTED' AND submitted_at IS NULL "
+            "ORDER BY sharpe DESC, fitness DESC LIMIT ?",
+            (max(limit * 3, limit),),
+        ).fetchall()
+    attempts = 0
+    for row in rows:
+        if attempts >= limit or daily_submission_count(config) >= daily_max:
+            break
+        attempts += 1
+        alpha_id = str(row["id"])
+        try:
+            details = client.get_alpha(alpha_id)
+        except Exception:  # noqa: BLE001
+            continue
+        if details.get("dateSubmitted") or str(details.get("status")).upper() in {
+            "SUBMITTED",
+            "ACTIVE",
+            "OS",
+        }:
+            continue
+        result = _post_submit_and_follow(client, alpha_id)
+        if result.get("submitted"):
+            record_superalpha(config, result["details"])
+            with transaction(config) as conn:
+                conn.execute(
+                    "UPDATE superalphas SET status = 'SUBMITTED', submitted_at = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        result["details"].get("dateSubmitted") or utc_now_iso(),
+                        utc_now_iso(),
+                        alpha_id,
+                    ),
+                )
+            logger.info("SuperAlpha fallback submitted %s", alpha_id)
+            return {"status": "submitted", "alpha_id": alpha_id}
+        with transaction(config) as conn:
+            conn.execute(
+                "UPDATE superalphas SET status = 'REJECTED', checks_json = ?, "
+                "updated_at = ? WHERE id = ?",
+                (dumps({"reason": result.get("reason")}), utc_now_iso(), alpha_id),
+            )
+        logger.info(
+            "SuperAlpha fallback rejected %s: %s", alpha_id, result.get("reason")
+        )
+    return {"status": "none", "attempts": attempts}
+
+
 def monitor_superalphas(config: Config) -> int:
     from .superalpha import record_superalpha
 

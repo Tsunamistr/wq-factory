@@ -451,6 +451,10 @@ superalpha:
   enabled: true
   auto_submit: true
   daily_max: 1
+  # If no READY variant exists, still fill the daily SuperAlpha slot.
+  daily_fallback: true
+  daily_fallback_attempts: 3
+  daily_fallback_interval_seconds: 21600
   # The BRAIN submission day rolls at 03:00 US/Eastern, not midnight.
   daily_reset_tz: America/New_York
   daily_reset_hour: 3
