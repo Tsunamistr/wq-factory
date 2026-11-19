@@ -497,7 +497,7 @@ def _champion_items(
             }
         )
 
-    for neutralization in ("MARKET", "INDUSTRY", "SUBINDUSTRY", "SECTOR", "SLOW_AND_FAST"):
+    for neutralization in ("MARKET", "INDUSTRY", "SUBINDUSTRY", "SECTOR"):
         if neutralization == str(base.get("neutralization") or "").upper():
             continue
         add(f"neutralization -> {neutralization}", neutralization=neutralization)

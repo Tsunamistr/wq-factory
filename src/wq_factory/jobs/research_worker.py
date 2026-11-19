@@ -82,7 +82,7 @@ class ResearchWorker:
         universe = (direction or {}).get("universe") or defaults.get("universe", "TOP3000")
         items = []
         # A small safety buffer only; the research producer is the main source.
-        for neutralization in ("NONE", "INDUSTRY", "SUBINDUSTRY", "SLOW_AND_FAST"):
+        for neutralization in ("NONE", "INDUSTRY", "SUBINDUSTRY", "SECTOR"):
             for decay in (0, 4, 12):
                 for expression in expressions:
                     items.append(

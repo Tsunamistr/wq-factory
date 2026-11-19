@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -18,17 +19,35 @@ from ..policies.direction import record_submitted
 from ..db.candidates import get_candidate_for_alpha
 from ..policies.pools import (
     POWER_POOL,
+    REGULAR,
     description_template,
     expression_fields,
     power_pool_correlation_ok,
     validate_power_pool_description,
 )
-from ..platform.client import PlatformClient
+from ..platform.client import PlatformClient, PlatformError
+from ..research.themes import matched_themes
 from ..utils.json import loads
-from ..utils.time import utc_now_iso
+from ..utils.time import utc_now, utc_now_iso
 from .queue import JOB_SUBMIT, JobQueue
 
 logger = get_logger("jobs.submit_worker")
+
+
+def _failed_check_names(body: str) -> list[str]:
+    """Names of the checks that blocked a submission (403 body)."""
+    import json
+
+    try:
+        payload = json.loads(body or "{}")
+    except ValueError:
+        return []
+    checks = (payload.get("is") or {}).get("checks") or payload.get("checks") or []
+    return [
+        str(check.get("name"))
+        for check in checks
+        if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
+    ]
 
 
 def _clean_detail(value: str) -> str:
@@ -103,6 +122,33 @@ class SubmitWorker:
                     break
         return result
 
+    def _checks_ready(self, platform_alpha_id: str, attempts: int = 6) -> bool:
+        """True when the platform check payload is available and not pending."""
+        client = self.client()
+        for attempt in range(max(1, attempts)):
+            try:
+                response = client.request_once(
+                    "GET", client._url(f"/alphas/{platform_alpha_id}/check")
+                )
+            except Exception:  # noqa: BLE001
+                response = None
+            if response is not None and response.status_code == 200 and response.text.strip():
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {}
+                checks = (payload.get("is") or {}).get("checks") or []
+                pending = [
+                    check
+                    for check in checks
+                    if str(check.get("result") or "").upper() == "PENDING"
+                ]
+                if not pending:
+                    return True
+            if attempt + 1 < attempts:
+                time.sleep(8)
+        return False
+
     def process(self, job: dict[str, Any]) -> None:
         try:
             self._process(job)
@@ -132,6 +178,26 @@ class SubmitWorker:
 
         pool = alpha.get("pool")
         if pool == POWER_POOL:
+            theme_settings = loads(alpha.get("settings_json"), {}) or {}
+            if not matched_themes(self.config, theme_settings):
+                # A pure Power Pool Alpha must match an active theme. When the
+                # current theme is GLB/D1, a USA Alpha can only go the Regular
+                # route; tagging it PP just yields PURE_POWER_POOL_THEME FAIL.
+                logger.info(
+                    "No active theme matches %s; submitting as Regular",
+                    platform_alpha_id,
+                )
+                pool = REGULAR
+        if pool == REGULAR:
+            current = self.client().get_alpha(platform_alpha_id) or {}
+            current_tags = list(current.get("tags") or [])
+            if "PowerPoolSelected" in current_tags:
+                self.client().patch_alpha_properties(
+                    platform_alpha_id,
+                    tags=[tag for tag in current_tags if tag != "PowerPoolSelected"],
+                )
+                logger.info("Removed PowerPoolSelected tag from %s", platform_alpha_id)
+        if pool == POWER_POOL:
             pp_checks: dict[str, dict[str, Any]] = {}
             for row in get_checks(self.config, alpha_id):
                 pp_checks[str(row.get("name"))] = row
@@ -140,7 +206,23 @@ class SubmitWorker:
                 float((evaluation or {}).get("sharpe") or 0.0),
             )
             if not correlation_ok:
-                raise ValueError(correlation_reason or "Power Pool correlation is too high")
+                # POWER_POOL_CORRELATION only gates the Power Pool competition
+                # pool. The Alpha can still be submitted as a Regular Alpha when
+                # its regular correlation checks pass, so do not throw away a
+                # submittable factor because of a PP-only warning.
+                if bool(
+                    self.config.get("submission.submit_regular_when_pp_blocked", True)
+                ):
+                    logger.warning(
+                        "PP correlation blocks %s (%s); submitting as Regular",
+                        platform_alpha_id,
+                        correlation_reason,
+                    )
+                    pool = REGULAR
+                else:
+                    raise ValueError(
+                        correlation_reason or "Power Pool correlation is too high"
+                    )
             raw = get_latest_simulation_result(self.config, alpha_id) or {}
             candidate = get_candidate_for_alpha(self.config, alpha_id) or {}
             settings = loads(alpha.get("settings_json"), {}) or {}
@@ -209,8 +291,55 @@ class SubmitWorker:
             logger.info("Dry-run submission %s for %s (tier %s)", submission_id, platform_alpha_id, tier)
             return
 
+        # The platform computes the submission correlations on demand. Posting
+        # /submit while they are PENDING returns 2xx but never applies, which is
+        # how "platform did not submit (status=UNSUBMITTED)" happened. Wait for
+        # the check payload first and defer the job instead of failing it.
+        if not self._checks_ready(platform_alpha_id):
+            next_poll = (utc_now() + timedelta(seconds=300)).isoformat(
+                timespec="seconds"
+            )
+            update_submission(
+                self.config,
+                submission_id,
+                "REJECTED",
+                reject_reason="deferred: platform checks still pending",
+            )
+            self.queue.mark_waiting(
+                job["id"], next_poll, detail={"reason": "checks_pending"}
+            )
+            logger.info("Submission %s deferred: checks still pending", platform_alpha_id)
+            return
+
         update_submission(self.config, submission_id, "SUBMITTING")
-        response = self.client().submit_alpha(platform_alpha_id)
+        try:
+            response = self.client().submit_alpha(platform_alpha_id)
+        except PlatformError as exc:
+            failed = _failed_check_names(getattr(exc, "body", "") or "")
+            reason = (
+                f"submission blocked: {', '.join(failed)}"
+                if failed
+                else f"submission blocked: {exc}"
+            )
+            update_submission(
+                self.config,
+                submission_id,
+                "REJECTED",
+                platform_response=getattr(exc, "body", "")[:2000],
+                reject_reason=reason[:500],
+            )
+            # Keep the Alpha alive: a check failure can be repaired and retried
+            # after the submission cooldown. Do not kill the factor.
+            set_alpha_status(
+                self.config,
+                alpha_id,
+                "EVALUATED",
+                decision="hold",
+                decision_reason=reason[:300],
+            )
+            self.queue.mark_failed(job["id"], reason, retry=False)
+            logger.warning("Submission blocked for %s: %s", platform_alpha_id, reason)
+            return
         body: Any
         try:
             body = response.json()

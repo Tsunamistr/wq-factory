@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..config import Config
@@ -12,7 +12,7 @@ from ..platform.cache import read_cache, write_cache
 from ..platform.client import PlatformClient
 from ..research.history import expression_family
 from ..logging import get_logger
-from ..utils.time import local_now, parse_iso
+from ..utils.time import local_now, parse_iso, utc_now
 from . import quota
 
 logger = get_logger("policies.submission")
@@ -142,6 +142,12 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
           AND a.id NOT IN (
               SELECT alpha_id FROM submissions WHERE status IN ('SUBMITTED','SUBMITTING')
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM submissions r
+              WHERE r.alpha_id = a.id
+                AND r.status = 'REJECTED'
+                AND r.updated_at >= ?
+          )
         ORDER BY CASE e.tier WHEN 'A' THEN 0 ELSE 1 END,
                  CASE WHEN COALESCE(e.theme_multiplier, 1.0) > 1.0 THEN 0 ELSE 1 END,
                  e.quality_score DESC
@@ -155,7 +161,15 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
     )
     submitted_datasets_today: dict[str, int] = {}
     with connection(config) as conn:
-        rows = conn.execute(query, (max(limit * 10, 50),)).fetchall()
+        cooldown_hours = float(
+            config.get("submission.retry_cooldown_hours", 24)
+        )
+        rejected_after = (
+            utc_now() - timedelta(hours=max(0.0, cooldown_hours))
+        ).isoformat(timespec="seconds")
+        rows = conn.execute(
+            query, (rejected_after, max(limit * 10, 50))
+        ).fetchall()
         if int(config.get("submission.max_per_dataset_per_day", 1)) > 0:
             start = quota.cycle_start(config)
             end = quota.next_reset(config)

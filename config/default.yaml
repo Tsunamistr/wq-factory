@@ -16,7 +16,7 @@ platform:
   # bucket: checks, correlations, PnL recordsets, dataset scans and simulation
   # POSTs. Pace this process below the limit so a busy check queue can never
   # starve simulations.
-  max_requests_per_hour: 1500
+  max_requests_per_hour: 1800
   correlation_rate_per_minute: 20
   check_rate_per_minute: 20
   cache_ttl_seconds: 604800
@@ -77,7 +77,7 @@ simulation:
   # platform slots on every retry.
   poll_max_seconds: 28800
   poll_default_seconds: 10
-  min_poll_seconds: 10
+  min_poll_seconds: 30
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
   # lookback 60 and multiple fields. Cancel only after a long grace period.
   python_stuck_seconds: 900
@@ -101,6 +101,10 @@ submission:
   max_per_dataset_per_day: 1
   correlation_threshold: 0.7
   power_pool_require_theme: true
+  # PP correlation only blocks the Power Pool pool; submit as Regular instead.
+  submit_regular_when_pp_blocked: true
+  # Do not retry an Alpha whose submission the platform just rejected.
+  retry_cooldown_hours: 24
 
 checks:
   pending_timeout_seconds: 3600
@@ -365,7 +369,9 @@ research:
   theme_neutralization_override: true
   theme_min_multiplier: 1.5
   theme_dataset_boost: 0.5
-  brief_neutralization: SLOW_AND_FAST
+  # Risk-model neutralizations (SLOW_AND_FAST etc.) hold a platform slot for
+  # 4-6 hours, so keep them out of bulk generation.
+  brief_neutralization: INDUSTRY
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 300
   candidate_low_watermark: 20
