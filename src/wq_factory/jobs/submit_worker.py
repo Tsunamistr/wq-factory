@@ -179,7 +179,7 @@ class SubmitWorker:
         pool = alpha.get("pool")
         if pool == POWER_POOL:
             theme_settings = loads(alpha.get("settings_json"), {}) or {}
-            if not matched_themes(self.config, theme_settings):
+            if not matched_themes(self.config, theme_settings, include_power_pool=True):
                 # A pure Power Pool Alpha must match an active theme. When the
                 # current theme is GLB/D1, a USA Alpha can only go the Regular
                 # route; tagging it PP just yields PURE_POWER_POOL_THEME FAIL.
@@ -229,27 +229,40 @@ class SubmitWorker:
             operator_names = self.operator_names()
             expression = alpha.get("expression") or ""
             fields = sorted(expression_fields(expression, operator_names))
-            description = description_template(
-                expression=expression,
-                evaluation=evaluation,
-                alpha_details=raw,
-                operator_names=operator_names,
-                hypothesis=candidate.get("hypothesis"),
-                field_descriptions=self.field_descriptions(fields, settings),
-                operator_definitions=self.operator_definitions(),
-                force=True,
-            )
-            problems = validate_power_pool_description(description)
-            if problems:
-                raise ValueError(f"Power Pool description is invalid: {problems}")
 
-            existing_tags = list((self.client().get_alpha(platform_alpha_id).get("tags") or []))
-            tags = sorted(set(existing_tags) | {"PowerPoolSelected"})
-            self.client().patch_alpha_properties(
-                platform_alpha_id,
-                description=description,
-                tags=tags,
+            current_alpha = self.client().get_alpha(platform_alpha_id) or {}
+            existing_tags = list(current_alpha.get("tags") or [])
+            existing_description = str(
+                ((current_alpha.get("regular") or {}).get("description") or "")
             )
+            # Editing an Alpha resets its platform checks to PENDING, so never
+            # rewrite metadata that is already valid. A human-written
+            # description is kept verbatim.
+            metadata_ok = "PowerPoolSelected" in existing_tags and not (
+                validate_power_pool_description(existing_description)
+            )
+            if not metadata_ok:
+                description = description_template(
+                    expression=expression,
+                    evaluation=evaluation,
+                    alpha_details=current_alpha,
+                    operator_names=operator_names,
+                    hypothesis=candidate.get("hypothesis"),
+                    field_descriptions=self.field_descriptions(fields, settings),
+                    operator_definitions=self.operator_definitions(),
+                    force=False,
+                )
+                problems = validate_power_pool_description(description)
+                if problems:
+                    raise ValueError(
+                        f"Power Pool description is invalid: {problems}"
+                    )
+                tags = sorted(set(existing_tags) | {"PowerPoolSelected"})
+                self.client().patch_alpha_properties(
+                    platform_alpha_id,
+                    description=description,
+                    tags=tags,
+                )
 
             # Verify the platform actually stored both the description and the
             # tag. Never submit a Power Pool alpha without them.
@@ -299,10 +312,11 @@ class SubmitWorker:
             next_poll = (utc_now() + timedelta(seconds=300)).isoformat(
                 timespec="seconds"
             )
+            # A deferral is not a rejection: do not trigger the 24h cooldown.
             update_submission(
                 self.config,
                 submission_id,
-                "REJECTED",
+                "PENDING",
                 reject_reason="deferred: platform checks still pending",
             )
             self.queue.mark_waiting(
