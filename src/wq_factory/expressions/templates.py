@@ -19,16 +19,49 @@ _TEMPLATES = {
         "ts_zscore((assets - debt) / assets, {window}) + 0.3 * ts_zscore(cashflow_op / assets, {window})",
         "ts_zscore(cashflow_op / assets, {window})",
         "ts_rank((assets - debt_lt) / assets, {window})",
+        "ts_zscore(operating_income / assets, {window})",
+        "ts_zscore(revenue / assets, {window})",
+        "ts_zscore((assets - liabilities) / assets, {window})",
+        "group_rank(ts_zscore(cashflow_op / assets, {window}), sector)",
     ],
     "quality": [
         "ts_zscore(cashflow_op / assets, {window})",
         "ts_zscore((assets - debt_lt) / assets, {window})",
         "ts_zscore(operating_income / assets, {window})",
+        "ts_zscore(revenue / assets, {window})",
+        "group_rank(ts_zscore(operating_income / assets, {window}), sector)",
     ],
     "value": [
         "ts_zscore(assets / debt, {window})",
         "ts_zscore((assets - debt) / assets, {window})",
         "ts_zscore(cashflow_op / assets, {window})",
+        "ts_zscore(revenue / assets, {window})",
+    ],
+    # Analyst fields below are taken from the USA/TOP3000 catalog: revision
+    # breadth (analyst_revision_horizons), estimate momentum and dispersion
+    # (analyst15) and consensus EPS (analyst69).
+    "analyst": [
+        "ts_zscore(analyst_count_increasing_next_quarter_revenue_30d_long - analyst_count_decreasing_next_quarter_revenue_30d_long, {window})",
+        "rank(analyst_count_increasing_next_quarter_revenue_30d_long - analyst_count_decreasing_next_quarter_revenue_30d_long)",
+        "ts_zscore(anl15_bps_gr_cal_fy2_1m_chg, {window})",
+        "ts_zscore(anl15_bps_gr_cal_fy2_3m_chg, {window})",
+        "group_rank(ts_zscore(anl15_bps_gr_cal_fy2_1m_chg, {window}), sector)",
+        "ts_zscore(anl15_bps_gr_cal_fy2_st_dev / anl15_bps_gr_cal_fy2_pe, {window})",
+        "ts_zscore(anl69_aeps_best_eeps_nxt_yr / anl69_aeps_best_eeps_cur_yr, {window})",
+        "rank(anl69_aeps_best_eeps_nxt_yr / anl69_aeps_best_eeps_cur_yr)",
+        "ts_zscore(anl15_bps_gr_cal_fy2_ests, {window})",
+    ],
+    "pv": [
+        "ts_zscore(close / ts_delay(close, 22) - 1, {window})",
+        "ts_rank(close / ts_delay(close, 60) - 1, {window})",
+        "ts_zscore(ts_mean(volume, 5) / ts_mean(volume, 60), {window})",
+        "ts_zscore(close / ts_mean(close, 20), {window})",
+        "ts_zscore((high - low) / close, {window})",
+    ],
+    "momentum": [
+        "ts_zscore(close / ts_delay(close, 22) - 1, {window})",
+        "ts_rank(close / ts_delay(close, 60) - 1, {window})",
+        "group_rank(ts_zscore(close / ts_delay(close, 120) - 1, {window}), sector)",
     ],
 }
 
@@ -41,6 +74,15 @@ _EXPLORATION_TEMPLATES = {
     "quality": [
         "ts_zscore(operating_income / assets, {window})",
         "ts_zscore(cashflow_op / assets, {window})",
+    ],
+    "analyst": [
+        "ts_zscore(analyst_count_increasing_next_quarter_revenue_30d_long - analyst_count_decreasing_next_quarter_revenue_30d_long, {window})",
+        "ts_zscore(anl15_bps_gr_cal_fy2_1m_chg, {window})",
+        "ts_zscore(anl69_aeps_best_eeps_nxt_yr / anl69_aeps_best_eeps_cur_yr, {window})",
+    ],
+    "pv": [
+        "ts_zscore(close / ts_delay(close, 22) - 1, {window})",
+        "ts_zscore(ts_mean(volume, 5) / ts_mean(volume, 60), {window})",
     ],
 }
 

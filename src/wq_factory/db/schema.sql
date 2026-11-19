@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS expression_candidates (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_candidates_hash ON expression_candidates(expression_hash);
 CREATE INDEX IF NOT EXISTS idx_candidates_status ON expression_candidates(status, priority, created_at);
 CREATE INDEX IF NOT EXISTS idx_candidates_alpha ON expression_candidates(alpha_id);
+-- Champion/sign-flip/repair producers filter by source prefix; without this the
+-- correlated "already mutated?" check scans every candidate for every alpha.
+CREATE INDEX IF NOT EXISTS idx_candidates_source ON expression_candidates(source);
 
 CREATE TABLE IF NOT EXISTS jobs (
   id                TEXT PRIMARY KEY,

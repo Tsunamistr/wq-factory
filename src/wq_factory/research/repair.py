@@ -431,9 +431,122 @@ def run_signflip(config: Config, limit: int = 6) -> int:
     return added
 
 
+
+
+def find_champions(config: Config, limit: int = 8) -> list[dict[str, Any]]:
+    """Alphas that already passed the gate and are worth mutating.
+
+    A tier A/B alpha proves that the signal survives every platform check;
+    its neutralization, decay and truncation are the cheapest dimensions to
+    explore without losing that property.
+    """
+    max_children = int(config.get("research.champion_max_children", 6))
+    with connection(config) as conn:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.expression, a.settings_json, a.platform_alpha_id,
+                   e.tier, e.sharpe, e.fitness, e.turnover
+            FROM evaluations e
+            JOIN alphas a ON a.id = e.alpha_id
+            WHERE e.tier IN ('A', 'B')
+              AND e.id = (
+                  SELECT e2.id FROM evaluations e2
+                  WHERE e2.alpha_id = a.id ORDER BY e2.rowid DESC LIMIT 1
+              )
+              AND a.status NOT IN ('SUBMITTED')
+              AND (
+                  SELECT COUNT(*) FROM expression_candidates c
+                  WHERE c.source = 'champion:' || a.id
+              ) < ?
+            ORDER BY e.sharpe DESC, e.fitness DESC
+            LIMIT ?
+            """,
+            (max_children, max(limit * 4, limit)),
+        ).fetchall()
+    return [row_to_dict(row) for row in rows][:limit]
+
+
+def _champion_items(
+    config: Config, alpha: dict[str, Any], max_variants: int = 6
+) -> list[dict[str, Any]]:
+    expression = str(alpha.get("expression") or "").strip()
+    if not expression:
+        return []
+    base = merge_settings(config, loads(alpha.get("settings_json"), {}) or {})
+    tier = str(alpha.get("tier") or "")
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, tuple[tuple[str, Any], ...]]] = set()
+
+    def add(note: str, **changes: Any) -> None:
+        if len(items) >= max_variants:
+            return
+        settings = dict(base)
+        settings.update(changes)
+        signature = (expression, tuple(sorted(settings.items())))
+        if signature in seen:
+            return
+        seen.add(signature)
+        items.append(
+            {
+                "expression": expression,
+                "settings": settings,
+                "hypothesis": (
+                    f"champion {alpha.get('id')} (tier {tier}): {note}; "
+                    f"parent sharpe={alpha.get('sharpe')} fitness={alpha.get('fitness')}"
+                ),
+            }
+        )
+
+    for neutralization in ("MARKET", "INDUSTRY", "SUBINDUSTRY", "SECTOR", "SLOW_AND_FAST"):
+        if neutralization == str(base.get("neutralization") or "").upper():
+            continue
+        add(f"neutralization -> {neutralization}", neutralization=neutralization)
+    for decay in (4, 12, 20):
+        if decay == base.get("decay"):
+            continue
+        add(f"decay -> {decay}", decay=decay)
+    for truncation in (0.01, 0.05):
+        if truncation == base.get("truncation"):
+            continue
+        add(f"truncation -> {truncation}", truncation=truncation)
+    return items
+
+
+def run_champion_mutation(config: Config, limit: int = 8) -> int:
+    if not bool(config.get("research.champion_enabled", True)):
+        return 0
+    max_variants = int(config.get("research.champion_variants_per_alpha", 6))
+    added = 0
+    for alpha in find_champions(config, limit=limit):
+        items = _champion_items(config, alpha, max_variants=max_variants)
+        if not items:
+            continue
+        settings = loads(alpha.get("settings_json"), {}) or {}
+        added += add_candidates(
+            config,
+            items,
+            source=f"champion:{alpha['id']}",
+            region=settings.get("region"),
+            delay=settings.get("delay"),
+            universe=settings.get("universe"),
+            priority=int(config.get("research.champion_priority", 25)),
+        )
+        logger.info(
+            "Champion %s: %s variants (tier=%s sharpe=%s)",
+            alpha.get("id"),
+            len(items),
+            alpha.get("tier"),
+            alpha.get("sharpe"),
+        )
+    return added
+
+
 def run_repair(config: Config, limit: int = 5) -> int:
     added = run_signflip(
         config, limit=int(config.get("research.signflip_limit", 6))
+    )
+    added += run_champion_mutation(
+        config, limit=int(config.get("research.champion_limit", 8))
     )
     if not bool(config.get("research.repair_enabled", True)):
         return added

@@ -385,6 +385,13 @@ research:
   # permutations, so keep a small buffer seeded at a higher priority.
   template_low_watermark: 40
   template_priority: 30
+  # A tier A/B alpha already survives every platform check; mutate its
+  # neutralization/decay/truncation instead of generating a new idea.
+  champion_enabled: true
+  champion_limit: 16
+  champion_variants_per_alpha: 6
+  champion_max_children: 6
+  champion_priority: 25
   repair_enabled: true
   repair_interval_seconds: 1800
   repair_min_sharpe: 1.0

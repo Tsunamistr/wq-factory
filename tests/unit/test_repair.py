@@ -80,3 +80,54 @@ def test_run_signflip_negates_expression_and_keeps_region(config):
     assert candidates[0]["region"] == "GLB"
     # A second pass must not keep spawning children for the same alpha.
     assert run_signflip(config, limit=5) == 0
+
+
+def _passing_alpha(config, expression, tier="B"):
+    alpha = create_alpha(config, expression, SETTINGS, status="EVALUATED")
+    save_evaluation(
+        config,
+        {
+            "id": f"EV-{alpha['id']}",
+            "alpha_id": alpha["id"],
+            "hard_gate": "PASS",
+            "tier": tier,
+            "sharpe": 1.7,
+            "fitness": 0.9,
+            "returns": 0.1,
+            "turnover": 0.2,
+            "reason": "platform checks pass",
+        },
+    )
+    return alpha
+
+
+def test_champion_mutation_varies_settings_only(config):
+    from wq_factory.research.repair import run_champion_mutation
+
+    alpha = _passing_alpha(config, "group_rank(ts_delta(close, 5), sector)")
+    added = run_champion_mutation(config, limit=2)
+    assert added > 0
+    champions = [
+        item
+        for item in list_candidates(config)
+        if item["source"] == f"champion:{alpha['id']}"
+    ]
+    assert champions
+    assert all(item["expression"] == alpha["expression"] for item in champions)
+    settings = {item["settings_json"] for item in champions}
+    assert len(settings) == len(champions)
+    # Children cap prevents the same champion from being re-mutated forever.
+    assert run_champion_mutation(config, limit=2) == 0
+
+
+def test_champion_mutation_skips_rejected_alphas(config):
+    from wq_factory.research.repair import run_champion_mutation
+
+    _alpha(
+        config,
+        "rank(ts_delta(close, 5))",
+        sharpe=0.4,
+        fitness=0.2,
+        reason="IS prefilter: LOW_SHARPE",
+    )
+    assert run_champion_mutation(config, limit=2) == 0
