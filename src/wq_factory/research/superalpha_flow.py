@@ -548,6 +548,38 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     body = response.text[:1000]
     if not (200 <= response.status_code < 300):
         return {"status": "rejected", "http": response.status_code, "body": body}
+    # /submit is asynchronous: 201 + Retry-After + Location, and the verdict
+    # (200 or a 403 with the failing checks) only arrives on that Location.
+    location = response.headers.get("Location")
+    deadline = time.time() + 180
+    while location and time.time() < deadline:
+        try:
+            retry_after = float(response.headers.get("Retry-After") or 2)
+        except (TypeError, ValueError):
+            retry_after = 2.0
+        time.sleep(min(max(retry_after, 1.0), 10.0))
+        response = client.request_once("GET", location, timeout=60)
+        if response.status_code >= 400:
+            break
+        if not response.headers.get("Retry-After"):
+            break
+    if response.status_code >= 400:
+        failures: list[str] = []
+        try:
+            payload = response.json()
+            checks = (payload.get("is") or {}).get("checks") or []
+            failures = [
+                f"{check.get('name')}={check.get('result')} {check.get('value')}"
+                for check in checks
+                if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
+            ]
+        except ValueError:
+            pass
+        reason = "submission blocked: " + ", ".join(failures) if failures else (
+            f"submission blocked: HTTP {response.status_code}"
+        )
+        _set_variant_status(config, alpha_id, "REJECTED", reason=reason[:400])
+        return {"status": "rejected", "http": response.status_code, "reason": reason}
     deadline = time.time() + 60
     final = details
     while time.time() < deadline:

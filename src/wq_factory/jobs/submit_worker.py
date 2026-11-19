@@ -122,6 +122,33 @@ class SubmitWorker:
                     break
         return result
 
+    def _await_submit_result(self, response, timeout: float = 180.0):
+        """Follow the async /submit Location until the platform answers.
+
+        BRAIN answers POST /alphas/{id}/submit with 201 + Retry-After and a
+        Location pointing back at the submit endpoint. Polling the alpha status
+        straight away always sees UNSUBMITTED; the real verdict (200, or a 403
+        with the failing checks) only arrives on that Location.
+        """
+        location = response.headers.get("Location")
+        deadline = time.time() + timeout
+        client = self.client()
+        while location and time.time() < deadline:
+            try:
+                retry_after = float(response.headers.get("Retry-After") or 2)
+            except (TypeError, ValueError):
+                retry_after = 2.0
+            time.sleep(min(max(retry_after, 1.0), 15.0))
+            try:
+                response = client.request_once("GET", location, timeout=60)
+            except Exception:  # noqa: BLE001
+                continue
+            if response.status_code >= 400:
+                return response
+            if not response.headers.get("Retry-After"):
+                return response
+        return response
+
     def _checks_ready(self, platform_alpha_id: str, attempts: int = 6) -> bool:
         """True when the platform check payload is available and not pending."""
         client = self.client()
@@ -362,6 +389,36 @@ class SubmitWorker:
 
         if 200 <= response.status_code < 300:
             # A 2xx from /submit does not always mean the alpha entered OS.
+            # The platform applies the submission asynchronously and reports the
+            # verdict on the Location header, so follow it before checking the
+            # alpha status.
+            response = self._await_submit_result(response)
+            if response.status_code >= 400:
+                failed = _failed_check_names(response.text or "")
+                reason = (
+                    f"submission blocked: {', '.join(failed)}"
+                    if failed
+                    else f"submission blocked: HTTP {response.status_code}"
+                )
+                update_submission(
+                    self.config,
+                    submission_id,
+                    "REJECTED",
+                    platform_response=(response.text or "")[:2000],
+                    reject_reason=reason[:500],
+                )
+                set_alpha_status(
+                    self.config,
+                    alpha_id,
+                    "EVALUATED",
+                    decision="hold",
+                    decision_reason=reason[:300],
+                )
+                self.queue.mark_failed(job["id"], reason, retry=False)
+                logger.warning(
+                    "Submission blocked for %s: %s", platform_alpha_id, reason
+                )
+                return
             # The platform applies the submission asynchronously, so poll for
             # a short window before recording a rejection.
             deadline = time.time() + 90
