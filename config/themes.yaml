@@ -135,6 +135,38 @@ themes:
       - analyst10
     source: forum 44522409681815 (2026-10-26)
 
+  - id: GLB-CLUSTER-NOV26
+    name: GLB/D1 Cluster Alphas Theme
+    kind: cluster
+    region: GLB
+    delay: 1
+    multiplier: 2.0
+    starts: 2026-11-09
+    ends: 2026-12-06
+    excluded_datasets:
+      - techindi_model
+    requirements: >
+      GLB, Delay 1, Cluster Alpha classification. 2X base; 3X for child Alphas of
+      Region Agnostic Alphas; 3X for Single Dataset Alphas that also use at least
+      one datafield not yet used in your Alphas. techindi_model is not eligible.
+    recommended_datasets:
+      - stock_cluster_dl
+      - model140
+      - pv149
+      - retail_sentiment_cn
+      - finnews_nlp_scores
+      - model307
+      - event_relation
+      - other546
+      - other327
+      - news36
+      - other635
+      - fundamental25
+      - model170
+      - pv29
+      - pv72
+    source: platform announcement 2026-11-09 (Cluster Alpha research)
+
   # Dynamic pyramid themes are not fixed campaigns. The platform publishes a
   # per-dataset `pyramidMultiplier`; the research matrix and field scan already
   # use it. Examples observed on 2026-11-08:

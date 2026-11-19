@@ -272,6 +272,8 @@ research:
     GBR: 0
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
   glb_power_pool_only: true
+  # Datasets the active theme explicitly rules out.
+  excluded_datasets: [techindi_model]
   category_rotation: [analyst, fundamental, model, pv]
   region_universes:
     EUR: TOP2500

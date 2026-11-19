@@ -567,6 +567,24 @@ class ResearchWorker:
                 ]
                 if family_rows:
                     rows = family_rows
+        excluded_datasets = {
+            str(item).lower()
+            for item in (self.config.get("research.excluded_datasets") or [])
+        }
+        if excluded_datasets:
+            kept_rows = [
+                row
+                for row in rows
+                if str(row.get("dataset_id") or "").lower() not in excluded_datasets
+            ]
+            if len(kept_rows) != len(rows):
+                logger.info(
+                    "Excluded %s datasets from research: %s",
+                    len(rows) - len(kept_rows),
+                    ", ".join(sorted(excluded_datasets)),
+                )
+            rows = kept_rows
+
         theme_cache: dict[tuple[str, int], set[str]] = {}
         scored_rows = []
         skipped_rows = []
