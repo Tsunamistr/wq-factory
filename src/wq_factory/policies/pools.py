@@ -305,15 +305,27 @@ def description_template(
     return text
 
 
+POWER_POOL_DESCRIPTION_SECTIONS = (
+    "Idea:",
+    "Rationale for data used:",
+    "Rationale for operators used:",
+)
+
+
 def validate_power_pool_description(text: str) -> list[str]:
-    """Return the reasons a description would fail the Power Pool template."""
+    """Return the reasons a description would fail the Power Pool template.
+
+    The platform expects three labelled sections, in this wording:
+    ``Idea:``, ``Rationale for data used:`` and
+    ``Rationale for operators used:``. A plain "Rationale" section is not
+    enough and produces POWER_POOL_DESCRIPTION_FORMAT warnings.
+    """
     problems: list[str] = []
     value = (text or "").strip()
     if len(value) < 100:
         problems.append(f"description is {len(value)} chars, needs >= 100")
     lowered = value.lower()
-    if "idea" not in lowered:
-        problems.append("description is missing 'Idea'")
-    if "rationale" not in lowered:
-        problems.append("description is missing 'Rationale'")
+    for label in POWER_POOL_DESCRIPTION_SECTIONS:
+        if label.lower() not in lowered:
+            problems.append(f"description is missing '{label}'")
     return problems

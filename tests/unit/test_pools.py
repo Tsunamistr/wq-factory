@@ -106,5 +106,23 @@ def test_description_template_min_length():
         operator_names={"rank", "ts_zscore"},
     )
     assert len(text) >= 100
-    assert "Idea" in text
-    assert "Rationale" in text
+    assert "Idea:" in text
+    assert "Rationale for data used:" in text
+    assert "Rationale for operators used:" in text
+
+
+def test_power_pool_description_requires_three_labelled_sections():
+    from wq_factory.policies.pools import validate_power_pool_description
+
+    body = "x" * 120
+    ok = (
+        f"Idea: {body}\n"
+        f"Rationale for data used: {body}\n"
+        f"Rationale for operators used: {body}"
+    )
+    assert validate_power_pool_description(ok) == []
+
+    plain = f"Idea: {body}\nRationale: {body}"
+    problems = validate_power_pool_description(plain)
+    assert any("Rationale for data used" in item for item in problems)
+    assert any("Rationale for operators used" in item for item in problems)
