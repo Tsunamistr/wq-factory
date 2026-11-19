@@ -415,18 +415,25 @@
     </div>`;
   }
 
+  const ALPHA_LIST_LIMIT = 5;
+
   function renderAlpha(a) {
     if (!a) return;
     const counts = a.counts || {};
     const eligible = a.eligible_list && a.eligible_list.length
       ? a.eligible_list
       : (a.compliant || []).filter((item) => item.eligible);
-    const pool = (a.check_pool || []).slice(0, 5);
+    const eligibleTotal = num(counts.eligible) || eligible.length;
+    // Keep the card list a short digest; the full set stays in the API.
+    const eligibleShown = eligible.slice(0, ALPHA_LIST_LIMIT);
+    const pool = (a.check_pool || []).slice(0, ALPHA_LIST_LIMIT);
     const poolTotal = num(counts.check_pool) || (a.check_pool || []).length;
 
     const blocks = [];
-    if (eligible.length) {
-      blocks.push(`<div class="subhead">SUBMITTABLE</div><div class="alpha-list">${eligible.map((item) => alphaCard(item, "ready")).join("")}</div>`);
+    if (eligibleShown.length) {
+      blocks.push(`<div class="subhead">SUBMITTABLE</div>
+        <div class="alpha-list">${eligibleShown.map((item) => alphaCard(item, "ready")).join("")}</div>
+        ${eligibleTotal > eligibleShown.length ? `<div class="panel-note">展示前 ${eligibleShown.length} 条,共 ${fmt(eligibleTotal)} 条可提交</div>` : ""}`);
     }
     if (pool.length) {
       blocks.push(`<div class="subhead">WAITING CHECK / NO HARD FAIL</div>
@@ -437,7 +444,7 @@
     setHTML(
       "#alpha-body",
       `<div class="stat-rail two">
-         <div class="stat-cell"><b class="good">${fmt(eligible.length || counts.eligible)}</b><span>SUBMITTABLE</span></div>
+         <div class="stat-cell"><b class="good">${fmt(eligibleTotal)}</b><span>SUBMITTABLE</span></div>
          <div class="stat-cell"><b class="cyan">${fmt(poolTotal)}</b><span>CHECK POOL</span></div>
        </div>
        ${blocks.length ? blocks.join("") : `<div class="empty-state">
@@ -448,7 +455,7 @@
     );
 
     const meta = $("#alpha-meta");
-    if (meta) meta.textContent = `${fmt(eligible.length || counts.eligible)} SUBMITTABLE · ${fmt(poolTotal)} CHECK`;
+    if (meta) meta.textContent = `${fmt(eligibleTotal)} SUBMITTABLE · ${fmt(poolTotal)} CHECK`;
   }
 
   // -------------------------------------------------------------- superalpha
