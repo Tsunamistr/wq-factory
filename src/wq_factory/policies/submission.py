@@ -59,9 +59,30 @@ def daily_counts(config: Config, now: datetime | None = None) -> dict[str, int]:
     return counts
 
 
+def attempt_counts(config: Config, now: datetime | None = None) -> int:
+    """Submission attempts today, including rejected ones."""
+    now = now or local_now().astimezone()
+    start = quota.cycle_start(config, now)
+    end = quota.next_reset(config, now)
+    total = 0
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT created_at FROM submissions WHERE status IN "
+            "('SUBMITTED','SUBMITTING','REJECTED','DRY_RUN')"
+        ).fetchall()
+    for row in rows:
+        created = parse_iso(row["created_at"])
+        if created is not None and start <= created < end:
+            total += 1
+    return total
+
+
 def can_submit(config: Config, tier: str) -> tuple[bool, str]:
     if not bool(config.get("submission.auto_submit", True)):
         return False, "auto_submit is disabled"
+    max_attempts = int(config.get("submission.max_attempts_per_day", 12))
+    if max_attempts > 0 and attempt_counts(config) >= max_attempts:
+        return False, f"daily submission attempt limit reached ({max_attempts})"
     counts = daily_counts(config)
     daily_max = int(config.get("submission.daily_max", 4))
     if counts["total"] >= daily_max:

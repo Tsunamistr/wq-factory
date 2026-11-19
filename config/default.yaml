@@ -105,6 +105,8 @@ submission:
   submit_regular_when_pp_blocked: true
   # Do not retry an Alpha whose submission the platform just rejected.
   retry_cooldown_hours: 24
+  # Hard cap on attempts per cycle, rejected ones included.
+  max_attempts_per_day: 12
 
 checks:
   pending_timeout_seconds: 3600
