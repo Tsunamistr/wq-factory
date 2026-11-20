@@ -14,6 +14,11 @@ from ..db.alphas import get_alpha, get_latest_simulation_result, set_alpha_statu
 from ..db.checks import get_checks, get_latest_evaluation
 from ..db.connection import connection
 from ..db.submissions import create_submission, has_submitted, update_submission
+from ..evaluation.precheck import (
+    POWER_POOL_EXEMPT_CHECKS,
+    blocking_checks,
+    blocking_reason,
+)
 from ..logging import get_logger
 from ..policies.direction import record_submitted
 from ..db.candidates import get_candidate_for_alpha
@@ -149,8 +154,10 @@ class SubmitWorker:
                 return response
         return response
 
-    def _checks_ready(self, platform_alpha_id: str, attempts: int = 6) -> bool:
-        """True when the platform check payload is available and not pending."""
+    def _fetch_checks(
+        self, platform_alpha_id: str, attempts: int = 6
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Return (ready, checks) for the platform check payload."""
         client = self.client()
         for attempt in range(max(1, attempts)):
             try:
@@ -171,10 +178,10 @@ class SubmitWorker:
                     if str(check.get("result") or "").upper() == "PENDING"
                 ]
                 if not pending:
-                    return True
+                    return True, checks
             if attempt + 1 < attempts:
                 time.sleep(8)
-        return False
+        return False, []
 
     def process(self, job: dict[str, Any]) -> None:
         try:
@@ -335,7 +342,8 @@ class SubmitWorker:
         # /submit while they are PENDING returns 2xx but never applies, which is
         # how "platform did not submit (status=UNSUBMITTED)" happened. Wait for
         # the check payload first and defer the job instead of failing it.
-        if not self._checks_ready(platform_alpha_id):
+        checks_ready, platform_checks = self._fetch_checks(platform_alpha_id)
+        if not checks_ready:
             next_poll = (utc_now() + timedelta(seconds=300)).isoformat(
                 timespec="seconds"
             )
@@ -350,6 +358,29 @@ class SubmitWorker:
                 job["id"], next_poll, detail={"reason": "checks_pending"}
             )
             logger.info("Submission %s deferred: checks still pending", platform_alpha_id)
+            return
+
+        exempt = POWER_POOL_EXEMPT_CHECKS if pool == POWER_POOL else set()
+        blocked = blocking_checks(platform_checks, exempt=exempt)
+        if blocked:
+            reason = blocking_reason(blocked)
+            update_submission(
+                self.config,
+                submission_id,
+                "REJECTED",
+                reject_reason=reason[:500],
+            )
+            set_alpha_status(
+                self.config,
+                alpha_id,
+                "EVALUATED",
+                decision="hold",
+                decision_reason=reason[:300],
+            )
+            self.queue.mark_failed(job["id"], reason, retry=False)
+            logger.warning(
+                "Submission pre-screen skipped %s: %s", platform_alpha_id, reason
+            )
             return
 
         update_submission(self.config, submission_id, "SUBMITTING")

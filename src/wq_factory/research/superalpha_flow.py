@@ -10,6 +10,7 @@ from typing import Any
 from ..config import Config
 from ..db.connection import connection, transaction
 from ..evaluation.correlation import summarize
+from ..evaluation.precheck import blocking_checks, blocking_reason
 from ..jobs.queue import JOB_SUPER_SIMULATE, JOB_SUPER_SUBMIT, JobQueue
 from ..logging import get_logger
 from ..platform.client import PlatformClient
@@ -523,45 +524,52 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
                 "PROD_CORRELATION",
             }:
                 return {"status": "skipped", "reason": f"check {name} is pending"}
-    # The platform computes self/prod correlation lazily and only rejects after
-    # a submit call, which would burn the one daily SuperAlpha slot. Gate on the
-    # same thresholds the evaluation stage uses.
-    max_self = float(config.get("superalpha.max_self_correlation", 0.75))
-    max_prod = float(config.get("superalpha.max_prod_correlation", 0.7))
-    for kind, limit in (("self", max_self), ("prod", max_prod)):
+    # Use the platform check payload to screen; do not "hard trial" /submit
+    # while the metric checks are still pending, because repeated 403s only add
+    # to the API rate limit.
+    try:
+        check_response = client.request_once(
+            "GET", client._url(f"/alphas/{alpha_id}/check"), timeout=30
+        )
+    except Exception:  # noqa: BLE001
+        check_response = None
+    checks: list[dict[str, Any]] = []
+    if (
+        check_response is not None
+        and check_response.status_code == 200
+        and check_response.text.strip()
+    ):
         try:
-            correlation = client.get_correlation(
-                alpha_id, kind, poll_seconds=3.0, max_wait=60.0
-            )
-        except Exception as exc:  # noqa: BLE001
-            # The correlation endpoints are frequently throttled. A failed
-            # submission does not consume the daily SuperAlpha slot, so let the
-            # platform's own submission check be the judge instead of skipping.
-            logger.warning(
-                "SuperAlpha %s %s correlation unavailable (%s); submitting anyway",
-                alpha_id,
-                kind,
-                exc,
-            )
+            checks = (check_response.json().get("is") or {}).get("checks") or []
+        except ValueError:
+            checks = []
+    if not checks:
+        return {"status": "pending", "reason": "platform check payload not ready"}
+
+    blocked = blocking_checks(checks)
+    if blocked:
+        reason = blocking_reason(blocked)
+        _set_variant_status(config, alpha_id, "REJECTED", reason=reason[:400])
+        logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
+        return {"status": "rejected", "reason": reason}
+
+    for check in checks:
+        name = str(check.get("name") or "")
+        result = str(check.get("result") or "").upper()
+        if name == "SUPER_SUBMISSION":
+            if result == "FAIL":
+                return {
+                    "status": "skipped",
+                    "reason": "platform SuperAlpha daily quota not available",
+                }
             continue
-        value = correlation.get("max")
-        if value is None:
-            logger.info(
-                "SuperAlpha %s %s correlation still pending; submitting anyway",
-                alpha_id,
-                kind,
-            )
+        if result in {"SELF_CORRELATION", "PROD_CORRELATION"}:
             continue
-        value = float(value)
-        if value >= limit:
-            reason = f"{kind} correlation {value:.4f} >= {limit:.2f}"
-            _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
-            logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
-            return {"status": "rejected", "reason": reason}
-    response = client.request_once("POST", client._url(f"/alphas/{alpha_id}/submit"), timeout=60)
-    body = response.text[:1000]
-    if not (200 <= response.status_code < 300):
-        return {"status": "rejected", "http": response.status_code, "body": body}
+        if result == "PENDING":
+            return {"status": "pending", "reason": f"check {name} is pending"}
+        if result in {"FAIL", "ERROR"}:
+            return {"status": "skipped", "reason": f"check {name} is {result}"}
+
     # /submit is asynchronous: 201 + Retry-After + Location, and the verdict
     # (200 or a 403 with the failing checks) only arrives on that Location.
     location = response.headers.get("Location")
@@ -736,6 +744,43 @@ def submit_best_unsubmitted(config: Config, *, limit: int = 3) -> dict[str, Any]
             "ACTIVE",
             "OS",
         }:
+            continue
+        # Screen on the check payload first. A hard trial while SELF/PROD are
+        # still PENDING only adds 403s and rate-limit pressure.
+        try:
+            response = client.request_once(
+                "GET", client._url(f"/alphas/{alpha_id}/check"), timeout=30
+            )
+        except Exception:  # noqa: BLE001
+            response = None
+        checks: list[dict[str, Any]] = []
+        if (
+            response is not None
+            and response.status_code == 200
+            and response.text.strip()
+        ):
+            try:
+                checks = (response.json().get("is") or {}).get("checks") or []
+            except ValueError:
+                checks = []
+        if not checks:
+            continue
+        blocked = blocking_checks(checks)
+        if blocked:
+            reason = blocking_reason(blocked)
+            with transaction(config) as conn:
+                conn.execute(
+                    "UPDATE superalphas SET status = 'REJECTED', checks_json = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (dumps({"reason": reason}), utc_now_iso(), alpha_id),
+                )
+            logger.info("SuperAlpha fallback rejected %s: %s", alpha_id, reason)
+            continue
+        if any(
+            str(check.get("result") or "").upper() == "PENDING"
+            and str(check.get("name")) in {"SELF_CORRELATION", "PROD_CORRELATION"}
+            for check in checks
+        ):
             continue
         result = _post_submit_and_follow(client, alpha_id)
         if result.get("submitted"):
