@@ -509,3 +509,9 @@ director:
   enabled: true
   interval_seconds: 3600
   timeout_seconds: 120
+
+health:
+  # Let the doctor's whitelisted actions run. Off by default: the doctor advises,
+  # the deterministic kernel fixes.
+  doctor_actions_enabled: false
+  max_actions_per_run: 3

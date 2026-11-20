@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import subprocess
 from typing import Any, Callable
 
 from ..config import Config
@@ -155,6 +158,37 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         {},
         [],
     ),
+    "query_db": _tool(
+        "query_db",
+        "Run one read-only SELECT against the factory SQLite database.",
+        {
+            "sql": {"type": "string"},
+            "limit": {"type": "integer", "default": 20},
+        },
+        ["sql"],
+    ),
+    "tail_log": _tool(
+        "tail_log",
+        "Tail a systemd unit log (wq-factory, wq-dashboard, wq-health).",
+        {
+            "unit": {"type": "string", "default": "wq-factory"},
+            "lines": {"type": "integer", "default": 80},
+            "filter": {"type": "string"},
+        },
+    ),
+    "get_job": _tool(
+        "get_job",
+        "Inspect one job by id, or list the most recent problematic jobs.",
+        {
+            "job_id": {"type": "string"},
+            "limit": {"type": "integer", "default": 10},
+        },
+    ),
+    "get_health_history": _tool(
+        "get_health_history",
+        "Recent health-check entries and doctor diagnoses.",
+        {"limit": {"type": "integer", "default": 10}},
+    ),
 }
 
 ALLOWED_TOOLS: dict[str, list[str]] = {
@@ -177,7 +211,13 @@ ALLOWED_TOOLS: dict[str, list[str]] = {
     "wq-evaluator": [],
     "wq-auditor": ["get_feedback", "get_factor_history"],
     "wq-curator": [],
-    "wq-doctor": ["get_quota_status"],
+    "wq-doctor": [
+        "get_quota_status",
+        "query_db",
+        "tail_log",
+        "get_job",
+        "get_health_history",
+    ],
 }
 
 
@@ -338,9 +378,107 @@ def execute_tool(config: Config, name: str, arguments: dict[str, Any]) -> Any:
             "added": sum(int(item.get("added") or 0) for item in results),
             "items": [item for result in results for item in result.get("items", [])][:50],
         }
+    if name == "query_db":
+        return _query_db(config, str(arguments.get("sql") or ""), int(arguments.get("limit", 20)))
+    if name == "tail_log":
+        return _tail_log(
+            str(arguments.get("unit", "wq-factory")),
+            int(arguments.get("lines", 80)),
+            arguments.get("filter"),
+        )
+    if name == "get_job":
+        return _get_job(config, str(arguments.get("job_id") or ""), int(arguments.get("limit", 10)))
+    if name == "get_health_history":
+        return _get_health_history(config, int(arguments.get("limit", 10)))
     raise ValueError(f"Unknown tool: {name}")
 
 
 def tools_for_agent(agent_name: str) -> list[dict[str, Any]]:
     names = ALLOWED_TOOLS.get(agent_name, [])
     return [TOOL_SPECS[name] for name in names if name in TOOL_SPECS]
+
+
+_DB_BANNED = (
+    "attach", "detach", "pragma", "insert", "update", "delete", "drop",
+    "alter", "create", "vacuum", "replace", "reindex",
+)
+
+
+def _query_db(config: Config, sql: str, limit: int = 20) -> dict[str, Any]:
+    """Run one read-only SELECT; rejects multiple statements and writes."""
+    text = (sql or "").strip().rstrip(";")
+    if not text:
+        raise ValueError("sql is required")
+    lowered = text.lower()
+    if not lowered.startswith("select") and not lowered.startswith("with"):
+        raise ValueError("only SELECT statements are allowed")
+    if ";" in text:
+        raise ValueError("only one statement is allowed")
+    for banned in _DB_BANNED:
+        if banned in lowered:
+            raise ValueError(f"keyword not allowed: {banned}")
+    uri = f"file:{config.db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(text).fetchmany(min(max(limit, 1), 50))
+        return {"rows": [dict(row) for row in rows], "count": len(rows)}
+    finally:
+        conn.close()
+
+
+def _tail_log(unit: str, lines: int = 80, filter_text: Any = None) -> dict[str, Any]:
+    allowed = {"wq-factory", "wq-dashboard", "wq-health"}
+    if unit not in allowed:
+        raise ValueError(f"unit must be one of {sorted(allowed)}")
+    result = subprocess.run(
+        ["journalctl", "-u", unit, "--no-pager", "-n", str(min(max(lines, 1), 300)), "-o", "short-iso"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    output = result.stdout.splitlines()
+    if filter_text:
+        needle = str(filter_text).lower()
+        output = [line for line in output if needle in line.lower()]
+    return {"unit": unit, "lines": output}
+
+
+def _get_job(config: Config, job_id: str, limit: int = 10) -> dict[str, Any]:
+    from ..db.connection import connection
+
+    with connection(config) as conn:
+        if job_id:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return {"job": None}
+            return {"job": dict(row)}
+        rows = conn.execute(
+            "SELECT id, job_type, status, attempt, max_attempts, error_message, "
+            "created_at, started_at, next_poll_at FROM jobs "
+            "WHERE status IN ('FAILED','DEAD_LETTER','RETRY') "
+            "   OR (status IN ('RUNNING','WAITING_PLATFORM') AND started_at <= datetime('now','-2 hours')) "
+            "ORDER BY created_at DESC LIMIT ?",
+            (min(max(limit, 1), 50),),
+        ).fetchall()
+        return {"jobs": [dict(row) for row in rows]}
+
+
+def _get_health_history(config: Config, limit: int = 10) -> dict[str, Any]:
+    path = config.data_dir / "health" / "health.log"
+    entries: list[dict[str, Any]] = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines()[-min(max(limit, 1), 50):]:
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                continue
+    doctor_dir = config.data_dir / "health"
+    doctors = sorted(doctor_dir.glob("doctor_*.json"), reverse=True)[:3]
+    latest_doctors = []
+    for file in doctors:
+        try:
+            latest_doctors.append({"file": file.name, **json.loads(file.read_text(encoding="utf-8"))})
+        except (OSError, ValueError):
+            continue
+    return {"health": entries, "doctors": latest_doctors}

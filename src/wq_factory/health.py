@@ -13,10 +13,11 @@ from .agents.runner import AgentRunner
 from .agents.state import read_agent_states
 from .config import Config
 from .db.candidates import status_counts as candidate_counts
-from .db.connection import connection, transaction
+from .db.connection import connection, row_to_dict, transaction
 from .db.quota import latest_quota
 from .logging import get_logger
 from .notifications import alert
+from .platform.client import recent_platform_429
 from .policies import quota_feedback
 from .utils.json import dumps
 from .utils.time import date_local, parse_iso, utc_now, utc_now_iso
@@ -65,15 +66,111 @@ def _last_sim_job_at(config: Config) -> str | None:
 
 
 def _simulated_without_eval(config: Config) -> int:
+    """Simulated alphas that still need a check.
+
+    Alphas parked by the local PnL/self-correlation gate (local_checks.passed=0)
+    are intentionally excluded from checks, so counting them produces a
+    permanent false "check_starved" warning.
+    """
     with connection(config) as conn:
         row = conn.execute(
             """
             SELECT COUNT(*) AS n FROM alphas a
             WHERE a.status = 'SIMULATED'
               AND NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.alpha_id = a.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM local_checks lc
+                  WHERE lc.alpha_id = a.id AND lc.passed = 0
+              )
             """
         ).fetchone()
     return int(row["n"] or 0)
+
+
+def _local_gate_facts(config: Config) -> dict[str, int]:
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT passed, COUNT(*) AS n FROM local_checks GROUP BY passed"
+        ).fetchall()
+    result = {"passed": 0, "parked": 0}
+    for row in rows:
+        if int(row["passed"] or 0) == 1:
+            result["passed"] = int(row["n"])
+        else:
+            result["parked"] = int(row["n"])
+    return result
+
+
+def _errors_recent(config: Config, minutes: int = 60) -> int:
+    try:
+        result = subprocess.run(
+            [
+                "journalctl",
+                "-u",
+                "wq-factory",
+                "--since",
+                f"-{int(minutes)} min",
+                "-p",
+                "err",
+                "--no-pager",
+                "-o",
+                "cat",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return sum(1 for line in result.stdout.splitlines() if line.strip())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _submission_facts(config: Config, hours: int = 24) -> dict[str, Any]:
+    cutoff = (utc_now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM submissions "
+            "WHERE created_at >= ? GROUP BY status",
+            (cutoff,),
+        ).fetchall()
+        reasons = conn.execute(
+            "SELECT reject_reason, COUNT(*) AS n FROM submissions "
+            "WHERE created_at >= ? AND status = 'REJECTED' "
+            "AND reject_reason IS NOT NULL GROUP BY reject_reason "
+            "ORDER BY n DESC LIMIT 5",
+            (cutoff,),
+        ).fetchall()
+    return {
+        "by_status": {str(row["status"]): int(row["n"]) for row in rows},
+        "top_reject_reasons": [
+            {"reason": str(row["reject_reason"])[:160], "count": int(row["n"])}
+            for row in reasons
+        ],
+    }
+
+
+def _stuck_jobs(config: Config, hours: float = 2.0) -> list[dict[str, Any]]:
+    cutoff = (utc_now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with connection(config) as conn:
+        rows = conn.execute(
+            "SELECT id, job_type, status, attempt, started_at, next_poll_at, platform_location "
+            "FROM jobs WHERE status IN ('RUNNING','WAITING_PLATFORM','RETRY') "
+            "AND started_at IS NOT NULL AND started_at <= ? "
+            "ORDER BY started_at ASC LIMIT 10",
+            (cutoff,),
+        ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+def _sim_cooldown(config: Config) -> dict[str, Any]:
+    path = config.data_dir / "SIM_COOLDOWN"
+    if not path.exists():
+        return {"active": False}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"active": True, "until": None, "reason": "unreadable"}
+    return {"active": True, **payload}
 
 
 def _service_active() -> bool:
@@ -189,6 +286,14 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "sim_active": sim_active,
         "check_active": check_active,
         "check_failures_recent": _recent_check_failures(config, hours=24),
+        "errors_recent": _errors_recent(config, minutes=60),
+        "platform_429_recent": recent_platform_429(
+            3600.0, config.data_dir / "platform_429.json"
+        ),
+        "submissions": _submission_facts(config, hours=24),
+        "stuck_jobs": _stuck_jobs(config, hours=2.0),
+        "sim_cooldown": _sim_cooldown(config),
+        "local_gate": _local_gate_facts(config),
         "candidates": candidates,
         "alphas": alphas,
         "simulated_without_eval": _simulated_without_eval(config),
@@ -246,7 +351,13 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
     candidate_new = int((facts.get("candidates") or {}).get("NEW", 0))
     sim_active = int(facts.get("sim_active") or 0)
     last_sim_age = facts.get("last_sim_age_seconds")
-    if sim_active == 0 and candidate_new > 0:
+    cooldown = facts.get("sim_cooldown") or {}
+    if (
+        sim_active == 0
+        and candidate_new > 0
+        and not cooldown.get("active")
+        and not facts.get("paused")
+    ):
         issues.append(
             {"severity": "warning", "code": "sim_starved", "message": f"{candidate_new} NEW candidates but no active simulation jobs"}
         )
@@ -268,6 +379,48 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
                 "severity": "warning",
                 "code": "check_starved",
                 "message": f"{facts['simulated_without_eval']} simulated alphas without checks",
+            }
+        )
+    stuck = facts.get("stuck_jobs") or []
+    if stuck:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "stuck_jobs",
+                "message": f"{len(stuck)} job(s) have been pending for over 2h: "
+                + ", ".join(f"{job.get('job_type')}:{job.get('id')}" for job in stuck[:3]),
+            }
+        )
+    errors_recent = int(facts.get("errors_recent") or 0)
+    if errors_recent >= 10:
+        issues.append(
+            {
+                "severity": "warning" if errors_recent < 50 else "critical",
+                "code": "errors_recent",
+                "message": f"{errors_recent} ERROR lines in the last hour",
+            }
+        )
+    if int(facts.get("platform_429_recent") or 0) >= 20:
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "platform_429",
+                "message": f"{facts['platform_429_recent']} platform 429s in the last hour",
+            }
+        )
+    submissions = facts.get("submissions") or {}
+    rejected = int((submissions.get("by_status") or {}).get("REJECTED", 0))
+    if rejected >= 10:
+        reasons = ", ".join(
+            f"{item['reason']} x{item['count']}"
+            for item in (submissions.get("top_reject_reasons") or [])[:2]
+        )
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "submissions_rejected",
+                "message": f"{rejected} submission rejections in 24h"
+                + (f": {reasons}" if reasons else ""),
             }
         )
     quota = facts.get("quota") or {}
@@ -382,6 +535,22 @@ def apply_fixes(config: Config, facts: dict[str, Any], issues: list[dict[str, An
         if cursor.rowcount:
             actions.append(f"requeued {cursor.rowcount} stale candidates")
 
+    # Orphaned SUBMIT jobs: their Alpha is already terminal, or the job has been
+    # waiting for hours. Retrying them cannot succeed and they mask real
+    # problems in the stuck-job view.
+    with transaction(config) as conn:
+        cutoff_submit = (utc_now() - timedelta(hours=2)).isoformat(timespec="seconds")
+        cursor = conn.execute(
+            "UPDATE jobs SET status = 'CANCELLED', finished_at = ? "
+            "WHERE job_type = 'SUBMIT' "
+            "AND status IN ('QUEUED','RETRY','WAITING_PLATFORM','RUNNING') "
+            "AND (created_at <= ? OR json_extract(payload_json, '$.alpha_id') IN "
+            "     (SELECT id FROM alphas WHERE status = 'REJECTED'))",
+            (utc_now_iso(), cutoff_submit),
+        )
+        if cursor.rowcount:
+            actions.append(f"cancelled {cursor.rowcount} stale SUBMIT jobs")
+
     if "wal_bloat" in codes:
         try:
             with connection(config) as conn:
@@ -396,28 +565,99 @@ def apply_fixes(config: Config, facts: dict[str, Any], issues: list[dict[str, An
             actions.append(f"wal truncate failed: {exc}")
 
     if "service_down" in codes or "scheduler_stale" in codes or "agent_run_stale" in codes:
-        cooldown_path = config.data_dir / "health_last_restart.json"
-        last_restart = None
-        if cooldown_path.exists():
-            try:
-                last_restart = parse_iso(json.loads(cooldown_path.read_text()).get("at"))
-            except ValueError:
-                last_restart = None
-        if last_restart and (utc_now() - last_restart).total_seconds() < RESTART_COOLDOWN_SECONDS:
-            actions.append("restart skipped (cooldown)")
-        else:
-            result = subprocess.run(
-                ["sudo", "systemctl", "restart", "wq-factory"],
-                capture_output=True,
-                text=True,
-                timeout=90,
-            )
-            cooldown_path.write_text(dumps({"at": utc_now_iso()}), encoding="utf-8")
-            if result.returncode == 0:
-                actions.append("restarted wq-factory")
-            else:
-                actions.append(f"restart failed: {result.stderr[-300:]}")
+        actions.append(_restart_service(config))
     return actions
+
+
+def _restart_service(config: Config) -> str:
+    """Restart wq-factory with a cooldown so the doctor cannot loop."""
+    cooldown_path = config.data_dir / "health_last_restart.json"
+    last_restart = None
+    if cooldown_path.exists():
+        try:
+            last_restart = parse_iso(json.loads(cooldown_path.read_text()).get("at"))
+        except ValueError:
+            last_restart = None
+    if last_restart and (utc_now() - last_restart).total_seconds() < RESTART_COOLDOWN_SECONDS:
+        return "restart skipped (cooldown)"
+    result = subprocess.run(
+        ["sudo", "systemctl", "restart", "wq-factory"],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    cooldown_path.write_text(dumps({"at": utc_now_iso()}), encoding="utf-8")
+    if result.returncode == 0:
+        return "restarted wq-factory"
+    return f"restart failed: {result.stderr[-300:]}"
+
+
+DOCTOR_ACTIONS = {
+    "pause",
+    "resume",
+    "requeue_checks",
+    "clear_sim_cooldown",
+    "restart",
+    "noop",
+}
+
+
+def apply_doctor_actions(
+    config: Config, result: dict[str, Any] | None, facts: dict[str, Any]
+) -> list[str]:
+    """Execute the doctor's proposed actions from a fixed whitelist.
+
+    Disabled by default (``health.doctor_actions_enabled``): the doctor advises,
+    the deterministic kernel fixes. Even when enabled, unknown actions are
+    ignored and the number of actions per run is capped.
+    """
+    if not result or not bool(config.get("health.doctor_actions_enabled", False)):
+        return []
+    applied: list[str] = []
+    limit = int(config.get("health.max_actions_per_run", 3))
+    for item in (result.get("actions") or [])[: max(1, limit)]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lower()
+        if name not in DOCTOR_ACTIONS or name == "noop":
+            continue
+        try:
+            if name == "pause":
+                (config.data_dir / "PAUSED").write_text("paused by doctor\n", encoding="utf-8")
+                applied.append("paused scheduler")
+            elif name == "resume":
+                path = config.data_dir / "PAUSED"
+                if path.exists():
+                    path.unlink()
+                applied.append("resumed scheduler")
+            elif name == "clear_sim_cooldown":
+                path = config.data_dir / "SIM_COOLDOWN"
+                if path.exists():
+                    path.unlink()
+                applied.append("cleared simulation cooldown")
+            elif name == "requeue_checks":
+                now = utc_now_iso()
+                with transaction(config) as conn:
+                    cursor = conn.execute(
+                        "UPDATE jobs SET next_poll_at = ? "
+                        "WHERE job_type = 'CHECK' AND status = 'WAITING_PLATFORM' "
+                        "AND (next_poll_at IS NULL OR next_poll_at > ?)",
+                        (now, now),
+                    )
+                applied.append(f"nudged {cursor.rowcount} waiting checks")
+            elif name == "restart":
+                applied.append(_restart_service(config))
+        except Exception as exc:  # noqa: BLE001
+            applied.append(f"{name} failed: {exc}")
+            logger.warning("Doctor action %s failed: %s", name, exc)
+        else:
+            alert(
+                config,
+                "INFO",
+                "doctor_action",
+                {"action": name, "reason": str(item.get("reason") or "")[:200]},
+            )
+    return applied
 
 
 def run_doctor(config: Config, facts: dict[str, Any], issues: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -455,6 +695,8 @@ def health_check(config: Config, *, use_agent: bool = False, fix: bool = False) 
     issues = determine_issues(facts)
     actions = apply_fixes(config, facts, issues) if fix else []
     doctor = run_doctor(config, facts, issues) if use_agent else None
+    if fix and doctor:
+        actions.extend(apply_doctor_actions(config, doctor, facts))
     critical = any(issue["severity"] == "critical" for issue in issues)
     payload = {
         "time": facts["time"],

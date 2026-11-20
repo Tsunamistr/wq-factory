@@ -510,7 +510,9 @@ class SubmitWorker:
     def run_once(self, max_jobs: int | None = None) -> int:
         processed = 0
         while max_jobs is None or processed < max_jobs:
-            job = self.queue.claim_next([JOB_SUBMIT])
+            job = self.queue.claim_next([JOB_SUBMIT]) or self.queue.claim_next_waiting(
+                [JOB_SUBMIT]
+            )
             if job is None:
                 break
             self.process(job)
@@ -519,7 +521,9 @@ class SubmitWorker:
 
     def _thread_loop(self) -> None:
         while not self._stop.is_set():
-            job = self.queue.claim_next([JOB_SUBMIT])
+            job = self.queue.claim_next([JOB_SUBMIT]) or self.queue.claim_next_waiting(
+                [JOB_SUBMIT]
+            )
             if job is None:
                 time.sleep(2.0)
                 continue
