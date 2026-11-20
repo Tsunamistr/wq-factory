@@ -137,7 +137,9 @@ def _submitted_families(config: Config, operators: set[str]) -> set[str]:
     return families
 
 
-def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
+def select_candidates(
+    config: Config, limit: int = 5, *, strict_family: bool = True
+) -> list[dict[str, Any]]:
     query = """
         WITH latest AS (
             SELECT e.*,
@@ -177,7 +179,8 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
     operators = _operator_names(config)
     submitted_families = (
         _submitted_families(config, operators)
-        if bool(config.get("submission.exclude_submitted_families", True))
+        if strict_family
+        and bool(config.get("submission.exclude_submitted_families", True))
         else set()
     )
     submitted_datasets_today: dict[str, int] = {}
@@ -236,10 +239,12 @@ def select_candidates(config: Config, limit: int = 5) -> list[dict[str, Any]]:
         expression = str(item.get("expression") or "")
         normalized = normalize_expression(expression)
         family = expression_family(expression, operators) if operators else normalized
-        if family in submitted_families:
+        if strict_family and family in submitted_families:
             blocked_family += 1
             continue
-        if family in seen_families or normalized in seen_expressions:
+        if normalized in seen_expressions:
+            continue
+        if strict_family and family in seen_families:
             continue
         dataset = str(item.get("dataset_id") or "")
         if max_per_dataset > 0 and dataset and dataset_counts.get(dataset, 0) >= max_per_dataset:

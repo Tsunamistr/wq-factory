@@ -1179,6 +1179,20 @@ class Scheduler:
             return 0
 
         candidates = submission.select_candidates(self.config, limit=remaining)
+        if (
+            not candidates
+            and counts["total"] == 0
+            and bool(self.config.get("submission.family_fallback_when_empty", True))
+        ):
+            # Nothing diverse is left: still try the best same-family Alpha so
+            # the day does not end without a submission attempt.
+            candidates = submission.select_candidates(
+                self.config, limit=remaining, strict_family=False
+            )
+            if candidates:
+                logger.info(
+                    "No diverse submission candidate; falling back to same-family pool"
+                )
         if not candidates:
             if counts["total"] < int(self.config.get("submission.daily_min", 1)):
                 alert(self.config, "WARNING", "no_submittable_candidate", submission.status(self.config))

@@ -92,10 +92,15 @@ submission:
   hold_platform_alphas: []
   # Primary cutoff is derived from X-Ratelimit-Reset (quota reset time).
   cutoff_mode: quota_reset
-  cutoff_lead_seconds: 21600
+  # Submit as soon as the simulation quota resets instead of waiting for the
+  # last hours of the cycle. A full-day lead makes the window open at reset.
+  cutoff_lead_seconds: 86400
   cutoff_time: "20:00"   # fallback only when no quota snapshot exists
   tier_b_max_per_day: 1
   family_dedup: true
+  # If no diverse candidate exists, allow a same-family attempt instead of
+  # ending the day with zero submissions.
+  family_fallback_when_empty: true
   exclude_submitted_families: true
   family_cache_ttl_seconds: 86400
   max_per_dataset_per_day: 1
@@ -106,7 +111,7 @@ submission:
   # Do not retry an Alpha whose submission the platform just rejected.
   retry_cooldown_hours: 24
   # Hard cap on attempts per cycle, rejected ones included.
-  max_attempts_per_day: 12
+  max_attempts_per_day: 20
 
 checks:
   pending_timeout_seconds: 3600
@@ -454,7 +459,7 @@ superalpha:
   # If no READY variant exists, still fill the daily SuperAlpha slot.
   daily_fallback: true
   daily_fallback_attempts: 3
-  daily_fallback_interval_seconds: 21600
+  daily_fallback_interval_seconds: 10800
   # The BRAIN submission day rolls at 03:00 US/Eastern, not midnight.
   daily_reset_tz: America/New_York
   daily_reset_hour: 3

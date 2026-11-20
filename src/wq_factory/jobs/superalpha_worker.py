@@ -129,19 +129,28 @@ class SuperAlphaWorker:
                     self._fallback_daily_submit(now)
 
     def _fallback_daily_submit(self, now) -> None:
-        throttle = self.config.data_dir / "last_superalpha_fallback"
+        # Key the throttle by BRAIN day so the first attempt fires immediately
+        # after the daily reset instead of waiting out the previous interval.
+        throttle = self.config.data_dir / "last_superalpha_fallback.json"
+        today = platform_day(self.config)
         try:
-            last = float(throttle.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            last = 0.0
+            state = loads(throttle.read_text(encoding="utf-8"), {}) or {}
+        except OSError:
+            state = {}
         interval = float(
-            self.config.get("superalpha.daily_fallback_interval_seconds", 21600)
+            self.config.get("superalpha.daily_fallback_interval_seconds", 10800)
         )
-        if now.timestamp() - last < interval:
+        try:
+            last = float(state.get("at") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if state.get("day") == today and now.timestamp() - last < interval:
             return
         try:
             throttle.parent.mkdir(parents=True, exist_ok=True)
-            throttle.write_text(str(now.timestamp()), encoding="utf-8")
+            throttle.write_text(
+                dumps({"day": today, "at": now.timestamp()}), encoding="utf-8"
+            )
         except OSError:
             pass
         from ..research.superalpha_flow import submit_best_unsubmitted
