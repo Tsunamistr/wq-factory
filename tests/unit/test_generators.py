@@ -235,3 +235,31 @@ def test_bulk_generation_returns_hundreds():
     )
     assert len(items) == 300
     assert len({item["expression"] for item in items}) == 300
+
+
+def test_zero_field_items_pair_main_with_unused_field():
+    from wq_factory.research.zero_fields import build_zero_field_items
+
+    items = build_zero_field_items(
+        main_fields=[{"id": "mdl_main_field", "user_count": 120}],
+        zero_fields=[{"id": "mdl_zero_field", "user_count": 0}],
+        settings={"region": "GLB", "delay": 1, "universe": "TOP3000"},
+        dataset_id="model140",
+        region="GLB",
+        known_operators={
+            "trade_when",
+            "rank",
+            "ts_zscore",
+            "ts_regression",
+            "min",
+            "ts_mean",
+            "vector_neut",
+        },
+        operator_specs=None,
+        limit=4,
+    )
+    assert items
+    assert all("mdl_zero_field" in item["expression"] for item in items)
+    assert all(item["zero_fields"] == 1 for item in items)
+    assert all(item["dataset_id"] == "model140" for item in items)
+    assert all("zero_field=mdl_zero_field" in item["hypothesis"] for item in items)

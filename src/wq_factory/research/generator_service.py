@@ -30,6 +30,7 @@ from ..policies.direction import get_active_direction
 from ..policies import quota_feedback, runtime_control
 from ..research.feedback import dataset_feedback
 from ..research.fields import scan_fields
+from ..research.zero_fields import build_zero_field_items, zero_usage_fields
 from ..research.generators import (
     DEFAULT_GENERATORS,
     generate,
@@ -276,6 +277,47 @@ def generate_for_dataset(
         custom_priority=priority,
         max_ladder_order=int(config.get("research.order_ladder_max_order", 1)),
     )
+
+    if bool(config.get("research.zero_field_enabled", True)):
+        try:
+            main_fields = [
+                field
+                for field in inputs["fields"]
+                if int(field.get("user_count") or 0) > 0
+            ][:2] or inputs["fields"][:2]
+            zero_fields = zero_usage_fields(
+                config,
+                dataset_id=dataset_id,
+                region=region,
+                delay=delay,
+                universe=universe,
+                limit=max(20, max_fields),
+                min_coverage=float(
+                    config.get("research.zero_field_min_coverage", 0.6)
+                ),
+            )
+            zero_items = build_zero_field_items(
+                main_fields=main_fields,
+                zero_fields=zero_fields,
+                settings=inputs["settings"],
+                dataset_id=dataset_id,
+                region=region,
+                known_operators=inputs["known_operators"],
+                operator_specs=inputs["operator_specs"],
+                limit=int(config.get("research.zero_field_limit", 4)),
+                max_operators=int(config.get("research.generator_max_operators", 8)),
+                max_fields=int(config.get("research.generator_max_fields", 3)),
+            )
+            if zero_items:
+                items = (zero_items + items)[: max(effective_limit, len(zero_items))]
+                logger.info(
+                    "Zero-field generator dataset=%s zero_fields=%s items=%s",
+                    dataset_id,
+                    len(zero_fields),
+                    len(zero_items),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Zero-field generation failed for %s: %s", dataset_id, exc)
 
     context = {
         "field_count": len(inputs["fields"]),

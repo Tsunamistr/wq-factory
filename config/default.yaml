@@ -277,6 +277,11 @@ research:
     GBR: 0
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
   glb_power_pool_only: true
+  # Prefer single-dataset Alphas that also use an unused datafield (the platform
+  # rewards zero-usage fields and they are a cheap orthogonal signal).
+  zero_field_enabled: true
+  zero_field_limit: 4
+  zero_field_min_coverage: 0.6
   # Datasets the active theme explicitly rules out.
   excluded_datasets: [techindi_model]
   category_rotation: [analyst, fundamental, model, pv]
