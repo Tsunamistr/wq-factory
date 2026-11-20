@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -447,27 +448,76 @@ def daily_submission_count(config: Config) -> int:
     return count
 
 
+def _selection_description(settings: dict[str, Any], code: str) -> str:
+    region = str(settings.get("region") or "GLB").upper()
+    delay = int(settings.get("delay") or 1)
+    universe = str(settings.get("universe") or "TOP3000").upper()
+    filters: list[str] = []
+    for field, op, value in re.findall(
+        r"(turnover|self_correlation|prod_correlation|operator_count|universe_size|long_count|short_count)"
+        r"\s*(<=|<|>=|>)\s*([0-9.]+)",
+        code,
+    ):
+        filters.append(f"{field} {op} {value}")
+    for value in re.findall(r'in\(classifications,\s*"([^"]+)"\)', code):
+        filters.append(f"classification {value}")
+    for value in re.findall(r'in\(tags,\s*"([^"]+)"\)', code):
+        filters.append(f"tag {value}")
+    quote = "[\x22\x27]"
+    for field, op, value in re.findall(
+        rf"(neutralization|category)\s*(==|!=)\s*{quote}([^\x22\x27]+)", code
+    ):
+        filters.append(f"{field} {op} {value}")
+    filter_text = ", ".join(filters) or "all of your submitted alphas"
+    return (
+        f"Idea: Build a {region}/D{delay}/{universe} SuperAlpha from submitted components "
+        f"that pass these filters: {filter_text}. The filter keeps the component set simple, "
+        "low-turnover and sufficiently decorrelated so the combined signal stays robust. "
+        "Rationale for data used: the selection reads alpha properties (turnover, operator "
+        "counts, correlations, classifications and tags) rather than raw data fields, so it "
+        "reuses components that already survived the platform checks across datasets. "
+        "Rationale for operators used: boolean AND plus numeric comparisons filter the "
+        "component pool; no transform is applied to the components before combination."
+    )
+
+
+def _combo_description(code: str) -> str:
+    text = code.strip()
+    if text in {"1", ""}:
+        return (
+            "Idea: Combine the selected components with equal weight (combo 1). "
+            "Rationale for data used: each selected component contributes its own PnL "
+            "series, already diversified by the selection filters. Rationale for operators "
+            "used: the constant 1 applies equal weighting, the most robust baseline when the "
+            "components are not strongly correlated."
+        )
+    mode = re.search(r"mode\s*=\s*['\"]([A-Za-z0-9]+)", text)
+    extra = f" in {mode.group(1)} mode" if mode else ""
+    return (
+        f"Idea: Combine the selected components with the platform combo_a engine{extra}, "
+        "which weights them by historical risk-adjusted performance and correlation "
+        "structure. Rationale for data used: combo_a consumes each component's historical "
+        "PnL and risk statistics, not raw fields. Rationale for operators used: combo_a "
+        "performs the weighting; normalising and diversifying the final portfolio is more "
+        "robust than equal weighting."
+    )
+
+
 def _ensure_descriptions(client: PlatformClient, alpha_id: str, details: dict[str, Any]) -> None:
     selection = details.get("selection") or {}
     combo = details.get("combo") or {}
     sel_desc = str(selection.get("description") or "")
     combo_desc = str(combo.get("description") or "")
-    if len(sel_desc) >= 100 and len(combo_desc) >= 100:
+    generic = "Idea: Select submitted alphas that are low-turnover"
+    if (
+        len(sel_desc) >= 100
+        and len(combo_desc) >= 100
+        and not sel_desc.startswith(generic)
+    ):
         return
-    sel_text = (
-        "Idea: Select submitted alphas that are low-turnover, simple and sufficiently "
-        "differentiated from each other so the SuperAlpha stays robust and avoids crowded "
-        "signals. Rationale for data used: selection uses alpha properties such as turnover, "
-        "operator_count, self_correlation and prod_correlation. Rationale for operators used: "
-        "Boolean AND and numeric comparisons rank and filter the eligible components."
-    )
-    combo_text = (
-        "Idea: Combine the selected components with the platform combo operator, which weights "
-        "them using historical risk-adjusted performance and correlation structure to improve "
-        "robustness over equal weighting. Rationale for data used: the combo uses the components' "
-        "historical PnL and risk statistics. Rationale for operators used: combo_a implements "
-        "the platform's algorithmic weighting and keeps the final portfolio diversified."
-    )
+    settings = details.get("settings") or {}
+    sel_text = _selection_description(settings, str(selection.get("code") or ""))
+    combo_text = _combo_description(str(combo.get("code") or ""))
     client.request_once(
         "PATCH",
         client._url(f"/alphas/{alpha_id}"),
@@ -498,35 +548,9 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
     details = client.get_alpha(alpha_id)
     if str(details.get("status") or "").upper() != "UNSUBMITTED":
         return {"status": "skipped", "reason": f"status is {details.get('status')}"}
-    _ensure_descriptions(client, alpha_id, details)
-    check_response = client.request_once("GET",
-        client._url(f"/alphas/{alpha_id}/check"), timeout=30
-    )
-    if check_response.status_code == 200 and check_response.text.strip():
-        checks = (check_response.json().get("is") or {}).get("checks") or []
-        for check in checks:
-            result = str(check.get("result") or "").upper()
-            name = str(check.get("name"))
-            if name == "SUPER_SUBMISSION" and result != "PASS":
-                return {"status": "skipped", "reason": "platform SuperAlpha daily quota not available"}
-            if result in {"FAIL", "ERROR"}:
-                if name in {"SELF_CORRELATION", "PROD_CORRELATION"}:
-                    # Correlations only grow as the submitted pool grows, so
-                    # this variant is permanently unsubmittable. Stop picking
-                    # it every retry window.
-                    reason = f"{name}={result}"
-                    _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
-                    logger.info("SuperAlpha %s rejected before submit: %s", alpha_id, reason)
-                    return {"status": "rejected", "reason": reason}
-                return {"status": "skipped", "reason": f"check {name} is {result}"}
-            if result == "PENDING" and name not in {
-                "SELF_CORRELATION",
-                "PROD_CORRELATION",
-            }:
-                return {"status": "skipped", "reason": f"check {name} is pending"}
-    # Use the platform check payload to screen; do not "hard trial" /submit
-    # while the metric checks are still pending, because repeated 403s only add
-    # to the API rate limit.
+
+    # Screen on the platform check payload; never hard-try /submit while the
+    # metric checks are pending.
     try:
         check_response = client.request_once(
             "GET", client._url(f"/alphas/{alpha_id}/check"), timeout=30
@@ -563,91 +587,38 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
                     "reason": "platform SuperAlpha daily quota not available",
                 }
             continue
-        if result in {"SELF_CORRELATION", "PROD_CORRELATION"}:
+        if name in {"SELF_CORRELATION", "PROD_CORRELATION"}:
             continue
         if result == "PENDING":
             return {"status": "pending", "reason": f"check {name} is pending"}
         if result in {"FAIL", "ERROR"}:
             return {"status": "skipped", "reason": f"check {name} is {result}"}
 
-    # /submit is asynchronous: 201 + Retry-After + Location, and the verdict
-    # (200 or a 403 with the failing checks) only arrives on that Location.
-    location = response.headers.get("Location")
-    deadline = time.time() + 180
-    while location and time.time() < deadline:
-        try:
-            retry_after = float(response.headers.get("Retry-After") or 2)
-        except (TypeError, ValueError):
-            retry_after = 2.0
-        time.sleep(min(max(retry_after, 1.0), 10.0))
-        response = client.request_once("GET", location, timeout=60)
-        if response.status_code >= 400:
-            break
-        if not response.headers.get("Retry-After"):
-            break
-    if response.status_code >= 400:
-        failures: list[str] = []
-        try:
-            payload = response.json()
-            checks = (payload.get("is") or {}).get("checks") or []
-            failures = [
-                f"{check.get('name')}={check.get('result')} {check.get('value')}"
-                for check in checks
-                if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
-            ]
-        except ValueError:
-            pass
-        reason = "submission blocked: " + ", ".join(failures) if failures else (
-            f"submission blocked: HTTP {response.status_code}"
-        )
-        _set_variant_status(config, alpha_id, "REJECTED", reason=reason[:400])
-        return {"status": "rejected", "http": response.status_code, "reason": reason}
-    deadline = time.time() + 60
-    final = details
-    while time.time() < deadline:
-        time.sleep(5)
-        final = client.get_alpha(alpha_id)
-        if final.get("dateSubmitted") or str(final.get("status")).upper() in {
-            "SUBMITTED",
-            "ACTIVE",
-            "OS",
-        }:
-            break
-    record_superalpha(config, final)
-    submitted = bool(final.get("dateSubmitted")) or str(final.get("status")).upper() in {
-        "SUBMITTED",
-        "ACTIVE",
-        "OS",
-    }
-    if not submitted:
-        reason = "platform did not enter OS"
-        try:
-            check_response = client.request_once("GET",
-                client._url(f"/alphas/{alpha_id}/check"), timeout=30
+    # Only now touch the platform metadata: a PATCH resets the checks.
+    _ensure_descriptions(client, alpha_id, details)
+
+    result = _post_submit_and_follow(client, alpha_id)
+    if result.get("submitted"):
+        final = result["details"]
+        record_superalpha(config, final)
+        with transaction(config) as conn:
+            conn.execute(
+                "UPDATE superalphas SET submitted_at = ?, updated_at = ? WHERE id = ?",
+                (final.get("dateSubmitted") or utc_now_iso(), utc_now_iso(), alpha_id),
             )
-            if check_response.status_code == 200 and check_response.text.strip():
-                checks = (check_response.json().get("is") or {}).get("checks") or []
-                failures = [
-                    f"{check.get('name')}={check.get('result')} {check.get('value')}"
-                    for check in checks
-                    if str(check.get("result") or "").upper() in {"FAIL", "ERROR"}
-                ]
-                if failures:
-                    reason += ": " + ", ".join(failures)
-        except Exception:  # noqa: BLE001
-            pass
-        _set_variant_status(config, alpha_id, "REJECTED", reason=reason)
-        return {"status": "rejected", "reason": reason, "body": body}
-    with transaction(config) as conn:
-        conn.execute(
-            "UPDATE superalphas SET submitted_at = ?, updated_at = ? WHERE id = ?",
-            (utc_now_iso(), utc_now_iso(), alpha_id),
-        )
-        conn.execute(
-            "UPDATE superalpha_variants SET status = 'SUBMITTED', reason = 'submitted', updated_at = ? WHERE alpha_id = ?",
-            (utc_now_iso(), alpha_id),
-        )
-    return {"status": "submitted", "alpha_id": alpha_id, "dateSubmitted": final.get("dateSubmitted")}
+            conn.execute(
+                "UPDATE superalpha_variants SET status = 'SUBMITTED', "
+                "reason = 'submitted', updated_at = ? WHERE alpha_id = ?",
+                (utc_now_iso(), alpha_id),
+            )
+        return {
+            "status": "submitted",
+            "alpha_id": alpha_id,
+            "dateSubmitted": final.get("dateSubmitted"),
+        }
+    reason = str(result.get("reason") or "platform did not enter OS")
+    _set_variant_status(config, alpha_id, "REJECTED", reason=reason[:400])
+    return {"status": "rejected", "reason": reason}
 
 
 def _post_submit_and_follow(

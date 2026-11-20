@@ -637,10 +637,11 @@ class PlatformClient:
         color: str | None = None,
     ) -> requests.Response:
         self.ensure_authenticated()
-        payload: dict[str, Any] = {
-            "regular": {"description": description},
-            "tags": tags or [],
-        }
+        payload: dict[str, Any] = {"regular": {"description": description}}
+        if tags is not None:
+            # Only touch tags when the caller explicitly provides them; a
+            # description-only PATCH must not clear PowerPoolSelected.
+            payload["tags"] = tags
         if name is not None:
             payload["name"] = name
         if color is not None:

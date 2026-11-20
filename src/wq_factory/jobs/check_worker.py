@@ -22,9 +22,12 @@ from ..research.themes import theme_multiplier_from_checks, themes_from_checks
 from ..policies.pools import (
     POWER_POOL,
     REGULAR,
+    description_template,
     exempted_checks,
     power_pool_eligibility,
+    validate_power_pool_description,
 )
+from ..db.candidates import get_candidate_for_alpha
 from ..utils.json import loads
 from ..utils.time import parse_iso, utc_now, utc_now_iso
 from .queue import JOB_CHECK, JobQueue
@@ -81,6 +84,58 @@ class CheckWorker:
             client = PlatformClient.from_config(self.config)
             self._local.client = client
         return client
+
+    def _ensure_platform_description(
+        self,
+        client: PlatformClient,
+        alpha_details: dict[str, Any],
+        alpha: dict[str, Any],
+        expression: str,
+        operator_names: set[str],
+    ) -> None:
+        """Write a PP-ready description before the checks are computed.
+
+        Editing an Alpha resets its platform checks, so this only runs while
+        the correlation checks are still PENDING (the normal state at the start
+        of a check job). Alphas whose checks are already computed are left
+        alone; the submit worker applies a description at submission time.
+        """
+        if not bool(self.config.get("checks.write_descriptions", True)):
+            return
+        current = str(((alpha_details.get("regular") or {}).get("description") or ""))
+        if not validate_power_pool_description(current):
+            return
+        checks = (alpha_details.get("is") or {}).get("checks") or []
+        computed = [
+            check
+            for check in checks
+            if str(check.get("name")) in {"SELF_CORRELATION", "PROD_CORRELATION"}
+            and str(check.get("result") or "").upper() not in {"PENDING", ""}
+        ]
+        if computed:
+            return
+        try:
+            settings = loads(alpha.get("settings_json"), {}) or {}
+            candidate = get_candidate_for_alpha(self.config, alpha["id"]) or {}
+            text = description_template(
+                expression=expression,
+                evaluation=None,
+                alpha_details=alpha_details,
+                operator_names=operator_names,
+                hypothesis=candidate.get("hypothesis"),
+                force=False,
+            )
+            if validate_power_pool_description(text):
+                return
+            platform_id = alpha_details.get("id") or alpha.get("platform_alpha_id")
+            client.patch_alpha_properties(platform_id, description=text)
+            logger.info("Wrote platform description for %s", platform_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not write description for %s: %s",
+                alpha.get("platform_alpha_id"),
+                exc,
+            )
 
     def _payload(self, job: dict[str, Any]) -> dict[str, Any]:
         return loads(job.get("payload_json"), {}) or {}
@@ -188,6 +243,9 @@ class CheckWorker:
         quality = score_alpha(self.config, is_metrics)
         expression = (alpha_details.get("regular") or {}).get("code") or alpha.get("expression") or ""
         operator_names = self.operator_names(client)
+        self._ensure_platform_description(
+            client, alpha_details, alpha, expression, operator_names
+        )
 
         # Fast path 1: a hard failure that Power Pool cannot exempt.
         # Fast path 2: the alpha is already Power Pool eligible, which exempts

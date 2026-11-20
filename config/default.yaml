@@ -114,6 +114,10 @@ submission:
   max_attempts_per_day: 20
 
 checks:
+  # Write a PP-ready description when an Alpha starts its check job (before
+  # the platform computes correlations), so a Power Pool opportunity is never
+  # missed because the description was missing.
+  write_descriptions: true
   pending_timeout_seconds: 3600
   poll_seconds: 60
   concurrency: 2
