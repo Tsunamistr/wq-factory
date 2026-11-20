@@ -25,6 +25,21 @@ def create_submission(
     submission_id = _new_submission_id()
     now = utc_now_iso()
     with transaction(config) as conn:
+        # A deferred retry must reuse the open row instead of creating a new
+        # submission record every five minutes.
+        existing = conn.execute(
+            "SELECT id FROM submissions WHERE alpha_id = ? "
+            "AND status IN ('QUEUED','PENDING','SUBMITTING') "
+            "ORDER BY created_at DESC LIMIT 1",
+            (alpha_id,),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                "UPDATE submissions SET status = 'QUEUED', updated_at = ?, "
+                "reject_reason = NULL WHERE id = ?",
+                (now, existing["id"]),
+            )
+            return str(existing["id"])
         conn.execute(
             """
             INSERT INTO submissions(
