@@ -534,10 +534,24 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
                 alpha_id, kind, poll_seconds=3.0, max_wait=60.0
             )
         except Exception as exc:  # noqa: BLE001
-            return {"status": "skipped", "reason": f"{kind} correlation unavailable: {exc}"}
+            # The correlation endpoints are frequently throttled. A failed
+            # submission does not consume the daily SuperAlpha slot, so let the
+            # platform's own submission check be the judge instead of skipping.
+            logger.warning(
+                "SuperAlpha %s %s correlation unavailable (%s); submitting anyway",
+                alpha_id,
+                kind,
+                exc,
+            )
+            continue
         value = correlation.get("max")
         if value is None:
-            return {"status": "skipped", "reason": f"{kind} correlation still pending"}
+            logger.info(
+                "SuperAlpha %s %s correlation still pending; submitting anyway",
+                alpha_id,
+                kind,
+            )
+            continue
         value = float(value)
         if value >= limit:
             reason = f"{kind} correlation {value:.4f} >= {limit:.2f}"
