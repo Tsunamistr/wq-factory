@@ -153,6 +153,7 @@ def power_pool_eligibility(
     operator_names: set[str],
     power_pool_self_max: float | None = None,
     power_pool_most_correlated_sharpe: float | None = None,
+    require_risk_neutralization: bool = True,
 ) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     sharpe = float(is_metrics.get("sharpe") or 0.0)
@@ -187,7 +188,8 @@ def power_pool_eligibility(
     if sub_universe not in {"PASS", "WARNING"}:
         reasons.append(f"sub-universe check is {sub_universe or 'missing'}")
     if (
-        region in RISK_HANDLED_REGIONS
+        require_risk_neutralization
+        and region in RISK_HANDLED_REGIONS
         and delay in {0, 1}
         and neutralization not in RISK_HANDLED_NEUTRALIZATIONS
     ):

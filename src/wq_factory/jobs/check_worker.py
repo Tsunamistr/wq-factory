@@ -243,6 +243,9 @@ class CheckWorker:
         quality = score_alpha(self.config, is_metrics)
         expression = (alpha_details.get("regular") or {}).get("code") or alpha.get("expression") or ""
         operator_names = self.operator_names(client)
+        require_risk_neutralization = bool(
+            self.config.get("submission.power_pool_require_risk_neutralization", False)
+        )
         self._ensure_platform_description(
             client, alpha_details, alpha, expression, operator_names
         )
@@ -263,6 +266,7 @@ class CheckWorker:
                 correlations={},
                 expression=expression,
                 operator_names=operator_names,
+                require_risk_neutralization=require_risk_neutralization,
             )
         theme_ok = _theme_matches(checks)
         # A pure Power Pool Alpha needs an active theme. If the theme is not
@@ -289,6 +293,7 @@ class CheckWorker:
                         correlations={},
                         expression=expression,
                         operator_names=operator_names,
+                        require_risk_neutralization=require_risk_neutralization,
                     )
                     theme_ok = _theme_matches(checks)
             save_checks(self.config, alpha_id, platform_alpha_id, region, checks)
@@ -331,6 +336,7 @@ class CheckWorker:
                 correlations=correlations,
                 expression=expression,
                 operator_names=operator_names,
+                require_risk_neutralization=require_risk_neutralization,
             )
             pool = POWER_POOL if pp_eligible else REGULAR
             if pp_eligible and bool(

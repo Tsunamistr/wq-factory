@@ -106,6 +106,9 @@ submission:
   max_per_dataset_per_day: 1
   correlation_threshold: 0.7
   power_pool_require_theme: true
+  # The platform's PP checks do not require a risk-model neutralization; a
+  # theme-matching GLB Alpha with INDUSTRY/SUBINDUSTRY can still be PP.
+  power_pool_require_risk_neutralization: false
   # PP correlation only blocks the Power Pool pool; submit as Regular instead.
   submit_regular_when_pp_blocked: true
   # Do not retry an Alpha whose submission the platform just rejected.
