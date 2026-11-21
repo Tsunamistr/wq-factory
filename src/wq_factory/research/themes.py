@@ -331,10 +331,19 @@ def power_pool_shape(
     qualify. GLB candidates are only worth a simulation when they can match the
     Power Pool theme, so reject the impossible shapes up front.
     """
+    import re
+
     fields = expression_fields(expression, operator_names)
-    operators = identifiers(expression) & operator_names
+    # The platform counts total operators including repeats, but does not
+    # count ts_backfill / group_backfill toward the Power Pool limit.
+    calls = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", expression or "")
+    counted = [
+        name
+        for name in calls
+        if name in operator_names and name not in {"ts_backfill", "group_backfill"}
+    ]
     if len(fields) > 3:
         return False, f"{len(fields)} unique fields > 3"
-    if len(operators) > 8:
-        return False, f"{len(operators)} operators > 8"
+    if len(counted) > 8:
+        return False, f"{len(counted)} operators (incl. repeats) > 8"
     return True, ""
