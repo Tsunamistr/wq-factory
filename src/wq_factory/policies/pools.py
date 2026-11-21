@@ -279,28 +279,50 @@ def description_template(
             text += "."
         return f"{name}: {text}"
 
-    field_parts = [
-        part(field, (field_descriptions or {}).get(field) or "platform data field", 35)
-        for field in fields[:6]
-    ]
+    field_parts = []
+    for field in fields[:4]:
+        detail = (field_descriptions or {}).get(field) or ""
+        if not detail:
+            detail = "a platform data field used by this expression"
+        field_parts.append(f"{field}: {first_sentence(detail, 180)}")
     if not field_parts:
         field_parts = ["selected platform data fields."]
 
     operators = sorted(identifiers(expression) & (operator_names or set()))
     # Arithmetic is self-explanatory; keep the rationale focused on the
     # non-trivial operators to stay compact.
-    operators = [name for name in operators if name not in {"add", "subtract", "multiply", "divide"}]
-    operator_parts = [
-        part(operator, (operator_definitions or {}).get(operator) or "standard FASTEXPR operator", 45)
-        for operator in operators[:5]
+    operators = [
+        name
+        for name in operators
+        if name not in {"add", "subtract", "multiply", "divide"}
     ]
+    operator_parts = []
+    for operator in operators[:6]:
+        detail = (operator_definitions or {}).get(operator) or ""
+        if not detail:
+            detail = "a standard FASTEXPR operator applied in this expression"
+        operator_parts.append(f"{operator}(): {first_sentence(detail, 180)}")
     if not operator_parts:
         operator_parts = ["standard FASTEXPR operators."]
 
+    metrics = ""
+    if evaluation:
+        try:
+            sharpe = float(evaluation.get("sharpe") or 0.0)
+            fitness = float(evaluation.get("fitness") or 0.0)
+            turnover = float(evaluation.get("turnover") or 0.0)
+            if sharpe:
+                metrics = (
+                    f" In the tested configuration the Alpha delivers Sharpe {sharpe:.2f}, "
+                    f"fitness {fitness:.2f} and turnover {turnover:.0%}."
+                )
+        except (TypeError, ValueError):
+            metrics = ""
+
     text = (
-        f"Idea: {idea}\n"
-        f"Rationale for data used: {' '.join(field_parts)}\n"
-        f"Rationale for operators used: {' '.join(operator_parts)}\n"
+        f"Idea: {idea}\n\n"
+        f"Rationale for data used: {'; '.join(field_parts)}.{metrics}\n\n"
+        f"Rationale for operators used: {'; '.join(operator_parts)}.\n"
     )
     if len(text) < 100:
         text += "The construction is kept simple to improve robustness and reduce turnover.\n"

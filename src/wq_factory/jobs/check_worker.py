@@ -19,6 +19,7 @@ from ..platform.checks import summarize as summarize_checks
 from ..platform.client import PlatformClient
 from ..policies.direction import record_submittable
 from ..research.themes import theme_multiplier_from_checks, themes_from_checks
+from ..research.descriptions import build_description
 from ..policies.pools import (
     POWER_POOL,
     REGULAR,
@@ -117,13 +118,13 @@ class CheckWorker:
         try:
             settings = loads(alpha.get("settings_json"), {}) or {}
             candidate = get_candidate_for_alpha(self.config, alpha["id"]) or {}
-            text = description_template(
+            text = build_description(
+                self.config,
                 expression=expression,
-                evaluation=None,
-                alpha_details=alpha_details,
-                operator_names=operator_names,
+                settings=settings,
                 hypothesis=candidate.get("hypothesis"),
-                force=False,
+                evaluation=(alpha_details.get("is") or {}),
+                client=client,
             )
             if validate_power_pool_description(text):
                 return
