@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+research = ["wqb>=0.2.5"]
 
 [project.scripts]
 wq = "wq_factory.cli:main"

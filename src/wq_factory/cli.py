@@ -49,6 +49,7 @@ from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
 from .research.generators import GENERATOR_NAMES, list_generators
+from .research import wqb_bridge
 from .research.dataset_finder import (
     discover_from_forum,
     discover_from_papers,
@@ -1255,6 +1256,56 @@ def cmd_themes_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_research_platform_datasets(args: argparse.Namespace) -> int:
+    rows = wqb_bridge.search_datasets(
+        _config(),
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        category=args.category,
+        search=args.search,
+        theme=args.theme,
+        min_coverage=args.min_coverage,
+        max_alpha_count=args.max_alpha_count,
+        limit=args.limit,
+    )
+    print(dumps({"count": len(rows), "rows": rows}))
+    return 0
+
+
+def cmd_research_platform_fields(args: argparse.Namespace) -> int:
+    rows = wqb_bridge.search_fields(
+        _config(),
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        search=args.search,
+        dataset_id=args.dataset_id,
+        field_type=args.type,
+        min_coverage=args.min_coverage,
+        limit=args.limit,
+    )
+    print(dumps({"count": len(rows), "rows": rows}))
+    return 0
+
+
+def cmd_research_platform_alphas(args: argparse.Namespace) -> int:
+    rows = wqb_bridge.filter_alphas(
+        _config(),
+        status=args.status,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        min_sharpe=args.min_sharpe,
+        min_fitness=args.min_fitness,
+        max_turnover=args.max_turnover,
+        order=args.order,
+        limit=args.limit,
+    )
+    print(dumps({"count": len(rows), "rows": rows}))
+    return 0
+
+
 def cmd_research_discover(args: argparse.Namespace) -> int:
     config = _config()
     rows = []
@@ -2049,6 +2100,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_research_brief.add_argument("--max-submit", type=int, default=8)
     p_research_brief.add_argument("--neutralization", default="NONE")
     p_research_brief.set_defaults(func=cmd_research_brief)
+
+    p_platform_datasets = research_sub.add_parser(
+        "platform-datasets", help="Filtered platform dataset search via wqb"
+    )
+    p_platform_datasets.add_argument("--region", default="USA")
+    p_platform_datasets.add_argument("--delay", type=int, default=1)
+    p_platform_datasets.add_argument("--universe", default="TOP3000")
+    p_platform_datasets.add_argument("--category")
+    p_platform_datasets.add_argument("--search")
+    p_platform_datasets.add_argument("--theme", action="store_true", default=None)
+    p_platform_datasets.add_argument("--min-coverage", type=float)
+    p_platform_datasets.add_argument("--max-alpha-count", type=int)
+    p_platform_datasets.add_argument("--limit", type=int, default=20)
+    p_platform_datasets.set_defaults(func=cmd_research_platform_datasets)
+
+    p_platform_fields = research_sub.add_parser(
+        "platform-fields", help="Filtered platform field search via wqb"
+    )
+    p_platform_fields.add_argument("--region", default="USA")
+    p_platform_fields.add_argument("--delay", type=int, default=1)
+    p_platform_fields.add_argument("--universe", default="TOP3000")
+    p_platform_fields.add_argument("--search")
+    p_platform_fields.add_argument("--dataset-id")
+    p_platform_fields.add_argument("--type", default="MATRIX")
+    p_platform_fields.add_argument("--min-coverage", type=float)
+    p_platform_fields.add_argument("--limit", type=int, default=50)
+    p_platform_fields.set_defaults(func=cmd_research_platform_fields)
+
+    p_platform_alphas = research_sub.add_parser(
+        "platform-alphas", help="Filter platform alpha history via wqb"
+    )
+    p_platform_alphas.add_argument("--status", default="UNSUBMITTED")
+    p_platform_alphas.add_argument("--region")
+    p_platform_alphas.add_argument("--delay", type=int)
+    p_platform_alphas.add_argument("--universe")
+    p_platform_alphas.add_argument("--min-sharpe", type=float)
+    p_platform_alphas.add_argument("--min-fitness", type=float)
+    p_platform_alphas.add_argument("--max-turnover", type=float)
+    p_platform_alphas.add_argument("--order", default="-dateCreated")
+    p_platform_alphas.add_argument("--limit", type=int, default=20)
+    p_platform_alphas.set_defaults(func=cmd_research_platform_alphas)
 
     p_research_discover = research_sub.add_parser(
         "discover", help="Find datasets from an idea, forum post or paper"
