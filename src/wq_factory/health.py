@@ -18,7 +18,7 @@ from .db.quota import latest_quota
 from .logging import get_logger
 from .notifications import alert
 from .platform.client import recent_platform_429
-from .policies import quota_feedback
+from .policies import platform_rules, quota_feedback
 from .utils.json import dumps
 from .utils.time import date_local, parse_iso, utc_now, utc_now_iso
 
@@ -294,6 +294,10 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "stuck_jobs": _stuck_jobs(config, hours=2.0),
         "sim_cooldown": _sim_cooldown(config),
         "local_gate": _local_gate_facts(config),
+        "platform_rules": platform_rules.staleness(
+            config,
+            max_age_days=float(config.get("platform_rules.max_age_days", 30)),
+        ),
         "candidates": candidates,
         "alphas": alphas,
         "simulated_without_eval": _simulated_without_eval(config),
@@ -421,6 +425,16 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
                 "code": "submissions_rejected",
                 "message": f"{rejected} submission rejections in 24h"
                 + (f": {reasons}" if reasons else ""),
+            }
+        )
+    rules = facts.get("platform_rules") or {}
+    if rules.get("stale"):
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "platform_rules_stale",
+                "message": "platform documentation may be out of date: "
+                + "; ".join(rules.get("issues") or []),
             }
         )
     quota = facts.get("quota") or {}

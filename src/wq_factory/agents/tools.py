@@ -217,6 +217,7 @@ ALLOWED_TOOLS: dict[str, list[str]] = {
         "tail_log",
         "get_job",
         "get_health_history",
+        "search_docs",
     ],
 }
 

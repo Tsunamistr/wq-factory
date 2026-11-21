@@ -532,3 +532,8 @@ health:
   # the deterministic kernel fixes.
   doctor_actions_enabled: false
   max_actions_per_run: 3
+
+platform_rules:
+  # Warn when the platform-documentation snapshot is older than this. Live
+  # /check payloads remain the source of truth; this only prompts a re-read.
+  max_age_days: 30

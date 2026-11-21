@@ -697,6 +697,23 @@ def cmd_health_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_health_rules(args: argparse.Namespace) -> int:
+    from .policies import platform_rules
+
+    config = load_config()
+    if args.refresh:
+        payload = platform_rules.refresh(
+            config, notes="reviewed via `wq health rules --refresh`"
+        )
+    else:
+        payload = platform_rules.staleness(
+            config, max_age_days=float(config.get("platform_rules.max_age_days", 30))
+        )
+    import json as _json
+
+    print(_json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
 def cmd_llm_status(args: argparse.Namespace) -> int:
     from .llm.schedule import status
 
@@ -1861,6 +1878,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_health_check.add_argument("--agent", action="store_true", help="Also run the wq-doctor agent")
     p_health_check.add_argument("--fix", action="store_true", help="Apply safe automatic fixes")
     p_health_check.set_defaults(func=cmd_health_check)
+    p_health_rules = health_sub.add_parser(
+        "rules", help="Platform documentation rule freshness"
+    )
+    p_health_rules.add_argument("--refresh", action="store_true")
+    p_health_rules.set_defaults(func=cmd_health_rules)
 
     p_llm = sub.add_parser("llm", help="LLM peak/off-peak pricing schedule")
     llm_sub = p_llm.add_subparsers(dest="llm_command", required=True)
