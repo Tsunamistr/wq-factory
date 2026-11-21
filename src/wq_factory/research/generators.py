@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
@@ -513,6 +514,12 @@ def _seed_field_id(
 
 
 def _count_operators(expression: str, known_operators: set[str]) -> int:
+    """Unique operators for general generation.
+
+    The Power Pool rule counts total operators including repeats; that stricter
+    check lives in ``research.themes.power_pool_shape`` and only filters
+    theme-shaped candidates. Non-PP research may legitimately exceed it.
+    """
     return len(identifiers(expression) & known_operators)
 
 

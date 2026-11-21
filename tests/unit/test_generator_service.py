@@ -98,4 +98,4 @@ def test_enqueue_is_idempotent_and_audited(config, monkeypatch):
     assert rows
     assert all(row["source"] == "generator" for row in rows)
     assert all(row["dataset_id"] == "ds" for row in rows)
-    assert all("generator=first_order" in row["hypothesis"] for row in rows)
+    assert all("generator=" in row["hypothesis"] for row in rows)

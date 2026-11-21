@@ -31,6 +31,7 @@ from ..policies import quota_feedback, runtime_control
 from ..research.feedback import dataset_feedback
 from ..research.fields import scan_fields
 from ..research.zero_fields import build_zero_field_items, zero_usage_fields
+from .workshop import build_workshop_items
 from ..research.generators import (
     DEFAULT_GENERATORS,
     generate,
@@ -318,6 +319,27 @@ def generate_for_dataset(
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Zero-field generation failed for %s: %s", dataset_id, exc)
+
+    if bool(config.get("research.workshop_templates", True)):
+        try:
+            workshop_items = build_workshop_items(
+                fields=inputs["fields"],
+                settings=inputs["settings"],
+                dataset_id=dataset_id,
+                region=region,
+                known_operators=inputs["known_operators"],
+                operator_specs=inputs["operator_specs"],
+                limit=int(config.get("research.workshop_limit", 6)),
+                max_operators=int(config.get("research.generator_max_operators", 8)),
+                max_fields=int(config.get("research.generator_max_fields", 3)),
+            )
+            if workshop_items:
+                items = (workshop_items + items)[: max(effective_limit, len(workshop_items))]
+                logger.info(
+                    "Workshop templates dataset=%s items=%s", dataset_id, len(workshop_items)
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Workshop templates failed for %s: %s", dataset_id, exc)
 
     context = {
         "field_count": len(inputs["fields"]),

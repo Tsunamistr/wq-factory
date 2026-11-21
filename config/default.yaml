@@ -287,6 +287,17 @@ research:
   # Prefer single-dataset Alphas that also use an unused datafield (the platform
   # rewards zero-usage fields and they are a cheap orthogonal signal).
   zero_field_enabled: true
+  # The forum workshop's T1-T7 template bank (ratio, gap, delta, corr, std, trend).
+  workshop_templates: true
+  workshop_limit: 6
+  # USA -> GLB transfer of validated signals (forum workshop path A).
+  transfer_enabled: true
+  transfer_limit: 4
+  transfer_variants: 1
+  transfer_min_sharpe: 1.3
+  transfer_min_fitness: 0.6
+  transfer_max_children: 2
+  transfer_priority: 42
   zero_field_limit: 4
   zero_field_min_coverage: 0.6
   # Datasets the active theme explicitly rules out.

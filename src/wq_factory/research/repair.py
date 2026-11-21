@@ -548,6 +548,14 @@ def run_repair(config: Config, limit: int = 5) -> int:
     added += run_champion_mutation(
         config, limit=int(config.get("research.champion_limit", 8))
     )
+    try:
+        from .transfer import run_region_transfer
+
+        added += run_region_transfer(
+            config, limit=int(config.get("research.transfer_limit", 4))
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Region transfer failed: %s", exc)
     if not bool(config.get("research.repair_enabled", True)):
         return added
     near_misses = find_near_misses(config, limit=limit)
