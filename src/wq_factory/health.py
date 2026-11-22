@@ -65,6 +65,33 @@ def _last_sim_job_at(config: Config) -> str | None:
     return row["t"] if row else None
 
 
+def _candidate_new(config: Config, hours: float = 1.0) -> int:
+    """Candidates created in the recent window (research supply)."""
+    cutoff = (utc_now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM expression_candidates WHERE created_at >= ?",
+            (cutoff,),
+        ).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
+def _sim_completions(config: Config, hours: float = 1.0) -> int:
+    """Simulation jobs that actually finished in the recent window.
+
+    ``sim_active`` can be non-zero while every in-flight request is a zombie,
+    so throughput needs its own signal.
+    """
+    cutoff = (utc_now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE job_type LIKE 'SIMULATE%' "
+            "AND status = 'SUCCEEDED' AND finished_at >= ?",
+            (cutoff,),
+        ).fetchone()
+    return int(row["n"] or 0) if row else 0
+
+
 def _simulated_without_eval(config: Config) -> int:
     """Simulated alphas that still need a check.
 
@@ -301,6 +328,8 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "candidates": candidates,
         "alphas": alphas,
         "simulated_without_eval": _simulated_without_eval(config),
+        "sim_completions_1h": _sim_completions(config, hours=1.0),
+        "candidate_new_1h": _candidate_new(config, hours=1.0),
         "last_sim_job_at": last_sim,
         "last_sim_age_seconds": (
             (utc_now() - last_sim_dt).total_seconds() if last_sim_dt else None
@@ -364,6 +393,27 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
     ):
         issues.append(
             {"severity": "warning", "code": "sim_starved", "message": f"{candidate_new} NEW candidates but no active simulation jobs"}
+        )
+    completions = int(facts.get("sim_completions_1h") or 0)
+    if (
+        not facts.get("paused")
+        and not cooldown.get("active")
+        and completions == 0
+        and last_sim_age is not None
+        and last_sim_age > 3600
+        and (sim_active > 0 or candidate_new > 0)
+    ):
+        issues.append(
+            {
+                "severity": "warning",
+                "code": "sim_pipeline_stalled",
+                "message": (
+                    f"no simulation finished in the last hour "
+                    f"(active={sim_active}, NEW={candidate_new}, "
+                    f"last activity {int(last_sim_age)}s ago); check for stalled "
+                    "platform jobs or exhausted candidate supply"
+                ),
+            }
         )
     if sim_active == 0 and candidate_new == 0 and last_sim_age is not None and last_sim_age > 900:
         issues.append(
