@@ -182,3 +182,33 @@ def test_slot_release_grace_delays_next_submit():
     _wait_submit_gap(0, 0.25)
     assert time.monotonic() - started >= 0.2
 
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def json(self) -> dict:
+        return self._payload
+
+
+def test_stalled_simulation_progress_is_detected(config, monkeypatch):
+    from wq_factory.jobs.sim_worker import SimWorker
+
+    config.data.setdefault("simulation", {})["stall_seconds"] = 60
+    worker = SimWorker(config)
+    job_id = worker.queue.enqueue(JOB_SIMULATE_SINGLE, {"expression": "rank(close)"})
+    job = {"id": job_id, "job_type": JOB_SIMULATE_SINGLE, "platform_location": None}
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(
+        "wq_factory.jobs.sim_worker.time.time", lambda: clock["now"]
+    )
+
+    # First observation starts the tracker; a moving progress resets it.
+    assert worker._stalled(job, _FakeResponse({"progress": 0.1})) is False
+    clock["now"] = 1030.0
+    assert worker._stalled(job, _FakeResponse({"progress": 0.1})) is False
+    clock["now"] = 1031.0
+    assert worker._stalled(job, _FakeResponse({"progress": 0.2})) is False
+    clock["now"] = 1092.0
+    assert worker._stalled(job, _FakeResponse({"progress": 0.2})) is True

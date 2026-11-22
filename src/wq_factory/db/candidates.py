@@ -79,6 +79,60 @@ def add_candidates(
     return added
 
 
+def candidate_hash(expression: str, settings: dict[str, Any] | None) -> str:
+    """Hash exactly the way ``add_candidates`` does."""
+    text = normalize_known_named_params(str(expression or "").strip())
+    return expression_hash(normalize_expression(text), canonical_settings(settings or {}))
+
+
+def existing_hashes(config: Config, hashes: list[str]) -> set[str]:
+    """Return which expression hashes already occupy the candidate table.
+
+    The table has a UNIQUE index on ``expression_hash`` and keeps every
+    historical row, including rejected ones, so a generator that re-emits the
+    same expressions adds nothing. Callers use this to skip known hashes and
+    keep looking deeper in their candidate pool.
+    """
+    values = [value for value in dict.fromkeys(hashes) if value]
+    found: set[str] = set()
+    if not values:
+        return found
+    with connection(config) as conn:
+        chunk_size = 400
+        for start in range(0, len(values), chunk_size):
+            chunk = values[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT expression_hash FROM expression_candidates "
+                f"WHERE expression_hash IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            found.update(str(row["expression_hash"]) for row in rows)
+    return found
+
+
+def filter_existing(
+    config: Config, items: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop candidate items whose expression/settings pair already exists."""
+    if not items:
+        return []
+    keys: list[str | None] = []
+    for item in items:
+        try:
+            keys.append(
+                candidate_hash(item.get("expression") or "", item.get("settings") or {})
+            )
+        except Exception:  # noqa: BLE001 - invalid items are dropped by add_candidates
+            keys.append(None)
+    present = existing_hashes(config, [key for key in keys if key])
+    return [
+        item
+        for item, key in zip(items, keys)
+        if key is not None and key not in present
+    ]
+
+
 def count_new(config: Config) -> int:
     with connection(config) as conn:
         row = conn.execute("SELECT COUNT(*) AS n FROM expression_candidates WHERE status = 'NEW'").fetchone()

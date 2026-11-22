@@ -21,7 +21,7 @@ import time
 from typing import Any, Sequence
 
 from ..config import Config
-from ..db.candidates import add_candidates, count_new
+from ..db.candidates import add_candidates, count_new, filter_existing
 from ..expressions.arity import build_specs
 from ..logging import get_logger
 from ..platform.client import PlatformClient
@@ -246,38 +246,73 @@ def generate_for_dataset(
     )
     if buffer_remaining is not None:
         effective_limit = max(1, min(effective_limit, buffer_remaining))
-    items = generate(
-        fields=inputs["fields"],
-        seed_expressions=seed_expressions,
-        known_operators=inputs["known_operators"],
-        operator_specs=inputs["operator_specs"],
-        settings=inputs["settings"],
-        region=str(region or "USA").upper(),
-        dataset_id=dataset_id,
-        generators=generators,
-        focus_fields=focus_fields,
-        rationale=effective_rationale,
-        limit=effective_limit,
-        pool_size=int(config.get("research.generator_pool_size", 600)),
-        per_field=int(config.get("research.generator_per_field", 4)),
-        per_family=int(config.get("research.generator_per_family", 3)),
-        per_pattern=int(config.get("research.generator_per_pattern", 2)),
-        per_generator=int(config.get("research.generator_per_generator", 2)),
-        max_operators=int(config.get("research.generator_max_operators", 8)),
-        max_fields=int(config.get("research.generator_max_fields", 3)),
-        windows=windows or config.get("research.generator_windows") or None,
-        extended_groups=(
-            bool(config.get("research.generator_extended_groups", False))
-            if extended_groups is None
-            else bool(extended_groups)
-        ),
-        feedback=inputs["feedback"],
-        history=inputs["history"],
-        seed_per_field=int(config.get("research.generator_seed_per_field", 2)),
-        seed=seed,
-        custom_priority=priority,
-        max_ladder_order=int(config.get("research.order_ladder_max_order", 1)),
+    # The candidate table keeps every historical expression behind a UNIQUE
+    # hash index, so a deterministic generator that always emits its top-N
+    # scores adds nothing once those rows exist. Oversample a much deeper pool
+    # and drop expressions that were already tried, retrying with different
+    # score jitter until the requested number of genuinely new items is met.
+    oversample = max(1, int(config.get("research.generator_oversample", 6)))
+    tries = max(1, int(config.get("research.generator_oversample_tries", 3)))
+    generator_max_batch = int(config.get("research.generator_max_batch", 1000))
+    pool_limit = min(
+        generator_max_batch, max(effective_limit, effective_limit * oversample)
     )
+    pool_size = max(
+        int(config.get("research.generator_pool_size", 600)), pool_limit * 8
+    )
+    base_seed = int(seed or time.time())
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _generate_once(pool_seed: int) -> list[dict[str, Any]]:
+        return generate(
+            fields=inputs["fields"],
+            seed_expressions=seed_expressions,
+            known_operators=inputs["known_operators"],
+            operator_specs=inputs["operator_specs"],
+            settings=inputs["settings"],
+            region=str(region or "USA").upper(),
+            dataset_id=dataset_id,
+            generators=generators,
+            focus_fields=focus_fields,
+            rationale=effective_rationale,
+            limit=pool_limit,
+            pool_size=pool_size,
+            per_field=int(config.get("research.generator_per_field", 4)),
+            per_family=int(config.get("research.generator_per_family", 3)),
+            per_pattern=int(config.get("research.generator_per_pattern", 2)),
+            per_generator=int(config.get("research.generator_per_generator", 2)),
+            max_operators=int(config.get("research.generator_max_operators", 8)),
+            max_fields=int(config.get("research.generator_max_fields", 3)),
+            windows=windows or config.get("research.generator_windows") or None,
+            extended_groups=(
+                bool(config.get("research.generator_extended_groups", False))
+                if extended_groups is None
+                else bool(extended_groups)
+            ),
+            feedback=inputs["feedback"],
+            history=inputs["history"],
+            seed_per_field=int(config.get("research.generator_seed_per_field", 2)),
+            seed=pool_seed,
+            custom_priority=priority,
+            max_ladder_order=int(config.get("research.order_ladder_max_order", 1)),
+        )
+
+    for attempt in range(tries):
+        pool_seed = base_seed if attempt == 0 else base_seed + attempt * 7919
+        batch = _generate_once(pool_seed)
+        if dry_run:
+            items = batch
+            break
+        fresh = filter_existing(config, batch)
+        for item in fresh:
+            key = f"{item.get('expression')}|{item.get('settings')}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            items.append(item)
+        if len(items) >= effective_limit:
+            break
 
     if bool(config.get("research.zero_field_enabled", True)):
         try:
@@ -310,7 +345,7 @@ def generate_for_dataset(
                 max_fields=int(config.get("research.generator_max_fields", 3)),
             )
             if zero_items:
-                items = (zero_items + items)[: max(effective_limit, len(zero_items))]
+                items = zero_items + items
                 logger.info(
                     "Zero-field generator dataset=%s zero_fields=%s items=%s",
                     dataset_id,
@@ -334,12 +369,19 @@ def generate_for_dataset(
                 max_fields=int(config.get("research.generator_max_fields", 3)),
             )
             if workshop_items:
-                items = (workshop_items + items)[: max(effective_limit, len(workshop_items))]
+                items = workshop_items + items
                 logger.info(
                     "Workshop templates dataset=%s items=%s", dataset_id, len(workshop_items)
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Workshop templates failed for %s: %s", dataset_id, exc)
+
+    # Final guard: only genuinely new expression/settings pairs are enqueued.
+    # ``add_candidates`` would silently ignore duplicates, which used to make
+    # the whole pipeline look idle.
+    if not dry_run:
+        items = filter_existing(config, items)
+    items = items[:effective_limit]
 
     context = {
         "field_count": len(inputs["fields"]),
@@ -500,7 +542,9 @@ def generate_cross_dataset(
             "primary": primary_dataset,
             "secondary": secondary_dataset,
         }
-    items = items[: max(1, int(limit))]
+    # Cross-dataset expressions are deterministic too; pick the first ones that
+    # have never been tried instead of resubmitting the same head every cycle.
+    items = filter_existing(config, items)[: max(1, int(limit))]
     added = add_candidates(
         config,
         items,

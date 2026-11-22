@@ -90,12 +90,14 @@ def test_enqueue_is_idempotent_and_audited(config, monkeypatch):
         config, dataset_id="ds", generators=["first_order"], limit=3
     )
     assert first["added"] > 0
-    assert second["added"] == 0
+    # A later call may surface deeper pool items that were never tried, but it
+    # must never re-add an expression/settings pair that already exists.
     with connection(config) as conn:
         rows = conn.execute(
-            "SELECT source, dataset_id, hypothesis FROM expression_candidates"
+            "SELECT source, dataset_id, hypothesis, expression_hash FROM expression_candidates"
         ).fetchall()
     assert rows
+    assert len({row["expression_hash"] for row in rows}) == len(rows)
     assert all(row["source"] == "generator" for row in rows)
     assert all(row["dataset_id"] == "ds" for row in rows)
     assert all("generator=" in row["hypothesis"] for row in rows)

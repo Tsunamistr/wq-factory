@@ -92,6 +92,10 @@ class SimWorker:
         self._stop = threading.Event()
         self._local = threading.local()
         self.poll_max_seconds = int(config.get("simulation.poll_max_seconds", 7200))
+        # A simulation whose progress does not move for this long is a platform
+        # zombie: it keeps its concurrency slot forever and starves the queue.
+        self.stall_seconds = int(config.get("simulation.stall_seconds", 2700))
+        self._progress: dict[str, tuple[float, float]] = {}
         self.python_stuck_seconds = int(
             config.get("simulation.python_stuck_seconds", 300)
         )
@@ -115,6 +119,8 @@ class SimWorker:
         retry_after = _retry_after(response)
         if retry_after <= 0:
             return False
+        if self._stalled(job, response):
+            return True
         payload = self._job_payload(job)
         language = str(
             (payload.get("settings") or {}).get("language") or "FASTEXPR"
@@ -195,6 +201,7 @@ class SimWorker:
         return list(dict.fromkeys(ids))
 
     def _handle_failure(self, job: dict[str, Any], exc: Exception) -> None:
+        self._progress.pop(job["id"], None)
         logger.error("Job %s failed: %s", job["id"], exc)
         if isinstance(exc, SimulationRejected):
             self._reject_job(job, str(exc))
@@ -316,6 +323,7 @@ class SimWorker:
         )
 
     def _reject_job(self, job: dict[str, Any], error: str) -> None:
+        self._progress.pop(job["id"], None)
         payload = self._job_payload(job)
         alpha_ids = [payload.get("alpha_id")] if payload.get("alpha_id") else []
         alpha_ids.extend(item.get("alpha_id") for item in (payload.get("items") or []))
@@ -371,6 +379,64 @@ class SimWorker:
         job["platform_job_id"] = location.rstrip("/").split("/")[-1]
         self.queue.set_platform_location(job["id"], location)
 
+    def _stalled(self, job: dict[str, Any], response) -> bool:
+        """Detect a simulation whose reported progress never advances.
+
+        The platform occasionally accepts a multi-simulation but never starts
+        its children (the parent stays at ``{"progress": 0.1}`` with no
+        ``children``). Such a request holds a concurrency slot indefinitely.
+        Cancel it after ``simulation.stall_seconds`` and either split the batch
+        into single simulations or requeue the single one.
+        """
+        progress: float | None = None
+        try:
+            data = response.json() or {}
+        except Exception:  # noqa: BLE001
+            data = {}
+        if isinstance(data, dict):
+            raw = data.get("progress")
+            try:
+                progress = float(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                progress = None
+        now = time.time()
+        previous = self._progress.get(job["id"])
+        if progress is None:
+            self._progress.pop(job["id"], None)
+            return False
+        if previous is None or previous[0] != progress:
+            self._progress[job["id"]] = (progress, now)
+            return False
+        if now - previous[1] < self.stall_seconds:
+            return False
+
+        self._progress.pop(job["id"], None)
+        location = job.get("platform_location")
+        if location:
+            self.client().cancel_simulation(location)
+        self.queue.clear_platform_location(job["id"])
+        job["platform_location"] = None
+        job["platform_job_id"] = None
+        reason = (
+            f"platform simulation stalled at progress={progress} for "
+            f"{self.stall_seconds}s"
+        )
+        logger.warning("Job %s stalled; canceled: %s", job["id"], reason)
+        if job["job_type"] == JOB_SIMULATE_BATCH and self.config.get(
+            "simulation.fallback_to_single", True
+        ):
+            self._fallback_batch(job, reason)
+        else:
+            self.queue.mark_failed(
+                job["id"],
+                reason,
+                retry=True,
+                retry_delay_seconds=int(
+                    self.config.get("simulation.rate_limit_retry_seconds", 600)
+                ),
+            )
+        return True
+
     def _poll_and_finalize(self, job: dict[str, Any], location: str) -> None:
         response = self.client().get_simulation(location)
         if self._mark_waiting_from(job, response):
@@ -400,6 +466,7 @@ class SimWorker:
         if local_alpha_id:
             mark_simulated(self.config, local_alpha_id, alpha_id, details, job_id=job["id"])
             mark_by_alpha(self.config, local_alpha_id, "SIMULATED")
+        self._progress.pop(job["id"], None)
         self.queue.mark_succeeded(
             job["id"],
             {"platform_alpha_id": alpha_id, "alpha": details},
@@ -455,10 +522,12 @@ class SimWorker:
                 used.add(local_id)
             results.append({"platform_alpha_id": platform_alpha_id, "alpha": details})
 
+        self._progress.pop(job["id"], None)
         self.queue.mark_succeeded(job["id"], {"results": results})
         logger.info("Batch job %s completed with %s alphas", job["id"], len(results))
 
     def _fallback_batch(self, job: dict[str, Any], error: str) -> None:
+        self._progress.pop(job["id"], None)
         payload = self._job_payload(job)
         items = payload.get("items") or []
         settings = payload.get("settings", {})

@@ -75,7 +75,10 @@ simulation:
   # Risk-model multi-simulations routinely take 4-6 hours when the platform
   # is degraded. Timing them out at 2h abandoned finished work and leaked
   # platform slots on every retry.
-  poll_max_seconds: 28800
+  poll_max_seconds: 10800
+  # A platform simulation that reports the same progress for this long is a
+  # zombie holding a concurrency slot; cancel it (batches fall back to singles).
+  stall_seconds: 2700
   poll_default_seconds: 10
   min_poll_seconds: 30
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
@@ -376,6 +379,11 @@ research:
   generator_priority: 55
   generator_extended_groups: false
   generator_windows: [5, 22, 66, 120, 240]
+  # Always emit a deeper pool and keep only expressions the candidate table has
+  # never seen. Without this the deterministic top-N repeats forever and the
+  # NEW buffer starves once the first few hundred per dataset are used.
+  generator_oversample: 6
+  generator_oversample_tries: 3
   # Bulk mode: one request may enqueue hundreds of candidates. The global
   # prune and NEW-buffer guard keep this bounded.
   generator_max_batch: 1000
@@ -387,9 +395,9 @@ research:
   # Automatic pool fill inside the research worker. Fill when NEW falls below
   # low; add up to generator_pool_batch, capped at generator_pool_high.
   generator_pool_enabled: true
-  generator_pool_low: 80
-  generator_pool_high: 280
-  generator_pool_batch: 200
+  generator_pool_low: 200
+  generator_pool_high: 800
+  generator_pool_batch: 400
   generator_pool_lease_seconds: 300
   # Idea -> parameterized template -> deterministic expansion.
   idea_template_enabled: true

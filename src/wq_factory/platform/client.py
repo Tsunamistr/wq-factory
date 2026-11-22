@@ -69,14 +69,17 @@ def _hourly_slot(max_per_hour: float) -> None:
 
 
 def note_rate_limit(response) -> None:
-    """Record the platform's hourly request budget from response headers."""
+    """Record the platform's hourly request budget from response headers.
+
+    Only the explicit ``*-Hour`` headers describe the shared hourly budget.
+    Plain ``RateLimit-Limit`` / ``RateLimit-Remaining`` are per-endpoint,
+    usually per-second limits (e.g. ``1`` request/second for data-fields), so
+    treating them as hourly made every fast request look like a quota
+    exhaustion.
+    """
     global _LAST_RATE_LOG
-    limit = response.headers.get("X-RateLimit-Limit-Hour") or response.headers.get(
-        "RateLimit-Limit"
-    )
-    remaining = response.headers.get(
-        "X-RateLimit-Remaining-Hour"
-    ) or response.headers.get("RateLimit-Remaining")
+    limit = response.headers.get("X-RateLimit-Limit-Hour")
+    remaining = response.headers.get("X-RateLimit-Remaining-Hour")
     if limit is None or remaining is None:
         return
     try:
