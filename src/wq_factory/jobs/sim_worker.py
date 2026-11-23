@@ -212,6 +212,14 @@ class SimWorker:
             or "CONCURRENT_SIMULATION_LIMIT_EXCEEDED" in text
             or "RATE_LIMIT" in text
         )
+        if "UNKNOWN VARIABLE" in text or "UNKNOWN FIELD" in text:
+            # The expression references a field that does not exist in this
+            # region. Resubmitting can never succeed and a batch fallback would
+            # waste one slot per child.
+            self._reject_job(job, str(exc))
+            self.queue.mark_failed(job["id"], str(exc), retry=False)
+            logger.warning("Job %s rejected: unknown field in expression", job["id"])
+            return
         if rate_limited:
             # A 429 is a platform-capacity signal, not a bad expression. Block
             # new submissions for a while and defer the job without spending
@@ -422,10 +430,12 @@ class SimWorker:
             f"{self.stall_seconds}s"
         )
         logger.warning("Job %s stalled; canceled: %s", job["id"], reason)
-        if job["job_type"] == JOB_SIMULATE_BATCH and self.config.get(
-            "simulation.fallback_to_single", True
-        ):
-            self._fallback_batch(job, reason)
+        if job["job_type"] == JOB_SIMULATE_BATCH:
+            # Splitting a stalled batch into eight singles multiplies the slot
+            # usage by eight and usually stalls them too. Put the expressions
+            # back in the NEW pool with a priority penalty instead.
+            self._requeue_exhausted(job, reason)
+            self.queue.mark_failed(job["id"], reason, retry=False)
         else:
             self.queue.mark_failed(
                 job["id"],
@@ -492,15 +502,23 @@ class SimWorker:
             raise ValueError(f"Batch simulation returned no children: {data}")
 
         details_list: list[tuple[str, dict[str, Any]]] = []
-        for location in self._child_locations(children):
+        failed_children: list[tuple[int, dict[str, Any]]] = []
+        for index, location in enumerate(self._child_locations(children)):
             child_response = self.client().get_simulation(location)
             if self._mark_waiting_from(job, child_response):
                 return
             child_data = child_response.json()
             alpha_id = child_data.get("alpha")
             if not alpha_id:
-                raise ValueError(f"Child simulation returned no alpha: {child_data}")
+                # One bad child must not throw away the seven good results.
+                failed_children.append((index, child_data))
+                continue
             details_list.append((alpha_id, self.client().get_alpha(alpha_id)))
+        if not details_list:
+            raise ValueError(
+                f"All child simulations failed: "
+                f"{[data for _, data in failed_children[:2]]}"
+            )
 
         payload = self._job_payload(job)
         items = payload.get("items") or []
@@ -522,9 +540,31 @@ class SimWorker:
                 used.add(local_id)
             results.append({"platform_alpha_id": platform_alpha_id, "alpha": details})
 
+        for index, child_data in failed_children:
+            item = items[index] if index < len(items) else None
+            local_id = (item or {}).get("alpha_id")
+            message = str(child_data.get("message") or child_data.get("status") or "failed")
+            if local_id:
+                set_alpha_status(
+                    self.config,
+                    local_id,
+                    "REJECTED",
+                    decision="kill",
+                    decision_reason=f"platform child failed: {message}"[:400],
+                )
+                mark_by_alpha(self.config, local_id, "REJECTED")
+            results.append({"alpha_id": local_id, "error": message[:300]})
+
         self._progress.pop(job["id"], None)
-        self.queue.mark_succeeded(job["id"], {"results": results})
-        logger.info("Batch job %s completed with %s alphas", job["id"], len(results))
+        self.queue.mark_succeeded(
+            job["id"], {"results": results, "failed": len(failed_children)}
+        )
+        logger.info(
+            "Batch job %s completed with %s alphas (%s children failed)",
+            job["id"],
+            len(details_list),
+            len(failed_children),
+        )
 
     def _fallback_batch(self, job: dict[str, Any], error: str) -> None:
         self._progress.pop(job["id"], None)

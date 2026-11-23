@@ -85,15 +85,16 @@ OUTER_TS_OPS: tuple[str, ...] = ("ts_zscore", "ts_rank", "ts_mean")
 
 # Common groups that exist in every supported region.  Bucket expressions make
 # the grouping self-contained and do not rely on region-specific data fields.
+# ``cap`` exists in every region we trade; ``assets`` / ``debt`` only exist in
+# USA, so grouping on them made whole GLB multi-simulations fail with
+# "Attempted to use unknown variable 'assets'".
 COMMON_GROUPS: tuple[str, ...] = (
     "market",
     "sector",
     "industry",
     "subindustry",
     "bucket(rank(cap), range='0.1, 1, 0.1')",
-    "bucket(rank(assets), range='0.1, 1, 0.1')",
     "bucket(group_rank(cap, sector), range='0.1, 1, 0.1')",
-    "bucket(group_rank(assets, sector), range='0.1, 1, 0.1')",
     "bucket(rank(ts_std_dev(returns, 20)), range='0.1, 1, 0.1')",
     "bucket(rank(close * volume), range='0.1, 1, 0.1')",
 )

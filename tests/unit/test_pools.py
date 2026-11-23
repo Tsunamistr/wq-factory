@@ -126,3 +126,17 @@ def test_power_pool_description_requires_three_labelled_sections():
     problems = validate_power_pool_description(plain)
     assert any("Rationale for data used" in item for item in problems)
     assert any("Rationale for operators used" in item for item in problems)
+
+
+def test_unavailable_fields_flags_legacy_usa_fields_in_glb():
+    from wq_factory.policies.pools import unavailable_fields
+
+    ops = {"ts_zscore", "group_rank"}
+    assert unavailable_fields("ts_zscore(assets / debt, 20)", "GLB", ops) == [
+        "assets",
+        "debt",
+    ]
+    # USA supports them, so nothing is blocked there.
+    assert unavailable_fields("ts_zscore(assets / debt, 20)", "USA", ops) == []
+    # Dataset fields and standard market fields are not touched.
+    assert unavailable_fields("group_rank(cap, sector)", "GLB", ops) == []

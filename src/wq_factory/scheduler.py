@@ -547,6 +547,19 @@ class Scheduler:
                             reason,
                         )
                         continue
+                from .policies.pools import unavailable_fields
+
+                missing = unavailable_fields(expression, region, operator_names)
+                if missing:
+                    mark_candidate_status(self.config, item["id"], "REJECTED")
+                    logger.info(
+                        "Skipping %s candidate %s: fields not available in %s (%s)",
+                        region,
+                        item["id"],
+                        region,
+                        ", ".join(missing),
+                    )
+                    continue
                 valid_items.append(item)
             if not valid_items:
                 continue

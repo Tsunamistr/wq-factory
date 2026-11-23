@@ -113,6 +113,23 @@ def expression_fields(expression: str, operator_names: set[str]) -> set[str]:
     }
 
 
+# Legacy USA fields that do not exist in other regions. The platform rejects
+# the whole multi-simulation with "Attempted to use unknown variable ...".
+REGION_BLOCKED_FIELDS: dict[str, set[str]] = {
+    "GLB": {"assets", "debt", "cashflow_op"},
+}
+
+
+def unavailable_fields(
+    expression: str, region: str, operator_names: set[str]
+) -> list[str]:
+    """Fields used by ``expression`` that do not exist in ``region``."""
+    blocked = REGION_BLOCKED_FIELDS.get(str(region or "").upper())
+    if not blocked:
+        return []
+    return sorted(expression_fields(expression, operator_names) & blocked)
+
+
 def power_pool_correlation_ok(
     checks: list[dict[str, Any]],
     sharpe: float,
