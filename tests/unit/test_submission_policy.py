@@ -77,3 +77,36 @@ def test_can_submit_respects_limits(config):
             (alpha["id"], utc_now_iso(), utc_now_iso(), utc_now_iso()),
         )
     assert not submission.can_submit(config, "A")[0]
+
+
+def test_pre_screen_rejects_do_not_burn_platform_attempts(config):
+    from wq_factory.db.alphas import create_alpha
+    from wq_factory.db.connection import transaction
+    from wq_factory.policies.submission import attempt_counts
+    from wq_factory.utils.time import utc_now_iso
+
+    alpha = create_alpha(config, "rank(close)", {"region": "USA", "delay": 1})
+    now = utc_now_iso()
+    with transaction(config) as conn:
+        for index in range(5):
+            conn.execute(
+                "INSERT INTO submissions(id, alpha_id, platform_alpha_id, tier, status, "
+                "reject_reason, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    f"SUB-T-{index}",
+                    alpha["id"],
+                    "P1",
+                    "A",
+                    "REJECTED",
+                    "pre-screen blocked: LOW_2Y_SHARPE=1.0",
+                    now,
+                    now,
+                ),
+            )
+        conn.execute(
+            "INSERT INTO submissions(id, alpha_id, platform_alpha_id, tier, status, "
+            "submitted_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            ("SUB-T-PLAT", alpha["id"], "P1", "A", "REJECTED", now, now, now),
+        )
+    # Five local pre-screen rejects are free; only the platform rejection counts.
+    assert attempt_counts(config) == 1

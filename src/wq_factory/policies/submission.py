@@ -60,17 +60,26 @@ def daily_counts(config: Config, now: datetime | None = None) -> dict[str, int]:
 
 
 def attempt_counts(config: Config, now: datetime | None = None) -> int:
-    """Submission attempts today, including rejected ones."""
+    """Submission attempts that actually reached the platform today.
+
+    Pre-screen rejections never hit ``POST /submit``; counting them burned the
+    whole daily budget on locally blocked candidates and left the regular slot
+    with no attempts by mid-day. Only rows with a ``submitted_at`` (or an
+    in-flight SUBMITTING row) count.
+    """
     now = now or local_now().astimezone()
     start = quota.cycle_start(config, now)
     end = quota.next_reset(config, now)
     total = 0
     with connection(config) as conn:
         rows = conn.execute(
-            "SELECT created_at FROM submissions WHERE status IN "
-            "('SUBMITTED','SUBMITTING','REJECTED','DRY_RUN')"
+            "SELECT created_at, status, submitted_at FROM submissions WHERE status IN "
+            "('SUBMITTED','SUBMITTING','REJECTED')"
         ).fetchall()
     for row in rows:
+        if row["status"] == "REJECTED" and row["submitted_at"] is None:
+            # Local pre-screen / gate failure, not a platform attempt.
+            continue
         created = parse_iso(row["created_at"])
         if created is not None and start <= created < end:
             total += 1
