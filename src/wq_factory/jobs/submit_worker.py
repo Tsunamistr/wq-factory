@@ -361,7 +361,11 @@ class SubmitWorker:
             return
 
         exempt = POWER_POOL_EXEMPT_CHECKS if pool == POWER_POOL else set()
-        blocked = blocking_checks(platform_checks, exempt=exempt)
+        blocked = blocking_checks(
+            platform_checks,
+            exempt=exempt,
+            strict_names={"PURE_POWER_POOL_THEME"},
+        )
         if blocked:
             reason = blocking_reason(blocked)
             update_submission(

@@ -292,6 +292,9 @@ research:
     GBR: 0
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
   glb_power_pool_only: true
+  # The platform rejects a GLB Alpha that does not match the active theme
+  # (PURE_POWER_POOL_THEME), so only research datasets listed by the theme.
+  glb_theme_datasets_only: true
   # Prefer single-dataset Alphas that also use an unused datafield (the platform
   # rewards zero-usage fields and they are a cheap orthogonal signal).
   zero_field_enabled: true

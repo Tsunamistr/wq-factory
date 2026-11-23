@@ -25,6 +25,7 @@ def blocking_checks(
     checks: list[dict[str, Any]] | None,
     *,
     exempt: set[str] | None = None,
+    strict_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Checks that clearly fail their metric and should stop a submission.
 
@@ -33,6 +34,7 @@ def blocking_checks(
     (Power Pool tolerates LOW_FITNESS and the regular correlations).
     """
     skip = {str(name).upper() for name in (exempt or ())}
+    strict = {str(name).upper() for name in (strict_names or ())}
     blocked: list[dict[str, Any]] = []
     for check in checks or []:
         name = str(check.get("name") or "")
@@ -42,6 +44,10 @@ def blocking_checks(
             continue
         value = _numeric(check.get("value"))
         if value is None:
+            # Platform-defined structural checks (e.g. PURE_POWER_POOL_THEME)
+            # have no numeric value but are still a hard block.
+            if name.upper() in strict:
+                blocked.append({"name": name, "value": None, "limit": None})
             continue
         blocked.append(
             {
@@ -56,11 +62,14 @@ def blocking_checks(
 def blocking_reason(blocked: list[dict[str, Any]]) -> str:
     parts = []
     for item in blocked:
+        value = item.get("value")
         limit = item.get("limit")
-        if limit is None:
-            parts.append(f"{item['name']}={item['value']:.4f}")
+        if value is None:
+            parts.append(str(item["name"]))
+        elif limit is None:
+            parts.append(f"{item['name']}={value:.4f}")
         else:
-            parts.append(f"{item['name']}={item['value']:.4f} (limit {limit:g})")
+            parts.append(f"{item['name']}={value:.4f} (limit {limit:g})")
     return "pre-screen blocked: " + ", ".join(parts)
 
 

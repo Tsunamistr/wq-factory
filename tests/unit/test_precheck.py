@@ -37,3 +37,13 @@ def test_exempt_checks_are_skipped():
         exempt={"LOW_FITNESS"},
     )
     assert blocked == []
+
+
+def test_strict_structural_check_blocks_even_without_a_value():
+    from wq_factory.evaluation.precheck import blocking_checks
+
+    checks = [{"name": "PURE_POWER_POOL_THEME", "result": "FAIL"}]
+    # Valueless failures are normally ignored (only measured metrics gate).
+    assert blocking_checks(checks) == []
+    blocked = blocking_checks(checks, strict_names={"PURE_POWER_POOL_THEME"})
+    assert blocked and blocked[0]["name"] == "PURE_POWER_POOL_THEME"

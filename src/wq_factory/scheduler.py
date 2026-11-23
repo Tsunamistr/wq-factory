@@ -547,6 +547,22 @@ class Scheduler:
                             reason,
                         )
                         continue
+                if region == "GLB":
+                    from .research.themes import active_theme_datasets
+
+                    theme_datasets = active_theme_datasets(
+                        self.config, region="GLB", delay=int(settings.get("delay") or 1)
+                    )
+                    dataset = str(item.get("dataset_id") or "")
+                    if not theme_datasets or dataset not in theme_datasets:
+                        mark_candidate_status(self.config, item["id"], "REJECTED")
+                        logger.info(
+                            "Skipping GLB candidate %s: dataset %s is not in the active theme",
+                            item["id"],
+                            dataset or "-",
+                        )
+                        continue
+
                 from .policies.pools import unavailable_fields
 
                 missing = unavailable_fields(expression, region, operator_names)

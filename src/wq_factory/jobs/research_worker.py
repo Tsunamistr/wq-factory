@@ -604,6 +604,22 @@ class ResearchWorker:
                     for dataset_id in theme.get("recommended_datasets") or []
                 }
             theme_preferred = theme_cache[theme_key]
+            if (
+                bool(self.config.get("research.glb_theme_datasets_only", True))
+                and str(row["region"]).upper() == "GLB"
+                and theme_preferred
+                and str(row["dataset_id"]) not in theme_preferred
+                and str(row["dataset_id"]) not in allowlist
+                and str(row["dataset_id"]) not in preferred
+            ):
+                row = dict(row)
+                row["_theme_ineligible"] = True
+                skipped_rows.append(row)
+                logger.info(
+                    "Skipping GLB dataset %s: not in the active theme datasets",
+                    row["dataset_id"],
+                )
+                continue
             feedback = dataset_feedback(self.config, row["dataset_id"])
             metrics = feedback.get("metrics") or {}
             evaluated = int(metrics.get("evaluated") or 0)
@@ -645,12 +661,15 @@ class ResearchWorker:
         # survive, reuse the skipped ones instead of returning no candidates.
         min_eligible = int(self.config.get("research.min_eligible_datasets", 5))
         if len(scored_rows) < min_eligible and skipped_rows:
+            reusable = [
+                row for row in skipped_rows if not row.get("_theme_ineligible")
+            ]
             logger.info(
                 "Only %s eligible datasets; reusing %s skipped datasets to avoid starvation",
                 len(scored_rows),
-                len(skipped_rows),
+                len(reusable),
             )
-            scored_rows.extend(skipped_rows)
+            scored_rows.extend(reusable)
         scored_rows.sort(
             key=lambda item: item.get("score", 0)
             + 0.1 * item.get("_feedback_score", 0)

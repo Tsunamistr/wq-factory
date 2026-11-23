@@ -73,12 +73,18 @@ def attempt_counts(config: Config, now: datetime | None = None) -> int:
     total = 0
     with connection(config) as conn:
         rows = conn.execute(
-            "SELECT created_at, status, submitted_at FROM submissions WHERE status IN "
-            "('SUBMITTED','SUBMITTING','REJECTED')"
+            "SELECT created_at, status, submitted_at, reject_reason FROM submissions "
+            "WHERE status IN ('SUBMITTED','SUBMITTING','REJECTED')"
         ).fetchall()
     for row in rows:
-        if row["status"] == "REJECTED" and row["submitted_at"] is None:
-            # Local pre-screen / gate failure, not a platform attempt.
+        reason = str(row["reject_reason"] or "").lower()
+        if (
+            row["status"] == "REJECTED"
+            and row["submitted_at"] is None
+            and not reason.startswith("submission blocked")
+        ):
+            # Local pre-screen / gate failure, not a platform attempt. A
+            # "submission blocked:" row did reach POST /submit and counts.
             continue
         created = parse_iso(row["created_at"])
         if created is not None and start <= created < end:
@@ -157,6 +163,7 @@ def select_candidates(
         )
         SELECT a.id AS local_alpha_id, a.platform_alpha_id, a.expression, a.direction_id,
                a.pool, e.tier, e.quality_score, e.sharpe, e.fitness, e.turnover,
+               json_extract(a.settings_json, '$.region') AS region,
                e.theme_json, e.theme_multiplier,
                e.created_at AS evaluated_at,
                (SELECT c.dataset_id FROM expression_candidates c
@@ -203,6 +210,21 @@ def select_candidates(
         rows = conn.execute(
             query, (rejected_after, max(limit * 10, 50))
         ).fetchall()
+        # A GLB Alpha can only be submitted when it matches the active theme;
+        # the platform otherwise rejects it with PURE_POWER_POOL_THEME after a
+        # real POST /submit attempt. Keep the pool to eligible datasets.
+        from ..research.themes import active_theme_datasets
+
+        glb_theme_datasets = active_theme_datasets(config, region="GLB", delay=1)
+        filtered = []
+        for row in rows:
+            item = dict(row)
+            if str(item.get("region") or "").upper() == "GLB":
+                dataset = str(item.get("dataset_id") or "")
+                if not glb_theme_datasets or dataset not in glb_theme_datasets:
+                    continue
+            filtered.append(item)
+        rows = filtered
         if int(config.get("submission.max_per_dataset_per_day", 1)) > 0:
             start = quota.cycle_start(config)
             end = quota.next_reset(config)

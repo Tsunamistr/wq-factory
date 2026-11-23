@@ -115,6 +115,18 @@ def active_themes(
     return themes
 
 
+def active_theme_datasets(
+    config: Config, *, region: str | None = None, delay: int | None = None
+) -> set[str]:
+    """Datasets recommended by the currently active theme(s)."""
+    return {
+        str(dataset)
+        for theme in active_themes(config, region=region, delay=delay)
+        for dataset in theme.get("recommended_datasets") or []
+        if dataset
+    }
+
+
 def theme_matches(
     theme: dict[str, Any],
     settings: dict[str, Any],
