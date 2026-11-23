@@ -491,9 +491,11 @@ superalpha:
   daily_fallback: true
   daily_fallback_attempts: 3
   daily_fallback_interval_seconds: 10800
-  # The BRAIN submission day rolls at 03:00 US/Eastern, not midnight.
+  # The BRAIN submission day is the US/Eastern calendar day (00:00 ET =
+  # 13:00 CST), the same reset as the simulation quota. The platform's
+  # SUPER_SUBMISSION check is still authoritative in submit_superalpha().
   daily_reset_tz: America/New_York
-  daily_reset_hour: 3
+  daily_reset_hour: 0
   submit_retry_seconds: 900
   # SuperAlpha has its own 3-slot pool on paper, but this account rejects
   # submissions once regular + SuperAlpha in flight reaches 7, so run one

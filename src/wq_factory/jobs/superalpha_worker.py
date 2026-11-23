@@ -107,9 +107,9 @@ class SuperAlphaWorker:
                 if row and row["alpha_id"]:
                     retry_seconds = max(60, int(retry_seconds))
                     # Key by BRAIN day and retry bucket: the previous UTC-date
-                    # key was created before 03:00 ET, so it deduped every
-                    # attempt for the new platform day and the worker retried
-                    # the already-finished job in a tight loop.
+                    # key was created before the ET day rolled, so it deduped
+                    # every attempt for the new platform day and the worker
+                    # retried the already-finished job in a tight loop.
                     bucket = int(now.timestamp() // retry_seconds)
                     key = (
                         f"super-submit:{row['alpha_id']}:"

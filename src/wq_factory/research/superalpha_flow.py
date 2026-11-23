@@ -415,16 +415,20 @@ def evaluate_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
 
 
 def platform_day(config: Config) -> str:
-    """Current BRAIN day.
+    """Current BRAIN submission day.
 
-    The platform day rolls at 03:00 US/Eastern, not midnight. Using midnight
-    made the worker try submissions against the previous day's exhausted quota
-    for three hours every morning.
+    The daily SuperAlpha quota belongs to the BRAIN calendar day in
+    US/Eastern, which rolls at 00:00 ET (13:00 CST), the same boundary as the
+    5000-simulation quota. The previous 03:00 ET assumption kept the factory
+    idling the SuperAlpha slot for three hours every morning even though the
+    platform's own SUPER_SUBMISSION check already reported 0/1 used.
+    ``submit_superalpha`` still treats the platform check as authoritative, so
+    a platform-side change cannot burn the quota.
     """
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 0))
     now = datetime.now(platform_tz)
     if now.hour < reset_hour:
         now -= timedelta(days=1)
@@ -581,11 +585,9 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
         name = str(check.get("name") or "")
         result = str(check.get("result") or "").upper()
         if name == "SUPER_SUBMISSION":
-            if result == "FAIL":
-                return {
-                    "status": "skipped",
-                    "reason": "platform SuperAlpha daily quota not available",
-                }
+            # A per-alpha snapshot taken at check time, not a live counter:
+            # it says PASS 0/1 even right after a submission. The POST
+            # /submit response is the authoritative quota signal.
             continue
         if name in {"SELF_CORRELATION", "PROD_CORRELATION"}:
             continue
@@ -617,6 +619,10 @@ def submit_superalpha(config: Config, alpha_id: str) -> dict[str, Any]:
             "dateSubmitted": final.get("dateSubmitted"),
         }
     reason = str(result.get("reason") or "platform did not enter OS")
+    if result.get("deferred"):
+        # Do not burn a good candidate because the platform's quota is used.
+        _set_variant_status(config, alpha_id, "READY", reason=reason[:400])
+        return {"status": "skipped", "reason": reason}
     _set_variant_status(config, alpha_id, "REJECTED", reason=reason[:400])
     return {"status": "rejected", "reason": reason}
 
@@ -629,6 +635,13 @@ def _post_submit_and_follow(
         "POST", client._url(f"/alphas/{alpha_id}/submit"), timeout=60
     )
     if not (200 <= response.status_code < 300):
+        text = str(getattr(response, "text", "") or "")
+        if re.search(r"daily|quota|limit", text, re.IGNORECASE):
+            return {
+                "submitted": False,
+                "deferred": True,
+                "reason": "platform SuperAlpha daily quota not available",
+            }
         return {
             "submitted": False,
             "reason": f"submission blocked: HTTP {response.status_code}",
@@ -650,6 +663,13 @@ def _post_submit_and_follow(
         if not response.headers.get("Retry-After"):
             break
     if response.status_code >= 400:
+        text = str(getattr(response, "text", "") or "")
+        if re.search(r"daily|quota|limit", text, re.IGNORECASE):
+            return {
+                "submitted": False,
+                "deferred": True,
+                "reason": "platform SuperAlpha daily quota not available",
+            }
         failures: list[str] = []
         try:
             payload = response.json()

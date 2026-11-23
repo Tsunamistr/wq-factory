@@ -551,13 +551,21 @@
       )
       .join("");
 
+    // Show the date whenever a record is not from today, otherwise a 22:15
+    // entry from yesterday looks like it happened today.
+    const todayCst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" }).slice(5);
+    const stamp = (raw) => {
+      const value = String(raw || "--");
+      return value.slice(0, 5) === todayCst ? value.slice(-5) : value;
+    };
+
     const recent = (s.recent || [])
       .slice(0, 3)
       .map((x) => {
         const tone = toneFor(x.status);
         const dot = tone === "good" ? "good" : tone === "warn" ? "warn" : tone === "bad" ? "bad" : "";
         return `<div class="feed-row">
-          <span class="feed-time">${esc((x.submitted_at_cst || x.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-time">${esc(stamp(x.submitted_at_cst || x.created_at_cst))}</span>
           <span class="feed-dot ${dot}"></span>
           <span class="feed-main">
             <span class="feed-title">${esc(x.tier || "?")} · ${esc(x.status || "?")}</span>
@@ -597,7 +605,7 @@
         const tone = toneFor(x.result_status || x.status);
         const dot = tone === "good" ? "good" : tone === "warn" ? "warn" : tone === "bad" ? "bad" : "";
         return `<div class="feed-row">
-          <span class="feed-time">${esc((x.created_at_cst || "--").slice(-5))}</span>
+          <span class="feed-time">${esc(stamp(x.created_at_cst))}</span>
           <span class="feed-dot ${dot}"></span>
           <span class="feed-main">
             <span class="feed-title">${esc(x.result_status || x.status || "?")}</span>
@@ -626,7 +634,7 @@
          <div class="submission-col">
            <div class="big-stat">
              <strong class="${saTone}">${fmt(saTotal)}</strong>
-             <span>/ ${fmt(saMax)} SUPERALPHA TODAY</span>
+             <span>/ ${fmt(saMax)} SUPERALPHA · ${esc((sa.platform_day || "").slice(5) || "--")} ET</span>
            </div>
            ${bar(saPercent, saTone)}
            <div class="subhead">CANDIDATES</div>

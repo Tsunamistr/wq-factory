@@ -664,7 +664,7 @@ def superalpha_daily_count(conn: sqlite3.Connection, config: Config) -> int:
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 0))
     now = datetime.now(platform_tz)
     if now.hour < reset_hour:
         now -= timedelta(days=1)
@@ -721,7 +721,7 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
     from zoneinfo import ZoneInfo
 
     platform_tz = ZoneInfo(str(config.get("superalpha.daily_reset_tz", "America/New_York")))
-    reset_hour = int(config.get("superalpha.daily_reset_hour", 3))
+    reset_hour = int(config.get("superalpha.daily_reset_hour", 0))
     platform_now = datetime.now(platform_tz)
     if platform_now.hour < reset_hour:
         platform_now -= timedelta(days=1)
@@ -759,7 +759,45 @@ def submission(conn: sqlite3.Connection, config: Config) -> dict[str, Any]:
         item["result_status"] = parsed.get("status", "")
         item["reason"] = parsed.get("reason") or _truncate(item.get("error_message"), 160)
         item["created_at_cst"] = cst(item.get("created_at"), "%m-%d %H:%M")
+        item["_sort_at"] = item.get("created_at") or ""
         super_recent.append(item)
+    # A submission made outside a SUPER_SUBMIT job (manual/CLI) still needs to
+    # appear in the recent feed; merge the actual submission timestamps, but
+    # do not duplicate a submission the job feed already shows.
+    job_submitted = [
+        parsed.timestamp()
+        for item in super_recent
+        if item.get("result_status") == "submitted"
+        for parsed in [parse_iso(item.get("created_at") or item.get("_sort_at"))]
+        if parsed is not None
+    ]
+    for row in conn.execute(
+        "SELECT platform_alpha_id, submitted_at FROM superalphas "
+        "WHERE submitted_at IS NOT NULL ORDER BY submitted_at DESC LIMIT 5"
+    ).fetchall():
+        submitted_at = parse_iso(row["submitted_at"])
+        if submitted_at is not None and any(
+            abs(submitted_at.timestamp() - job_ts) <= 600 for job_ts in job_submitted
+        ):
+            continue
+        super_recent.append(
+            {
+                "id": row["platform_alpha_id"],
+                "status": "SUBMITTED",
+                "result_status": "submitted",
+                "reason": "",
+                "created_at_cst": cst(row["submitted_at"], "%m-%d %H:%M"),
+                "_sort_at": row["submitted_at"] or "",
+            }
+        )
+    def _recent_key(item: dict[str, Any]) -> float:
+        parsed = parse_iso(item.get("_sort_at"))
+        return parsed.timestamp() if parsed is not None else 0.0
+
+    super_recent.sort(key=_recent_key, reverse=True)
+    for item in super_recent:
+        item.pop("_sort_at", None)
+    super_recent = super_recent[:5]
 
     return {
         "counts": counts,
