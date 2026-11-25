@@ -416,7 +416,11 @@ class ResearchWorker:
 
             for row in rows:
                 dataset_id = str(row.get("dataset_id") or "")
-                if not dataset_id or dataset_id in seen:
+                if (
+                    not dataset_id
+                    or dataset_id in seen
+                    or dataset_id in self._used_datasets
+                ):
                     continue
                 seen.add(dataset_id)
                 if len(seen) > 3:
@@ -442,10 +446,12 @@ class ResearchWorker:
                     current_new,
                     generated.get("skipped") or "-",
                 )
-                if added > 0:
+                # Rotate across theme datasets instead of re-generating the
+                # same top-scored one every cycle. A saturated dataset is also
+                # marked used so the next fill moves on.
+                self._used_datasets.add(dataset_id)
+                if added > 0 and not need_theme:
                     break
-                if generated.get("skipped") == "no_fields":
-                    self._used_datasets.add(dataset_id)
             if added_total == 0:
                 release_lease(
                     self.config,
