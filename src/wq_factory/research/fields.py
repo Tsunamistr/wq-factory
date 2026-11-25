@@ -9,6 +9,49 @@ from typing import Any
 from ..config import Config
 from ..platform.client import PlatformClient
 
+# Metadata / identifier fields that have high coverage but no signal. They
+# otherwise win the coverage ranking and produce meaningless ratios such as
+# annual_reporting_currency_code / annual_fiscal_month_number.
+_NON_SIGNAL_TOKENS = {
+    "currency",
+    "curr",
+    "crncy",
+    "iso",
+    "fiscal",
+    "reporting",
+    "period",
+    "date",
+    "month",
+    "dt",
+    "time",
+    "timestamp",
+    "code",
+    "flag",
+    "exchange",
+    "country",
+    "sector",
+    "industry",
+    "region",
+    "name",
+    "description",
+    "type",
+    "id",
+}
+
+
+def signal_fields(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop metadata/identifier fields, keeping at least two if possible."""
+    kept = [
+        field
+        for field in fields
+        if not (
+            set(str(field.get("id") or "").lower().split("_"))
+            & _NON_SIGNAL_TOKENS
+        )
+    ]
+    return kept if len(kept) >= 2 else list(fields)
+
+
 _FIELD_CACHE: dict[tuple, tuple[float, list[dict[str, Any]]]] = {}
 _FIELD_CACHE_LOCK = threading.Lock()
 _FIELD_CACHE_TTL = 3600.0

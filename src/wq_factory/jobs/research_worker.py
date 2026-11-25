@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from ..config import Config
-from ..db.candidates import add_candidates, count_new
+from ..db.candidates import add_candidates, count_new, count_new_for_datasets
 from ..db.leases import acquire_lease, recently_researched, release_lease
 from ..expressions.templates import generate_expressions
 from ..logging import get_logger
@@ -23,6 +23,7 @@ from ..research.feedback import dataset_feedback
 from ..research.matrix import dataset_available, scan as scan_matrix
 from ..research.repair import run_repair
 from ..research.themes import (
+    active_theme_datasets,
     active_themes,
     theme_priority_bonus,
     themed_neutralization,
@@ -380,14 +381,34 @@ class ResearchWorker:
             self.config.get("research.generator_pool_lease_seconds", 300)
         )
         current_new = count_new(self.config)
+        # A full buffer of regular USA/EUR candidates must not stop the active
+        # theme from producing. Track the theme's own NEW supply separately.
+        direction = get_active_direction(self.config) or {}
+        theme_datasets: set[str] = set()
+        if direction.get("region"):
+            theme_datasets = active_theme_datasets(
+                self.config,
+                region=str(direction.get("region")),
+                delay=int(direction.get("delay") or 1),
+            )
+        theme_new = (
+            count_new_for_datasets(self.config, theme_datasets)
+            if theme_datasets
+            else 0
+        )
+        theme_low = int(self.config.get("research.theme_pool_low", 120))
+        need_theme = bool(theme_datasets) and theme_new < theme_low
         if (
             not bool(self.config.get("research.generator_pool_enabled", True))
             or pool_batch <= 0
-            or current_new >= pool_low
+            or (current_new >= pool_low and not need_theme)
             or not self._claim_maintenance("generator_pool", lease_seconds)
         ):
             return 0
-        target = min(pool_batch, max(1, pool_high - current_new))
+        if need_theme:
+            target = max(50, min(pool_batch, theme_low - theme_new))
+        else:
+            target = min(pool_batch, max(1, pool_high - current_new))
         added_total = 0
         seen: set[str] = set()
         try:
@@ -604,9 +625,16 @@ class ResearchWorker:
                     for dataset_id in theme.get("recommended_datasets") or []
                 }
             theme_preferred = theme_cache[theme_key]
+            region_upper = str(row["region"]).upper()
+            theme_strict = (
+                region_upper == "GLB"
+                and bool(self.config.get("research.glb_theme_datasets_only", True))
+            ) or (
+                region_upper == "ASI"
+                and bool(self.config.get("research.asi_theme_datasets_only", True))
+            )
             if (
-                bool(self.config.get("research.glb_theme_datasets_only", True))
-                and str(row["region"]).upper() == "GLB"
+                theme_strict
                 and theme_preferred
                 and str(row["dataset_id"]) not in theme_preferred
                 and str(row["dataset_id"]) not in allowlist
@@ -616,7 +644,8 @@ class ResearchWorker:
                 row["_theme_ineligible"] = True
                 skipped_rows.append(row)
                 logger.info(
-                    "Skipping GLB dataset %s: not in the active theme datasets",
+                    "Skipping %s dataset %s: not in the active theme datasets",
+                    region_upper,
                     row["dataset_id"],
                 )
                 continue

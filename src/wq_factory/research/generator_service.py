@@ -29,7 +29,7 @@ from ..platform.settings import merge_settings
 from ..policies.direction import get_active_direction
 from ..policies import quota_feedback, runtime_control
 from ..research.feedback import dataset_feedback
-from ..research.fields import scan_fields
+from ..research.fields import scan_fields, signal_fields
 from ..research.zero_fields import build_zero_field_items, zero_usage_fields
 from .workshop import build_workshop_items
 from ..research.generators import (
@@ -115,6 +115,26 @@ def build_generation_inputs(
         universe=universe,
         limit=max(1, int(max_fields)),
     )
+    # VECTOR-only datasets (model138, parts of analyst69) are invisible to a
+    # MATRIX-only scan; merge them in so vec_avg templates can use them.
+    if str(region or "").upper() == "ASI" or bool(
+        config.get("research.include_vector_fields", False)
+    ):
+        vector_fields = scan_fields(
+            config,
+            dataset_id=dataset_id,
+            region=region,
+            delay=delay,
+            universe=universe,
+            data_type="VECTOR",
+            limit=max(1, int(max_fields)),
+        )
+        by_id = {str(field.get("id")): field for field in fields if field.get("id")}
+        for field in vector_fields:
+            if field.get("id"):
+                by_id.setdefault(str(field["id"]), field)
+        fields = list(by_id.values())
+    fields = signal_fields(fields)
     catalog = _platform_catalog(config)
     known_operators = set(catalog.get("operators") or ())
     history = factor_history(
@@ -125,9 +145,15 @@ def build_generation_inputs(
     )
     feedback = dataset_feedback(config, dataset_id)
     direction = get_active_direction(config) or {}
+    region_key = str(region or "USA").upper()
     configured = str(config.get("research.brief_neutralization", "SLOW_AND_FAST"))
+    # Region-specific starting point from the workshop guidance (ASI: SLOW,
+    # decay 4, max_trade ON) wins over the generic default.
+    region_neutralizations = config.get("research.region_neutralizations") or {}
+    region_neutralization = str(region_neutralizations.get(region_key) or "")
     neutralization = (
-        themed_neutralization(
+        region_neutralization
+        or themed_neutralization(
             config,
             region,
             int(delay),
@@ -136,15 +162,21 @@ def build_generation_inputs(
         )
         or configured
     )
+    region_decay = config.get("research.region_decay") or {}
+    region_max_trade = config.get("research.region_max_trade") or {}
     settings = merge_settings(
         config,
         {
-            "region": str(region or "USA").upper(),
+            "region": region_key,
             "delay": int(delay),
             "universe": universe,
             "neutralization": neutralization,
-            "decay": 0,
+            "decay": int(region_decay.get(region_key) or 0),
             "truncation": config.simulation_defaults.get("truncation", 0.08),
+            "max_trade": str(
+                region_max_trade.get(region_key)
+                or config.simulation_defaults.get("max_trade", "OFF")
+            ),
         },
     )
     return {
@@ -314,6 +346,31 @@ def generate_for_dataset(
         if len(items) >= effective_limit:
             break
 
+    if str(region or "").upper() == "ASI" and bool(
+        config.get("research.asi_templates", True)
+    ):
+        try:
+            from .asi import build_asi_items
+
+            asi_items = build_asi_items(
+                fields=inputs["fields"],
+                settings=inputs["settings"],
+                dataset_id=dataset_id,
+                region=str(region),
+                known_operators=inputs["known_operators"],
+                operator_specs=inputs["operator_specs"],
+                limit=int(config.get("research.asi_template_limit", 8)),
+                max_operators=int(config.get("research.generator_max_operators", 8)),
+                max_fields=int(config.get("research.generator_max_fields", 3)),
+            )
+            if asi_items:
+                items = asi_items + items
+                logger.info(
+                    "ASI templates dataset=%s items=%s", dataset_id, len(asi_items)
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ASI templates failed for %s: %s", dataset_id, exc)
+
     if bool(config.get("research.zero_field_enabled", True)):
         try:
             main_fields = [
@@ -355,7 +412,9 @@ def generate_for_dataset(
         except Exception as exc:  # noqa: BLE001
             logger.warning("Zero-field generation failed for %s: %s", dataset_id, exc)
 
-    if bool(config.get("research.workshop_templates", True)):
+    if bool(config.get("research.workshop_templates", True)) and str(
+        region or ""
+    ).upper() != "ASI":
         try:
             workshop_items = build_workshop_items(
                 fields=inputs["fields"],
@@ -485,13 +544,15 @@ def generate_cross_dataset(
         universe=universe,
         max_fields=12,
     )
-    secondary_fields = scan_fields(
-        config,
-        dataset_id=secondary_dataset,
-        region=region,
-        delay=delay,
-        universe=universe,
-        limit=12,
+    secondary_fields = signal_fields(
+        scan_fields(
+            config,
+            dataset_id=secondary_dataset,
+            region=region,
+            delay=delay,
+            universe=universe,
+            limit=12,
+        )
     )
     first = [str(field["id"]) for field in primary["fields"][:3] if field.get("id")]
     second = [str(field["id"]) for field in secondary_fields[:3] if field.get("id")]

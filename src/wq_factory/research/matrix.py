@@ -42,6 +42,10 @@ def available_pairs(client: PlatformClient, regions: list[str] | None = None) ->
         for universe in universes[:1]:
             for delay in delays[:1]:
                 pairs.append({"region": region, "universe": universe, "delay": delay})
+    if regions:
+        # Respect the caller's priority order (the direction's region first).
+        order = {str(region).upper(): index for index, region in enumerate(regions)}
+        pairs.sort(key=lambda pair: order.get(str(pair["region"]).upper(), 999))
     return pairs
 
 

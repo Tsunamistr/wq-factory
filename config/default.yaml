@@ -280,14 +280,15 @@ research:
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   papers_dir: papers
   explorer_enabled: true
-  # GLB only produces Power Pool-theme candidates (its sub-region checks are
-  # brutal), so the volume goes to USA/EUR where the local gate passes ~25%.
-  region_priority: [USA, EUR, GLB, ASI, DEU, GBR]
+  # Two Power Pool themes are live: GLB/D1 Cluster (to 2026-12-06) and ASI/D1
+  # Power Pool (2026-11-23 to 2026-12-20). Keep GLB first, then ASI, then the
+  # regular USA/EUR flow.
+  region_priority: [GLB, ASI, USA, EUR, DEU, GBR]
   region_cycle_weights:
-    USA: 3
-    EUR: 3
-    GLB: 1
-    ASI: 1
+    GLB: 3
+    ASI: 3
+    USA: 2
+    EUR: 2
     DEU: 1
     GBR: 0
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
@@ -295,6 +296,23 @@ research:
   # The platform rejects a GLB Alpha that does not match the active theme
   # (PURE_POWER_POOL_THEME), so only research datasets listed by the theme.
   glb_theme_datasets_only: true
+  # ASI/D1 Power Pool has the same structural limits, plus Robust Universe
+  # (90%) and Japan Robustness (>=1.0) gates that are never relaxed.
+  asi_power_pool_only: true
+  asi_theme_datasets_only: true
+  # Compact ASI templates from the ASI/D1 workshop (profitability ratio,
+  # double country z-score, revision momentum, short-interest variance,
+  # country x industry neutralization).
+  asi_templates: true
+  asi_template_limit: 8
+  # ASI workshop settings: SLOW neutralization, decay 4, truncation 0.08 and
+  # daily position-change control ON.
+  region_neutralizations:
+    ASI: SLOW
+  region_decay:
+    ASI: 4
+  region_max_trade:
+    ASI: "ON"
   # Prefer single-dataset Alphas that also use an unused datafield (the platform
   # rewards zero-usage fields and they are a cheap orthogonal signal).
   zero_field_enabled: true
@@ -339,8 +357,9 @@ research:
   gating_min_evaluated: 50
   dataset_skip_avg_sharpe: 0.0
   min_eligible_datasets: 5
-  # Prefer newer / less crowded datasets (low alphaCount).
-  max_dataset_alpha_count: 20000
+  # Prefer newer / less crowded datasets, but do not exclude the high-alpha
+  # datasets the ASI workshop explicitly recommends (fundamental23, model26).
+  max_dataset_alpha_count: 100000
   # Ladder is a first-order probe; expand to order 2/3 only for promising fields.
   order_ladder_max_order: 1
   cross_dataset_enabled: true
@@ -423,7 +442,9 @@ research:
   cnhkmcp_python: /home/ubuntu/.local/share/cnhkmcp/venv/bin/python
   producer_interval_seconds: 300
   candidate_low_watermark: 20
-  candidate_high_watermark: 300
+  # Let theme research (ASI/D1 Power Pool) keep producing while the buffer
+  # still holds regular USA/EUR candidates; the generator pool cap is 800.
+  candidate_high_watermark: 800
   # Minimum gap between full scout/hypothesis/engineer LLM briefs. The
   # deterministic generator pool keeps candidates flowing in between.
   llm_brief_interval_seconds: 1800

@@ -517,6 +517,9 @@ class Scheduler:
         glb_theme_only = bool(
             self.config.get("research.glb_power_pool_only", True)
         )
+        asi_theme_only = bool(
+            self.config.get("research.asi_power_pool_only", True)
+        )
         for batch in candidate_batches:
             settings = loads(batch["settings_json"], {}) or {}
             region = str(settings.get("region") or "").upper()
@@ -535,32 +538,49 @@ class Scheduler:
                         arity_errors,
                     )
                     continue
-                if glb_theme_only and region == "GLB":
+                if (glb_theme_only and region == "GLB") or (
+                    asi_theme_only and region == "ASI"
+                ):
                     from .research.themes import power_pool_shape
 
                     ok, reason = power_pool_shape(expression, operator_names)
                     if not ok:
                         mark_candidate_status(self.config, item["id"], "REJECTED")
                         logger.info(
-                            "Skipping GLB candidate %s: not Power Pool shaped (%s)",
+                            "Skipping %s candidate %s: not Power Pool shaped (%s)",
+                            region,
                             item["id"],
                             reason,
                         )
                         continue
-                if region == "GLB":
+                if region in {"GLB", "ASI"}:
                     from .research.themes import active_theme_datasets
 
                     theme_datasets = active_theme_datasets(
-                        self.config, region="GLB", delay=int(settings.get("delay") or 1)
+                        self.config, region=region, delay=int(settings.get("delay") or 1)
                     )
                     dataset = str(item.get("dataset_id") or "")
-                    if not theme_datasets or dataset not in theme_datasets:
+                    strict = bool(
+                        self.config.get(
+                            "research.glb_theme_datasets_only"
+                            if region == "GLB"
+                            else "research.asi_theme_datasets_only",
+                            True,
+                        )
+                    )
+                    # GLB always needs a theme match (the platform rejects
+                    # otherwise); ASI only when the ASI theme is active.
+                    if strict and theme_datasets and dataset not in theme_datasets:
                         mark_candidate_status(self.config, item["id"], "REJECTED")
                         logger.info(
-                            "Skipping GLB candidate %s: dataset %s is not in the active theme",
+                            "Skipping %s candidate %s: dataset %s is not in the active theme",
+                            region,
                             item["id"],
                             dataset or "-",
                         )
+                        continue
+                    if region == "GLB" and strict and not theme_datasets:
+                        mark_candidate_status(self.config, item["id"], "REJECTED")
                         continue
 
                 from .policies.pools import unavailable_fields

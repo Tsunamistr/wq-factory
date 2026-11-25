@@ -135,6 +135,47 @@ themes:
       - analyst10
     source: forum 44522409681815 (2026-10-26)
 
+  - id: ASI_D1_PP_NOV26
+    name: ASI/D1 Power Pool Nov-Dec`26
+    kind: power_pool
+    region: ASI
+    delay: 1
+    universes: [MINVOL1M, MINVOL10M, TOP500]
+    multiplier: 1.0
+    starts: 2026-11-23
+    ends: 2026-12-20
+    requires_power_pool: true
+    # ASI Power Pool keeps the robustness gates: Robust Universe must retain
+    # >=90% of headline Sharpe/returns and Japan Robustness Sharpe must be
+    # >=1.0. Only IS Sharpe (>=1.0), fitness and production correlation are
+    # relaxed for Power Pool.
+    requires_robust_universe: 0.90
+    requires_jpn_sharpe: 1.0
+    requirements: >
+      ASI, Delay 1, Power Pool Alpha, MINVOL1M / MINVOL10M / TOP500.
+      Robust Universe retention >= 90% for Sharpe and returns; Japan
+      Robustness Sharpe >= 1.0; Sub-Universe and turnover 1%-70% still apply.
+      Prefer compact <=8 operator / <=3 field expressions and daily
+      position-change control ON (max_trade=ON).
+    recommended_datasets:
+      - fundamental23
+      - fundamental17
+      - analyst69
+      - model26
+      - model138
+      - shortinterest3
+      - imbalance5
+      - model38
+      - model77
+      - model25
+      - pv1
+      - pv13
+      - pv29
+    excluded_datasets:
+      - analyst15
+      - earnings6
+    source: forum 45233242695703 (2026-11-25)
+
   - id: GLB-CLUSTER-NOV26
     name: GLB/D1 Cluster Alphas Theme
     kind: cluster

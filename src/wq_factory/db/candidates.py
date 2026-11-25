@@ -133,6 +133,28 @@ def filter_existing(
     ]
 
 
+def count_new_for_datasets(
+    config: Config, dataset_ids: set[str] | list[str]
+) -> int:
+    """NEW candidates that belong to the given datasets (theme supply)."""
+    values = [str(value) for value in dict.fromkeys(dataset_ids or []) if value]
+    if not values:
+        return 0
+    total = 0
+    with connection(config) as conn:
+        chunk_size = 400
+        for start in range(0, len(values), chunk_size):
+            chunk = values[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM expression_candidates "
+                f"WHERE status = 'NEW' AND dataset_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchone()
+            total += int(row["n"] or 0)
+    return total
+
+
 def count_new(config: Config) -> int:
     with connection(config) as conn:
         row = conn.execute("SELECT COUNT(*) AS n FROM expression_candidates WHERE status = 'NEW'").fetchone()

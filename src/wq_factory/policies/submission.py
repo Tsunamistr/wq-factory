@@ -215,13 +215,23 @@ def select_candidates(
         # real POST /submit attempt. Keep the pool to eligible datasets.
         from ..research.themes import active_theme_datasets
 
-        glb_theme_datasets = active_theme_datasets(config, region="GLB", delay=1)
+        theme_datasets = {
+            region: active_theme_datasets(config, region=region, delay=1)
+            for region in ("GLB", "ASI")
+        }
         filtered = []
         for row in rows:
             item = dict(row)
-            if str(item.get("region") or "").upper() == "GLB":
-                dataset = str(item.get("dataset_id") or "")
-                if not glb_theme_datasets or dataset not in glb_theme_datasets:
+            region = str(item.get("region") or "").upper()
+            dataset = str(item.get("dataset_id") or "")
+            if region == "GLB":
+                if not theme_datasets["GLB"] or dataset not in theme_datasets["GLB"]:
+                    continue
+            elif region == "ASI":
+                if (
+                    theme_datasets["ASI"]
+                    and dataset not in theme_datasets["ASI"]
+                ):
                     continue
             filtered.append(item)
         rows = filtered
