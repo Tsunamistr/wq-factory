@@ -280,17 +280,21 @@ research:
   knowledge_dir: /home/ubuntu/.local/share/cnhkmcp/venv/lib/python3.12/site-packages/cnhkmcp/knowledge
   papers_dir: papers
   explorer_enabled: true
-  # Two Power Pool themes are live: GLB/D1 Cluster (to 2026-12-06) and ASI/D1
-  # Power Pool (2026-11-23 to 2026-12-20). Keep GLB first, then ASI, then the
-  # regular USA/EUR flow.
-  region_priority: [GLB, ASI, USA, EUR, DEU, GBR]
+  # ASI/D1 Power Pool is the top priority right now. GLB/D1 Cluster remains
+  # second, then the regular USA/EUR flow.
+  region_priority: [ASI, GLB, USA, EUR, DEU, GBR]
   region_cycle_weights:
+    ASI: 5
     GLB: 3
-    ASI: 3
     USA: 2
     EUR: 2
     DEU: 1
     GBR: 0
+  # Subtracted from the candidate priority (lower runs first). This outweighs
+  # the GLB Cluster theme bonus (15), so ASI templates and ASI generators are
+  # claimed before GLB/USA/EUR work.
+  region_priority_bonus:
+    ASI: 40
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
   glb_power_pool_only: true
   # The platform rejects a GLB Alpha that does not match the active theme
@@ -331,6 +335,9 @@ research:
   zero_field_min_coverage: 0.6
   # Datasets the active theme explicitly rules out.
   excluded_datasets: [techindi_model]
+  # Grouping-only datasets (pv1/pv13/pv29 provide country/exchange/sector
+  # groups); they are not signal sources and should not become Alphas.
+  grouping_only_datasets: [pv1, pv13, pv29]
   category_rotation: [analyst, fundamental, model, pv]
   region_universes:
     EUR: TOP2500
@@ -343,10 +350,10 @@ research:
   # the queue when a theme-shaped candidate exists, but it no longer dominates
   # generation.
   region_priority_penalty:
-    USA: 0
-    EUR: 0
+    USA: 10
+    EUR: 10
     GLB: 5
-    ASI: 10
+    ASI: 0
     DEU: 15
     GBR: 25
   exploration_regions: [EUR, GLB, ASI]

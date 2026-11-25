@@ -632,6 +632,16 @@ class ResearchWorker:
                 }
             theme_preferred = theme_cache[theme_key]
             region_upper = str(row["region"]).upper()
+            grouping_only = {
+                str(item).lower()
+                for item in (self.config.get("research.grouping_only_datasets") or [])
+            }
+            if str(row["dataset_id"]).lower() in grouping_only:
+                skipped_rows.append(dict(row))
+                logger.info(
+                    "Skipping grouping-only dataset %s", row["dataset_id"]
+                )
+                continue
             theme_strict = (
                 region_upper == "GLB"
                 and bool(self.config.get("research.glb_theme_datasets_only", True))

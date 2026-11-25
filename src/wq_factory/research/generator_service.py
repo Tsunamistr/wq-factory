@@ -107,6 +107,10 @@ def build_generation_inputs(
     focus_fields: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Read the research context used to condition generation."""
+    if str(region or "").upper() == "ASI":
+        # The workshop's verified fields (anl69_epsl_..., mdl138_vd_3idp) sit
+        # deeper than the top 30; scan a wider pool so they can be selected.
+        max_fields = max(int(max_fields), 200)
     fields = scan_fields(
         config,
         dataset_id=dataset_id,

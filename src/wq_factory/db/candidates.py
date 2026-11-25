@@ -37,6 +37,9 @@ def add_candidates(
     penalty_map = config.get("research.region_priority_penalty") or {}
     if region and isinstance(penalty_map, dict):
         priority = int(priority) + int(penalty_map.get(str(region).upper(), 0) or 0)
+    bonus_map = config.get("research.region_priority_bonus") or {}
+    if region and isinstance(bonus_map, dict):
+        priority = int(priority) - int(bonus_map.get(str(region).upper(), 0) or 0)
     with transaction(config) as conn:
         for item in items:
             expression = str(item.get("expression") or "").strip()

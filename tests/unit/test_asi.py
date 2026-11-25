@@ -47,8 +47,23 @@ def test_asi_templates_are_compact_and_use_country():
         assert item["generator"].startswith("asi_")
     expressions = " ".join(item["expression"] for item in items)
     assert "country" in expressions
-    assert "ts_covariance" in expressions  # T4
+    assert "group_rank" in expressions  # T1 / T3
     assert "group_cartesian_product" in expressions  # T5
+
+
+def test_short_interest_variance_template_is_gated_to_loan_fields():
+    items = build_asi_items(
+        fields=[
+            {"id": "min_loan_rate_p5_twn", "type": "MATRIX", "coverage": 0.8},
+        ],
+        settings={"region": "ASI", "delay": 1},
+        dataset_id="shortinterest3",
+        region="ASI",
+        known_operators=KNOWN,
+        operator_specs={},
+        limit=8,
+    )
+    assert any("ts_covariance" in item["expression"] for item in items)
 
 
 def test_vector_fields_are_wrapped_with_vec_avg():

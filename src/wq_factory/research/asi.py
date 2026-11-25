@@ -26,6 +26,50 @@ from ..expressions.lint import lint_expression
 from ..policies.pools import expression_fields
 from ..research.history import expression_family
 
+# Verified ASI field mappings from the workshop. Exact IDs win; otherwise the
+# first scanned field whose ID contains the token is used. Datasets without an
+# entry fall back to the coverage-ranked fields.
+PREFERRED_FIELDS: dict[str, dict[str, Any]] = {
+    "fundamental23": {
+        "ratio": [("ebit", "assets"), ("ebit", "sales"), ("cashflow_op", "assets")],
+        "single": ["return_equity", "cashflow_op", "ebit"],
+    },
+    "fundamental17": {
+        "ratio": [
+            ("fnd17_qebit", "fnd17_qatq"),
+            ("fnd17_ebit", "fnd17_assets"),
+        ],
+        "single": ["fnd17_qebit", "fnd17_fcfq", "fnd17_qroepct"],
+    },
+    "analyst69": {
+        "single": [
+            "anl69_epsl_best_eeps_cur_yr",
+            "anl69_epsl_best_eeps_nxt_yr",
+            "anl69_best_ebit_4wk_dn",
+        ],
+    },
+    "model26": {
+        "single": [
+            "analyst_revision_primary_earnings_score",
+            "analyst_revision_revenue_score",
+            "global_percentile_score",
+        ],
+    },
+    "model138": {
+        "single": ["mdl138_vd_3idp", "mdl138_vd_4idp", "mdl138_qpdi5_sale_empl"],
+    },
+    "shortinterest3": {
+        "single": [
+            "min_loan_rate_p5_twn",
+            "average_loan_duration_days_p5_twn",
+            "max_loan_rate_p5_twn",
+        ],
+    },
+    "imbalance5": {"single": ["imb5_score"]},
+    "model38": {"single": ["backfill_projected_earnings_fy11"]},
+    "model77": {"single": []},
+}
+
 GROUP = "country"
 WINDOW = 252
 REVISION_WINDOW = 120
@@ -134,8 +178,33 @@ def build_asi_items(
             }
         )
 
-    first = ranked[0]
-    second = ranked[1] if len(ranked) > 1 else None
+    by_id = {str(field.get("id")): field for field in ranked}
+
+    def resolve(name: str) -> dict[str, Any] | None:
+        if name in by_id:
+            return by_id[name]
+        for field_id, field in by_id.items():
+            if name.lower() in field_id.lower():
+                return field
+        return None
+
+    preferred = PREFERRED_FIELDS.get(str(dataset_id), {})
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+    for first_name, second_name in preferred.get("ratio", []):
+        first_field = resolve(str(first_name))
+        second_field = resolve(str(second_name))
+        if first_field is not None and second_field is not None:
+            ratio_pair = (first_field, second_field)
+            break
+    single: dict[str, Any] | None = None
+    for name in preferred.get("single", []):
+        single = resolve(str(name))
+        if single is not None:
+            break
+    if single is None:
+        single = ranked[0]
+
+    first, second = (ratio_pair if ratio_pair else (single, None))
     a = _render(first)
     b = _render(second) if second else None
 
@@ -183,13 +252,19 @@ def build_asi_items(
         used=[str(first.get("id"))],
     )
 
-    # T4: short-interest variance with convex weight shaping.
-    add(
-        f"reverse(group_zscore(ts_covariance({a}, {a}, 22), exchange))",
-        template="T4",
-        mechanism="convex variance shaping by exchange",
-        used=[str(first.get("id"))],
+    # T4: short-interest variance with convex weight shaping. Only meaningful
+    # for loan/short-interest fields, not for arbitrary accounting signals.
+    is_short_interest = str(dataset_id) == "shortinterest3" or any(
+        token in str(first.get("id") or "").lower()
+        for token in ("loan", "short", "borrow")
     )
+    if is_short_interest:
+        add(
+            f"reverse(group_zscore(ts_covariance({a}, {a}, 22), exchange))",
+            template="T4",
+            mechanism="convex variance shaping by exchange",
+            used=[str(first.get("id"))],
+        )
 
     # T5: country x industry neutralization without chained group_neutralize.
     add(
