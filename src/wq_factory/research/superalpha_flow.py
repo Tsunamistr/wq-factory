@@ -42,7 +42,6 @@ SELECTIONS = (
     'own && (in(datacategories, "news"))',
     'own && (in(datacategories, "option"))',
     'own && (in(datacategories, "fundamental"))',
-    "own && (universe_size >= 1000)",
 )
 COMBOS = (
     "1",

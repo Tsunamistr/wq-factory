@@ -204,82 +204,95 @@ def build_asi_items(
     if single is None:
         single = ranked[0]
 
-    first, second = (ratio_pair if ratio_pair else (single, None))
-    a = _render(first)
-    b = _render(second) if second else None
+    # Build several variants per dataset so repeated fills keep producing new
+    # expressions instead of re-emitting the same eight and adding nothing.
+    ratios: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for first_name, second_name in preferred.get("ratio", []):
+        first_field = resolve(str(first_name))
+        second_field = resolve(str(second_name))
+        if first_field is not None and second_field is not None:
+            ratios.append((first_field, second_field))
 
-    # T1: same-currency profitability / efficiency ratio over an annual window.
-    if b:
-        add(
-            f"group_rank({a} / {b}, {GROUP})",
-            template="T1",
-            mechanism="cross-country scale-safe ratio",
-            used=[str(first.get("id")), str(second.get("id"))],
-        )
-        add(
-            f"group_rank(ts_zscore({a} / {b}, {WINDOW}), {GROUP})",
-            template="T1",
-            mechanism="own-history ratio percentile",
-            used=[str(first.get("id")), str(second.get("id"))],
-        )
+    singles: list[dict[str, Any]] = []
+    for name in preferred.get("single", []):
+        field = resolve(str(name))
+        if field is not None and field not in singles:
+            singles.append(field)
+    for pair in ratios:
+        for field in pair:
+            if field not in singles:
+                singles.append(field)
+    if not singles:
+        singles = ranked[:1]
+
+    # T1: same-currency profitability / efficiency ratio, annual and half-year
+    # windows plus a year-over-year improvement variant.
+    for first_field, second_field in ratios[:2]:
+        a = _render(first_field)
+        b = _render(second_field)
+        used = [str(first_field.get("id")), str(second_field.get("id"))]
+        for window in (WINDOW, WINDOW // 2):
+            add(
+                f"group_rank(ts_zscore({a} / {b}, {window}), {GROUP})",
+                template="T1",
+                mechanism=f"own-history ratio percentile ({window}d)",
+                used=used,
+            )
         add(
             f"group_rank(ts_delta(ts_zscore({a} / {b}, {WINDOW}), {WINDOW}), {GROUP})",
             template="T1",
             mechanism="year-over-year ratio improvement",
-            used=[str(first.get("id")), str(second.get("id"))],
+            used=used,
         )
 
-    # T2: double country z-score for the Robust Universe 90% gate.
-    add(
-        f"winsorize(group_zscore(ts_rank(group_zscore(ts_backfill({a}, {WINDOW}), "
-        f"{GROUP}), 20), {GROUP}), std=4)",
-        template="T2",
-        mechanism="universe-invariant double country normalization",
-        used=[str(first.get("id"))],
-    )
-
-    # T3: analyst / model revision momentum.
-    add(
-        f"group_rank(ts_rank(ts_delta({a}, 20), {REVISION_WINDOW}), {GROUP})",
-        template="T3",
-        mechanism="estimate revision momentum",
-        used=[str(first.get("id"))],
-    )
-    add(
-        f"group_rank(ts_rank({a}, {REVISION_WINDOW}), {GROUP})",
-        template="T3",
-        mechanism="smoothed signal percentile",
-        used=[str(first.get("id"))],
-    )
-
-    # T4: short-interest variance with convex weight shaping. Only meaningful
-    # for loan/short-interest fields, not for arbitrary accounting signals.
-    is_short_interest = str(dataset_id) == "shortinterest3" or any(
-        token in str(first.get("id") or "").lower()
-        for token in ("loan", "short", "borrow")
-    )
-    if is_short_interest:
+    # T2 / T3 / T5 for up to three preferred single fields.
+    for field in singles[:3]:
+        a = _render(field)
+        used = [str(field.get("id"))]
+        for window in (WINDOW, WINDOW // 2):
+            add(
+                f"winsorize(group_zscore(ts_rank(group_zscore(ts_backfill({a}, "
+                f"{window}), {GROUP}), 20), {GROUP}), std=4)",
+                template="T2",
+                mechanism=f"universe-invariant double country normalization ({window}d)",
+                used=used,
+            )
         add(
-            f"reverse(group_zscore(ts_covariance({a}, {a}, 22), exchange))",
-            template="T4",
-            mechanism="convex variance shaping by exchange",
-            used=[str(first.get("id"))],
+            f"group_rank(ts_rank(ts_delta({a}, 20), {REVISION_WINDOW}), {GROUP})",
+            template="T3",
+            mechanism="estimate revision momentum",
+            used=used,
         )
-
-    # T5: country x industry neutralization without chained group_neutralize.
-    add(
-        f"group_neutralize(ts_zscore({a}, {WINDOW}), "
-        f"densify(group_cartesian_product(industry, {GROUP})))",
-        template="T5",
-        mechanism="simultaneous country and industry neutralization",
-        used=[str(first.get("id"))],
-    )
-    add(
-        f"group_neutralize(group_rank({a}, {GROUP}), "
-        f"densify(group_cartesian_product(industry, {GROUP})))",
-        template="T5",
-        mechanism="peer-relative country and industry neutralization",
-        used=[str(first.get("id"))],
-    )
+        add(
+            f"group_rank(ts_rank(ts_delta({a}, 60), {REVISION_WINDOW}), {GROUP})",
+            template="T3",
+            mechanism="quarterly revision momentum",
+            used=used,
+        )
+        add(
+            f"group_neutralize(ts_zscore({a}, {WINDOW}), "
+            f"densify(group_cartesian_product(industry, {GROUP})))",
+            template="T5",
+            mechanism="simultaneous country and industry neutralization",
+            used=used,
+        )
+        add(
+            f"group_neutralize(group_rank({a}, {GROUP}), "
+            f"densify(group_cartesian_product(industry, {GROUP})))",
+            template="T5",
+            mechanism="peer-relative country and industry neutralization",
+            used=used,
+        )
+        # T4 only for loan/short-interest fields.
+        if str(dataset_id) == "shortinterest3" or any(
+            token in str(field.get("id") or "").lower()
+            for token in ("loan", "short", "borrow")
+        ):
+            add(
+                f"reverse(group_zscore(ts_covariance({a}, {a}, 22), exchange))",
+                template="T4",
+                mechanism="convex variance shaping by exchange",
+                used=used,
+            )
 
     return items

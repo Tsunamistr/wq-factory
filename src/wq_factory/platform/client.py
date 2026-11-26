@@ -39,6 +39,23 @@ def _wait_correlation_slot(rate_per_minute: float) -> None:
 _check_lock = threading.Lock()
 _last_check_request = 0.0
 
+# /data-fields allows 1 request/second AND 30 requests/minute; pacing at
+# ~27/minute avoids the minute-bucket 429s that a burst of dataset scans
+# otherwise produces.
+_datafield_lock = threading.Lock()
+_last_datafield_request = 0.0
+
+
+def _wait_datafield_slot(rate: float = 0.45) -> None:
+    global _last_datafield_request
+    interval = 1.0 / max(float(rate), 0.1)
+    with _datafield_lock:
+        now = time.time()
+        wait = _last_datafield_request + interval - now
+        if wait > 0:
+            time.sleep(wait)
+        _last_datafield_request = time.time()
+
 
 # --- global hourly request budget -------------------------------------------
 # BRAIN exposes RateLimit-Remaining / X-RateLimit-Remaining-Hour (2000 per
@@ -733,6 +750,7 @@ class PlatformClient:
         cached = read_cache(self.cache_dir, key, self.cache_ttl_seconds)
         if cached is not None:
             return cached
+        _wait_datafield_slot()
         data = self.get_json("/data-fields", params=params)
         write_cache(self.cache_dir, key, data)
         return data

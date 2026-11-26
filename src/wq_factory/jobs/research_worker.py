@@ -44,6 +44,10 @@ class ResearchWorker:
         self.worker_name = worker_name
         self._stop = threading.Event()
         self._used_datasets: set[str] = set()
+        # Rotates theme datasets across fills without permanently blocking them
+        # (the old _used_datasets set was never cleared while other regions
+        # still had candidates, so ASI generation stopped after one pass).
+        self._theme_fill_cursor = 0
         self.low_watermark = int(config.get("research.candidate_low_watermark", 40))
         self.high_watermark = int(config.get("research.candidate_high_watermark", 160))
         self.interval = int(config.get("research.producer_interval_seconds", 300))
@@ -414,15 +418,19 @@ class ResearchWorker:
         try:
             from ..research.generator_service import generate_for_dataset
 
-            for row in rows:
+            ordered = list(rows)
+            if need_theme and ordered:
+                offset = self._theme_fill_cursor % len(ordered)
+                ordered = ordered[offset:] + ordered[:offset]
+            processed = 0
+            for row in ordered:
                 dataset_id = str(row.get("dataset_id") or "")
-                if (
-                    not dataset_id
-                    or dataset_id in seen
-                    or dataset_id in self._used_datasets
-                ):
+                if not dataset_id or dataset_id in seen:
+                    continue
+                if not need_theme and dataset_id in self._used_datasets:
                     continue
                 seen.add(dataset_id)
+                processed += 1
                 if len(seen) > 3:
                     break
                 generated = generate_for_dataset(
@@ -449,9 +457,14 @@ class ResearchWorker:
                 # Rotate across theme datasets instead of re-generating the
                 # same top-scored one every cycle. A saturated dataset is also
                 # marked used so the next fill moves on.
-                self._used_datasets.add(dataset_id)
+                if not need_theme:
+                    self._used_datasets.add(dataset_id)
                 if added > 0 and not need_theme:
                     break
+            if need_theme and ordered:
+                self._theme_fill_cursor = (
+                    self._theme_fill_cursor + max(1, processed)
+                ) % len(ordered)
             if added_total == 0:
                 release_lease(
                     self.config,

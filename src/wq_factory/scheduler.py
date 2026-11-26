@@ -258,6 +258,11 @@ class Scheduler:
         active = get_active_direction(self.config)
         if not active:
             return False
+        pinned = str(
+            self.config.get("research.pinned_direction_region") or ""
+        ).upper()
+        if pinned and str(active.get("region") or "").upper() == pinned:
+            return False
         last_check = parse_iso(self._state.get("last_switch_check"))
         now_dt = now or utc_now()
         if last_check and (now_dt - last_check).total_seconds() < 3600:
