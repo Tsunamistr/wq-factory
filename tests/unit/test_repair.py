@@ -76,7 +76,8 @@ def test_run_signflip_negates_expression_and_keeps_region(config):
     assert added == 1
     candidates = [c for c in list_candidates(config) if c["source"].startswith("signflip:")]
     assert len(candidates) == 1
-    assert candidates[0]["expression"] == "-(rank(ts_delta(close, 5)))"
+    # rank() is bounded [0,1]; 1 - rank is the exact reverse, not -rank.
+    assert candidates[0]["expression"] == "1 - (rank(ts_delta(close, 5)))"
     assert candidates[0]["region"] == "GLB"
     # A second pass must not keep spawning children for the same alpha.
     assert run_signflip(config, limit=5) == 0
@@ -131,3 +132,15 @@ def test_champion_mutation_skips_rejected_alphas(config):
         reason="IS prefilter: LOW_SHARPE",
     )
     assert run_champion_mutation(config, limit=2) == 0
+
+
+def test_flip_expression_uses_one_minus_for_bounded_ranks():
+    from wq_factory.research.repair import _flip_expression
+
+    assert _flip_expression("rank(ts_delta(close, 5))") == "1 - (rank(ts_delta(close, 5)))"
+    assert (
+        _flip_expression("group_rank(ts_zscore(close, 20), country)")
+        == "1 - (group_rank(ts_zscore(close, 20), country))"
+    )
+    # Zero-centred signals flip with a plain minus.
+    assert _flip_expression("ts_zscore(close, 20)") == "-(ts_zscore(close, 20))"

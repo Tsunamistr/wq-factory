@@ -308,6 +308,19 @@ def _mutations(config: Config, alpha: dict[str, Any], max_variants: int = 3) -> 
     return items
 
 
+def _alpha_dataset_id(config: Config, alpha_id: str) -> str | None:
+    """Dataset of the alpha's candidate, so theme guards can evaluate it."""
+    with connection(config) as conn:
+        row = conn.execute(
+            "SELECT dataset_id FROM expression_candidates WHERE alpha_id = ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (alpha_id,),
+        ).fetchone()
+    if row and row["dataset_id"]:
+        return str(row["dataset_id"])
+    return None
+
+
 def find_signflips(config: Config, limit: int = 6) -> list[dict[str, Any]]:
     """Strongly negative alphas whose sign, not their information, is wrong.
 
@@ -362,6 +375,28 @@ def find_signflips(config: Config, limit: int = 6) -> list[dict[str, Any]]:
     return picked
 
 
+_BOUNDED_RANK = re.compile(
+    r"^(group_rank|rank|ts_rank|ts_quantile|quantile|group_quantile)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _flip_expression(expression: str) -> str:
+    """Return the opposite signal, not just a minus sign.
+
+    ``rank``/``group_rank``/``ts_rank`` live in [0, 1]. Negating them gives
+    [-1, 0], which is not the mirror portfolio (the platform's truncation and
+    long/short construction treat the two ranges differently). ``1 - x``
+    reverses the rank exactly. For zero-centred signals (zscore, winsorized
+    composites, trade_when outputs) a plain unary minus is correct.
+    """
+    text = expression.strip()
+    calls = len(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", text))
+    if _BOUNDED_RANK.match(text) and calls < 8:
+        return f"1 - ({text})"
+    return f"-({text})"
+
+
 def _signflip_items(
     config: Config, alpha: dict[str, Any], max_variants: int = 2
 ) -> list[dict[str, Any]]:
@@ -369,7 +404,7 @@ def _signflip_items(
     if not expression:
         return []
     base = merge_settings(config, loads(alpha.get("settings_json"), {}) or {})
-    flipped = f"-({expression})"
+    flipped = _flip_expression(expression)
     sharpe = float(alpha.get("sharpe") or 0.0)
     reason = str(alpha.get("reason") or "")[:100]
     items: list[dict[str, Any]] = [
@@ -412,10 +447,13 @@ def run_signflip(config: Config, limit: int = 6) -> int:
         if not items:
             continue
         settings = loads(alpha.get("settings_json"), {}) or {}
+        dataset_id = _alpha_dataset_id(config, str(alpha["id"]))
         added += add_candidates(
             config,
             items,
             source=f"signflip:{alpha['id']}",
+            dataset_id=dataset_id,
+            dataset_ids=[dataset_id] if dataset_id else None,
             region=settings.get("region"),
             delay=settings.get("delay"),
             universe=settings.get("universe"),
@@ -522,10 +560,13 @@ def run_champion_mutation(config: Config, limit: int = 8) -> int:
         if not items:
             continue
         settings = loads(alpha.get("settings_json"), {}) or {}
+        dataset_id = _alpha_dataset_id(config, str(alpha["id"]))
         added += add_candidates(
             config,
             items,
             source=f"champion:{alpha['id']}",
+            dataset_id=dataset_id,
+            dataset_ids=[dataset_id] if dataset_id else None,
             region=settings.get("region"),
             delay=settings.get("delay"),
             universe=settings.get("universe"),
@@ -567,10 +608,13 @@ def run_repair(config: Config, limit: int = 5) -> int:
         if not items:
             continue
         settings = loads(alpha.get("settings_json"), {}) or {}
+        dataset_id = _alpha_dataset_id(config, str(alpha["id"]))
         added += add_candidates(
             config,
             items,
             source=f"repair:{alpha['id']}",
+            dataset_id=dataset_id,
+            dataset_ids=[dataset_id] if dataset_id else None,
             region=settings.get("region"),
             delay=settings.get("delay"),
             universe=settings.get("universe"),
