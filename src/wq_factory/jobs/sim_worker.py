@@ -212,13 +212,20 @@ class SimWorker:
             or "CONCURRENT_SIMULATION_LIMIT_EXCEEDED" in text
             or "RATE_LIMIT" in text
         )
-        if "UNKNOWN VARIABLE" in text or "UNKNOWN FIELD" in text:
+        if (
+            "UNKNOWN VARIABLE" in text
+            or "UNKNOWN FIELD" in text
+            or "DOES NOT SUPPORT EVENT" in text
+            or "EVENT INPUTS" in text
+        ):
             # The expression references a field that does not exist in this
             # region. Resubmitting can never succeed and a batch fallback would
             # waste one slot per child.
             self._reject_job(job, str(exc))
             self.queue.mark_failed(job["id"], str(exc), retry=False)
-            logger.warning("Job %s rejected: unknown field in expression", job["id"])
+            logger.warning(
+                "Job %s rejected: invalid field/operator input in expression", job["id"]
+            )
             return
         if rate_limited:
             # A 429 is a platform-capacity signal, not a bad expression. Block

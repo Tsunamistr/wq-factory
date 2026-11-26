@@ -119,26 +119,22 @@ def build_generation_inputs(
         universe=universe,
         limit=max(1, int(max_fields)),
     )
-    # VECTOR-only datasets (model138, parts of analyst69) are invisible to a
-    # MATRIX-only scan; merge them in so vec_avg templates can use them.
-    if str(region or "").upper() == "ASI" or bool(
-        config.get("research.include_vector_fields", False)
-    ):
-        vector_fields = scan_fields(
-            config,
-            dataset_id=dataset_id,
-            region=region,
-            delay=delay,
-            universe=universe,
-            data_type="VECTOR",
-            limit=max(1, int(max_fields)),
+    # Keep VECTOR (event) fields out of the general generator: operators like
+    # ts_zscore/ts_rank/quantile reject event inputs. The ASI templates wrap
+    # them in vec_avg explicitly, so they get a separate list.
+    vector_fields: list[dict[str, Any]] = []
+    if str(region or "").upper() == "ASI":
+        vector_fields = signal_fields(
+            scan_fields(
+                config,
+                dataset_id=dataset_id,
+                region=region,
+                delay=delay,
+                universe=universe,
+                data_type="VECTOR",
+                limit=max(1, int(max_fields)),
+            )
         )
-        by_id = {str(field.get("id")): field for field in fields if field.get("id")}
-        for field in vector_fields:
-            if field.get("id"):
-                by_id.setdefault(str(field["id"]), field)
-        fields = list(by_id.values())
-    fields = signal_fields(fields)
     catalog = _platform_catalog(config)
     known_operators = set(catalog.get("operators") or ())
     history = factor_history(
@@ -185,6 +181,7 @@ def build_generation_inputs(
     )
     return {
         "fields": fields,
+        "vector_fields": vector_fields,
         "focus_fields": list(focus_fields or []),
         "known_operators": known_operators,
         "operator_specs": dict(catalog.get("specs") or {}),
@@ -357,7 +354,7 @@ def generate_for_dataset(
             from .asi import build_asi_items
 
             asi_items = build_asi_items(
-                fields=inputs["fields"],
+                fields=inputs["fields"] + inputs.get("vector_fields", []),
                 settings=inputs["settings"],
                 dataset_id=dataset_id,
                 region=str(region),
