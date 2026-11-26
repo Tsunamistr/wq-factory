@@ -78,12 +78,10 @@ simulation:
   poll_max_seconds: 10800
   # A platform simulation that reports the same progress for this long is a
   # zombie holding a concurrency slot; cancel it (batches fall back to singles).
-  # Normal batches finish in 3-20 minutes, but the platform's US/Eastern
-  # morning window can stretch a batch past an hour (a trivial rank(close)
-  # single sim sat at progress=0.35 for minutes). Only cancel a simulation that
-  # has made no progress for 90 minutes; stalled batches are requeued, never
-  # split into eight singles.
-  stall_seconds: 5400
+  # The platform's US/Eastern morning window can keep a batch at the same
+  # progress for hours. Cancel only after 2 hours without progress (hard cap is
+  # 3h); stalled batches are requeued, never split into eight singles.
+  stall_seconds: 7200
   poll_default_seconds: 10
   min_poll_seconds: 30
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
