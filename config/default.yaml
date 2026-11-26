@@ -78,10 +78,10 @@ simulation:
   poll_max_seconds: 10800
   # A platform simulation that reports the same progress for this long is a
   # zombie holding a concurrency slot; cancel it (batches fall back to singles).
-  # The platform's US/Eastern morning window can keep a batch at the same
-  # progress for hours. Cancel only after 2 hours without progress (hard cap is
-  # 3h); stalled batches are requeued, never split into eight singles.
-  stall_seconds: 7200
+  # Normal batches finish in 3-20 minutes. The platform's ET-morning window can
+  # hold one at 0.1/0.35, but 2h of patience only wasted a slot; 1h without
+  # progress is enough to call it a zombie (hard cap 3h).
+  stall_seconds: 3600
   poll_default_seconds: 10
   min_poll_seconds: 30
   # Python simulations can sit at progress=0.35 for 7-8 minutes with
@@ -311,6 +311,9 @@ research:
   # country x industry neutralization).
   asi_templates: true
   asi_template_limit: 8
+  # ASI batches are heavier and the platform errors more often on eight-child
+  # multi-simulations; the workshop also recommends 2-4 expressions per round.
+  asi_batch_size: 4
   # ASI workshop settings: SLOW neutralization, decay 4, truncation 0.08 and
   # daily position-change control ON.
   region_neutralizations:

@@ -436,6 +436,36 @@ def generate_for_dataset(
         except Exception as exc:  # noqa: BLE001
             logger.warning("Workshop templates failed for %s: %s", dataset_id, exc)
 
+    # Power Pool regions must respect the total-operator limit (including
+    # repeats). The generic generator counts unique operators, so trade_when
+    # nests can pass there and still be rejected by the scheduler; drop them
+    # before they occupy the candidate buffer.
+    region_upper = str(region or "").upper()
+    pp_required = (
+        region_upper == "GLB" and bool(config.get("research.glb_power_pool_only", True))
+    ) or (
+        region_upper == "ASI" and bool(config.get("research.asi_power_pool_only", True))
+    )
+    if pp_required and items:
+        from .themes import power_pool_shape
+
+        before = len(items)
+        items = [
+            item
+            for item in items
+            if power_pool_shape(
+                str(item.get("expression") or ""),
+                set(inputs["known_operators"]),
+            )[0]
+        ]
+        if len(items) != before:
+            logger.info(
+                "PP shape filter dataset=%s kept=%s/%s",
+                dataset_id,
+                len(items),
+                before,
+            )
+
     # Final guard: only genuinely new expression/settings pairs are enqueued.
     # ``add_candidates`` would silently ignore duplicates, which used to make
     # the whole pipeline look idle.

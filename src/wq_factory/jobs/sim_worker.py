@@ -227,6 +227,25 @@ class SimWorker:
                 "Job %s rejected: invalid field/operator input in expression", job["id"]
             )
             return
+        if (
+            "ALL CHILD SIMULATIONS FAILED" in text
+            and "ERROR WHILE RUNNING THE SIMULATION" in text
+        ):
+            # The platform's backend failed the whole batch; retry the batch
+            # (not eight singles) after a delay.
+            self.queue.clear_platform_location(job["id"])
+            self.queue.mark_failed(
+                job["id"],
+                str(exc),
+                retry=True,
+                retry_delay_seconds=int(
+                    self.config.get("simulation.rate_limit_retry_seconds", 600)
+                ),
+            )
+            logger.warning(
+                "Job %s: platform backend failed the batch; retrying later", job["id"]
+            )
+            return
         if rate_limited:
             # A 429 is a platform-capacity signal, not a bad expression. Block
             # new submissions for a while and defer the job without spending

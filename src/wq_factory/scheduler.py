@@ -503,6 +503,10 @@ class Scheduler:
             int(self.config.get("simulation.batch_size", 10)),
             pending_capacity,
         )
+        if str((direction or {}).get("region") or "").upper() == "ASI":
+            batch_size = min(
+                batch_size, int(self.config.get("research.asi_batch_size", 4))
+            )
         if batch_size <= 0:
             return 0
         slots = min(free_slots, batch_concurrency)
