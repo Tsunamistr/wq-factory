@@ -388,20 +388,32 @@ class ResearchWorker:
         # A full buffer of regular USA/EUR candidates must not stop the active
         # theme from producing. Track the theme's own NEW supply separately.
         direction = get_active_direction(self.config) or {}
-        theme_datasets: set[str] = set()
+        theme_regions = []
         if direction.get("region"):
-            theme_datasets = active_theme_datasets(
-                self.config,
-                region=str(direction.get("region")),
-                delay=int(direction.get("delay") or 1),
-            )
-        theme_new = (
-            count_new_for_datasets(self.config, theme_datasets)
-            if theme_datasets
-            else 0
+            theme_regions.append(str(direction.get("region")))
+        theme_regions.extend(
+            str(item)
+            for item in (self.config.get("research.co_priority_regions") or [])
         )
         theme_low = int(self.config.get("research.theme_pool_low", 120))
-        need_theme = bool(theme_datasets) and theme_new < theme_low
+        theme_datasets_by_region: dict[str, set[str]] = {}
+        theme_new_by_region: dict[str, int] = {}
+        for region in dict.fromkeys(theme_regions):
+            datasets = active_theme_datasets(
+                self.config,
+                region=region,
+                delay=int(direction.get("delay") or 1),
+            )
+            theme_datasets_by_region[region] = datasets
+            theme_new_by_region[region] = (
+                count_new_for_datasets(self.config, datasets) if datasets else 0
+            )
+        need_regions = [
+            region
+            for region, datasets in theme_datasets_by_region.items()
+            if datasets and theme_new_by_region[region] < theme_low
+        ]
+        need_theme = bool(need_regions)
         if (
             not bool(self.config.get("research.generator_pool_enabled", True))
             or pool_batch <= 0
@@ -410,7 +422,14 @@ class ResearchWorker:
         ):
             return 0
         if need_theme:
-            target = max(50, min(pool_batch, theme_low - theme_new))
+            target = max(
+                50,
+                min(
+                    pool_batch,
+                    theme_low
+                    - min(theme_new_by_region[region] for region in need_regions),
+                ),
+            )
         else:
             target = min(pool_batch, max(1, pool_high - current_new))
         added_total = 0
@@ -419,9 +438,24 @@ class ResearchWorker:
             from ..research.generator_service import generate_for_dataset
 
             ordered = list(rows)
-            if need_theme and ordered:
-                offset = self._theme_fill_cursor % len(ordered)
-                ordered = ordered[offset:] + ordered[:offset]
+            if need_theme:
+                # Interleave the co-priority regions so a full ASI theme cannot
+                # consume every fill before GLB gets a dataset.
+                buckets: list[list[dict[str, Any]]] = []
+                for region in need_regions:
+                    region_rows = [
+                        row
+                        for row in rows
+                        if str(row.get("region") or "").upper() == region
+                    ]
+                    if region_rows:
+                        offset = self._theme_fill_cursor % len(region_rows)
+                        buckets.append(region_rows[offset:] + region_rows[:offset])
+                ordered = []
+                while any(buckets):
+                    for bucket in buckets:
+                        if bucket:
+                            ordered.append(bucket.pop(0))
             processed = 0
             for row in ordered:
                 dataset_id = str(row.get("dataset_id") or "")
@@ -540,9 +574,15 @@ class ResearchWorker:
                 or ["EUR", "GLB", "ASI", "USA"]
             )
         ]
+        co_regions = [
+            str(item).upper()
+            for item in (self.config.get("research.co_priority_regions") or [])
+            if item
+        ]
         if direction and direction.get("region"):
             region = str(direction["region"]).upper()
-            regions = [region] + [item for item in regions if item != region]
+            ordered = [region] + [item for item in co_regions if item != region]
+            regions = ordered + [item for item in regions if item not in ordered]
         allowlist = {str(item) for item in (self.config.get("research.dataset_allowlist") or [])}
         preferred = {
             str(item) for item in (self.config.get("research.preferred_datasets") or [])
@@ -569,31 +609,39 @@ class ResearchWorker:
             target_delay = direction.get("delay")
             target_region = str(direction.get("region") or "").upper()
             target_family = str(direction.get("dataset_family") or "").lower()
+            co_active = bool(co_regions) and target_region in co_regions
             if target_region:
-                # The direction's region is the priority, not just the first
-                # entry of the scan list: otherwise a high-scoring GLB pair can
-                # fill the whole buffer while the direction is USA.
-                region_rows = [
-                    row
-                    for row in rows
-                    if str(row.get("region") or "").upper() == target_region
-                ]
+                # With co-priority themes (ASI + GLB) keep both regions; the
+                # direction's region is not a hard filter.
+                if co_active:
+                    region_rows = [
+                        row
+                        for row in rows
+                        if str(row.get("region") or "").upper() in co_regions
+                    ]
+                else:
+                    region_rows = [
+                        row
+                        for row in rows
+                        if str(row.get("region") or "").upper() == target_region
+                    ]
                 if len(region_rows) >= 3:
                     rows = region_rows
-            filtered = []
-            for row in rows:
-                if target_universe and str(row.get("universe") or "") != target_universe:
-                    continue
-                if target_delay is not None:
-                    try:
-                        if int(row.get("delay")) != int(target_delay):
-                            continue
-                    except (TypeError, ValueError):
+            if not co_active:
+                filtered = []
+                for row in rows:
+                    if target_universe and str(row.get("universe") or "") != target_universe:
                         continue
-                filtered.append(row)
-            if filtered:
-                rows = filtered
-            if target_family:
+                    if target_delay is not None:
+                        try:
+                            if int(row.get("delay")) != int(target_delay):
+                                continue
+                        except (TypeError, ValueError):
+                            continue
+                    filtered.append(row)
+                if filtered:
+                    rows = filtered
+            if target_family and not co_active:
                 family_rows = [
                     row
                     for row in rows

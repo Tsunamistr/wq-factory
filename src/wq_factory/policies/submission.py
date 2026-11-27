@@ -188,7 +188,7 @@ def select_candidates(
                 AND r.updated_at >= ?
           )
         ORDER BY CASE json_extract(a.settings_json, '$.region')
-                   WHEN 'ASI' THEN 0 WHEN 'GLB' THEN 1 ELSE 2 END,
+                   WHEN 'ASI' THEN 0 WHEN 'GLB' THEN 0 ELSE 2 END,
                  CASE e.tier WHEN 'A' THEN 0 ELSE 1 END,
                  CASE WHEN COALESCE(e.theme_multiplier, 1.0) > 1.0 THEN 0 ELSE 1 END,
                  e.quality_score DESC

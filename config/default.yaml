@@ -285,9 +285,11 @@ research:
   # ASI/D1 Power Pool is the top priority right now. GLB/D1 Cluster remains
   # second, then the regular USA/EUR flow.
   region_priority: [ASI, GLB, USA, EUR, DEU, GBR]
+  # ASI and GLB are co-equal top priorities while both themes are active.
+  co_priority_regions: [ASI, GLB]
   region_cycle_weights:
     ASI: 5
-    GLB: 3
+    GLB: 5
     USA: 2
     EUR: 2
     DEU: 1
@@ -297,6 +299,7 @@ research:
   # claimed before GLB/USA/EUR work.
   region_priority_bonus:
     ASI: 40
+    GLB: 40
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
   glb_power_pool_only: true
   # The platform rejects a GLB Alpha that does not match the active theme
@@ -311,6 +314,9 @@ research:
   # country x industry neutralization).
   asi_templates: true
   asi_template_limit: 8
+  # GLB/D1 Cluster Alpha templates (industry-aggregated book).
+  cluster_templates: true
+  cluster_template_limit: 12
   # ASI batches are heavier and the platform errors more often on eight-child
   # multi-simulations; the workshop also recommends 2-4 expressions per round.
   asi_batch_size: 4
@@ -318,6 +324,9 @@ research:
   # daily position-change control ON.
   region_neutralizations:
     ASI: SLOW
+    # The GLB theme is Cluster Alpha: industry structure must survive, so use
+    # MARKET (never INDUSTRY/SUBINDUSTRY) for GLB generation.
+    GLB: MARKET
   region_decay:
     ASI: 4
   region_max_trade:
@@ -357,7 +366,7 @@ research:
   region_priority_penalty:
     USA: 10
     EUR: 10
-    GLB: 5
+    GLB: 0
     ASI: 0
     DEU: 15
     GBR: 25

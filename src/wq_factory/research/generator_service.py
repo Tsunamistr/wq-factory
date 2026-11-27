@@ -294,6 +294,25 @@ def generate_for_dataset(
         int(config.get("research.generator_pool_size", 600)), pool_limit * 8
     )
     base_seed = int(seed or time.time())
+    from .themes import active_themes
+
+    cluster_theme = (
+        str(region or "").upper() == "GLB"
+        and any(
+            str(theme.get("kind") or "") == "cluster"
+            for theme in active_themes(config, region="GLB", delay=int(delay))
+        )
+    )
+    if cluster_theme:
+        base_generators = list(generators or DEFAULT_GENERATORS)
+        # group/group_compare/pair are within-industry constructions; they do
+        # not build an industry-aggregated book and rarely pass CLUSTER_TEST.
+        generators = [
+            name
+            for name in base_generators
+            if name not in {"group", "group_compare", "pair"}
+        ]
+
     items: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
@@ -372,7 +391,32 @@ def generate_for_dataset(
         except Exception as exc:  # noqa: BLE001
             logger.warning("ASI templates failed for %s: %s", dataset_id, exc)
 
-    if bool(config.get("research.zero_field_enabled", True)):
+    if cluster_theme and bool(config.get("research.cluster_templates", True)):
+        try:
+            from .cluster import build_cluster_items
+
+            cluster_items = build_cluster_items(
+                fields=inputs["fields"],
+                settings=inputs["settings"],
+                dataset_id=dataset_id,
+                region=str(region),
+                known_operators=inputs["known_operators"],
+                operator_specs=inputs["operator_specs"],
+                limit=int(config.get("research.cluster_template_limit", 12)),
+                max_operators=int(config.get("research.generator_max_operators", 8)),
+                max_fields=int(config.get("research.generator_max_fields", 3)),
+            )
+            if cluster_items:
+                items = cluster_items + items
+                logger.info(
+                    "Cluster templates dataset=%s items=%s",
+                    dataset_id,
+                    len(cluster_items),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Cluster templates failed for %s: %s", dataset_id, exc)
+
+    if bool(config.get("research.zero_field_enabled", True)) and not cluster_theme:
         try:
             main_fields = [
                 field
@@ -413,9 +457,11 @@ def generate_for_dataset(
         except Exception as exc:  # noqa: BLE001
             logger.warning("Zero-field generation failed for %s: %s", dataset_id, exc)
 
-    if bool(config.get("research.workshop_templates", True)) and str(
-        region or ""
-    ).upper() != "ASI":
+    if (
+        bool(config.get("research.workshop_templates", True))
+        and str(region or "").upper() != "ASI"
+        and not cluster_theme
+    ):
         try:
             workshop_items = build_workshop_items(
                 fields=inputs["fields"],
