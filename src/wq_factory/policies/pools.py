@@ -265,6 +265,19 @@ def description_template(
             f"the alpha compares each instrument's {field_name} with its own history "
             f"and with peer groups to capture persistent relative {mechanism}."
         )
+    if idea.lower().startswith(("signflip", "champion", "repair", "transfer")):
+        # These hypotheses are pipeline audit strings, not prose. Build an
+        # idea from the expression instead of exposing "signflip A-..." or
+        # "champion A-..." in the submitted description.
+        field_list = ", ".join(fields[:3]) or "the selected signals"
+        idea = (
+            f"The Alpha combines {field_list} into a relative signal, "
+            "normalizing the inputs before comparing them across instruments "
+            "and over time."
+        )
+        text = expression.strip()
+        if text.startswith("-") or text.startswith("1 -"):
+            idea += " The expression takes the reverse side of that raw signal."
     if idea:
         idea = idea.split("\n")[0].strip()
         if len(idea) > 220:
