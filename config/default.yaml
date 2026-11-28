@@ -219,7 +219,9 @@ agents:
   auto_curate: true
   backend: direct
   api_key_file: ~/.config/opencode/wq-factory/llm.json
-  base_url: https://opencode.ai/inference/go/openai/v1
+  # CommandCode Provider API (OpenAI-compatible). The key has Provider API
+  # credits; OpenCode Go remains available in llm.opencode-go.json as a backup.
+  base_url: https://api.commandcode.ai/provider/v1
   max_steps: 0
   loop_repeat_limit: 3
   max_tokens: 32768
@@ -246,8 +248,8 @@ agents:
   llm_max_retries: 8
   fallback_to_opencode: false
   opencode_bin: /home/ubuntu/.opencode/bin/opencode
-  opencode_model: opencode-go/deepseek-v4.1-flash
-  model: deepseek-v4.1-flash
+  opencode_model: commandcode/deepseek-v4.1-flash
+  model: deepseek/deepseek-v4.1-flash
   timeout_seconds: 1200
 
 llm:
