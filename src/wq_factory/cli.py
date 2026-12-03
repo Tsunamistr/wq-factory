@@ -48,6 +48,10 @@ from .reporting.curator import curate_daily
 from .reporting.search import search_reports
 from .research.arxiv import save_papers_as_ideas, search_arxiv
 from .research.batch import generate_batch
+from .spc import client as spc_client
+from .spc import designer as spc_designer
+from .spc import registry as spc_registry
+from .spc import prompts as spc_prompts
 from .research.generators import GENERATOR_NAMES, list_generators
 from .research import wqb_bridge
 from .research.dataset_finder import (
@@ -1644,6 +1648,235 @@ def cmd_research_papers_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spc_models(args: argparse.Namespace) -> int:
+    families = spc_client.model_families(_config())
+    print(dumps({"families": families, "count": sum(len(v) for v in families.values())}))
+    return 0
+
+
+def cmd_spc_list(args: argparse.Namespace) -> int:
+    config = _config()
+    remote = spc_client.list_submissions(config, limit=args.limit)
+    local = {row.get("platform_id"): row for row in spc_registry.list_prompts(config, limit=args.limit)}
+    rows = []
+    for item in remote.get("results") or []:
+        platform_id = str(item.get("id"))
+        registry = local.get(platform_id) or {}
+        rows.append(
+            {
+                "platform_id": platform_id,
+                "name": item.get("name"),
+                "model_family": item.get("modelFamily"),
+                "frequency": item.get("updateFrequency"),
+                "weight": item.get("weight"),
+                "status": item.get("status"),
+                "last_modified": item.get("lastModified"),
+                "local_id": registry.get("id"),
+                "thesis": registry.get("thesis"),
+            }
+        )
+    print(dumps({"count": remote.get("count"), "submissions": rows}))
+    return 0
+
+
+def cmd_spc_submit(args: argparse.Namespace) -> int:
+    config = _config()
+    if args.file:
+        spec = loads(Path(args.file).expanduser().read_text(encoding="utf-8"), {}) or {}
+    else:
+        spec = {
+            "name": args.name,
+            "prompt": Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
+            if args.prompt_file
+            else args.prompt,
+            "sample_output": Path(args.sample_file).expanduser().read_text(encoding="utf-8")
+            if args.sample_file
+            else args.sample,
+            "model_family": args.model_family,
+            "update_frequency": args.frequency,
+            "weight": args.weight,
+            "thesis": args.thesis,
+        }
+    name = str(spec.get("name") or "").strip()
+    prompt = str(spec.get("prompt") or "")
+    sample = spec.get("sample_output") or spec.get("sampleOutput") or ""
+    if not isinstance(sample, str):
+        sample = dumps(sample)
+    model_family = str(spec.get("model_family") or spec.get("modelFamily") or "")
+    frequency = str(spec.get("update_frequency") or spec.get("updateFrequency") or "daily")
+    weight = float(spec.get("weight") or 0.0)
+    errors = spc_client.validate_submission(
+        config,
+        name=name,
+        prompt=prompt,
+        sample_output=sample,
+        model_family=model_family,
+        weight=weight,
+        update_frequency=frequency,
+    )
+    if errors:
+        print(dumps({"ok": False, "errors": errors}))
+        return 1
+    if args.dry_run:
+        print(
+            dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "name": name,
+                    "prompt_chars": len(prompt),
+                    "model_family": model_family,
+                    "frequency": frequency,
+                    "weight": weight,
+                }
+            )
+        )
+        return 0
+    response = spc_client.submit(
+        config,
+        name=name,
+        prompt=prompt,
+        sample_output=sample,
+        model_family=model_family,
+        weight=weight,
+        update_frequency=frequency,
+    )
+    record = spc_registry.register(
+        config,
+        platform_id=str(response.get("id")),
+        name=name,
+        prompt=prompt,
+        sample_output=sample,
+        model_family=model_family,
+        frequency=frequency,
+        weight=weight,
+        thesis=spec.get("thesis"),
+        source="cli",
+    )
+    print(dumps({"ok": True, "submission": response, "local_id": record.get("id")}))
+    return 0
+
+
+def cmd_spc_weight(args: argparse.Namespace) -> int:
+    config = _config()
+    response = spc_client.set_weight(config, args.submission_id, args.weight)
+    local = spc_registry.find_by_platform_id(config, args.submission_id)
+    if local:
+        spc_registry.update_weight(config, str(local.get("id")), args.weight)
+    print(dumps({"ok": True, "weight": response.get("weight"), "status": response.get("status")}))
+    return 0
+
+
+def cmd_spc_disable(args: argparse.Namespace) -> int:
+    config = _config()
+    response = spc_client.disable(config, args.submission_id)
+    local = spc_registry.find_by_platform_id(config, args.submission_id)
+    if local:
+        spc_registry.update_weight(config, str(local.get("id")), 0.0)
+        spc_registry.touch_checked(config, str(local.get("id")), "DISABLED")
+    print(dumps({"ok": True, "weight": response.get("weight")}))
+    return 0
+
+
+def cmd_spc_board(args: argparse.Namespace) -> int:
+    config = _config()
+    payload = spc_client.leaderboard(config, board=args.board, limit=args.limit)
+    if args.board:
+        spc_registry.record_board_snapshot(config, args.board, payload)
+    print(dumps(payload))
+    return 0
+
+
+def cmd_spc_me(args: argparse.Namespace) -> int:
+    config = _config()
+    row = spc_client.my_rank(config, board=args.board)
+    print(dumps({"board": args.board, "rank": row}))
+    return 0
+
+
+def cmd_spc_status(args: argparse.Namespace) -> int:
+    from .utils.time import utc_now_iso
+
+    config = _config()
+    local = spc_registry.list_prompts(config, limit=args.limit)
+    board = None
+    try:
+        board = spc_client.leaderboard(config, board=args.board, limit=5)
+    except Exception as exc:  # noqa: BLE001
+        board = {"error": str(exc)[:200]}
+    active = [row for row in local if str(row.get("status")).upper() not in {"DISABLED", "FAILED"}]
+    print(
+        dumps(
+            {
+                "local_count": len(local),
+                "active_count": len(active),
+                "today_created": sum(
+                    1
+                    for row in local
+                    if str(row.get("created_at") or "")[:10]
+                    == utc_now_iso()[:10]
+                ),
+                "prompts": [
+                    {
+                        "local_id": row.get("id"),
+                        "platform_id": row.get("platform_id"),
+                        "name": row.get("name"),
+                        "model_family": row.get("model_family"),
+                        "frequency": row.get("frequency"),
+                        "weight": row.get("weight"),
+                        "status": row.get("status"),
+                    }
+                    for row in local
+                ],
+                "board": board,
+            }
+        )
+    )
+    return 0
+
+
+def cmd_spc_design(args: argparse.Namespace) -> int:
+    config = _config()
+    result = spc_designer.design_prompts(
+        config,
+        count=args.count,
+        theme=args.theme,
+        universe_note=args.universe,
+        model_family=args.model_family,
+        frequency=args.frequency,
+        max_attempts=args.max_attempts,
+    )
+    output = {
+        "ok": result.get("ok"),
+        "count": result.get("count"),
+        "prompts": [
+            {
+                "name": item["name"],
+                "thesis": item.get("thesis"),
+                "model_family": item.get("model_family"),
+                "frequency": item.get("frequency"),
+                "prompt": item["prompt"],
+                "sample_output": item["sample_output_json"],
+            }
+            for item in result.get("prompts") or []
+        ],
+        "guidance": {
+            "min_names": result["guidance"]["min_names"],
+            "max_names": result["guidance"]["max_names"],
+        },
+    }
+    if not output["prompts"]:
+        output["guidance"]["example_prompt"] = result["guidance"]["example_prompt"]
+        output["guidance"]["example_sample_output"] = result["guidance"]["example_sample_output"]
+    if args.out:
+        path = Path(args.out).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dumps(output), encoding="utf-8")
+        output["written"] = str(path)
+    print(dumps(output))
+    return 0
+
+
 def cmd_superalpha_sync(args: argparse.Namespace) -> int:
     config = _config()
     synced = sync_platform_alphas(config, status=args.status)
@@ -2318,6 +2551,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_papers_promote.add_argument("--universe", default="TOP3000")
     p_papers_promote.add_argument("--limit", type=int, default=3)
     p_papers_promote.set_defaults(func=cmd_research_papers_promote)
+
+    p_spc = sub.add_parser("spc", help="Systematic Prediction Challenge commands")
+    spc_sub = p_spc.add_subparsers(dest="spc_command", required=True)
+
+    p_spc_models = spc_sub.add_parser("models", help="List SPC model ids")
+    p_spc_models.set_defaults(func=cmd_spc_models)
+
+    p_spc_list = spc_sub.add_parser("list", help="List my SPC submissions")
+    p_spc_list.add_argument("--limit", type=int, default=50)
+    p_spc_list.set_defaults(func=cmd_spc_list)
+
+    p_spc_status = spc_sub.add_parser("status", help="Local SPC registry and board")
+    p_spc_status.add_argument("--board")
+    p_spc_status.add_argument("--limit", type=int, default=20)
+    p_spc_status.set_defaults(func=cmd_spc_status)
+
+    p_spc_design = spc_sub.add_parser("design", help="Design prompts with the LLM")
+    p_spc_design.add_argument("--count", type=int, default=3)
+    p_spc_design.add_argument("--theme")
+    p_spc_design.add_argument("--universe")
+    p_spc_design.add_argument("--model-family")
+    p_spc_design.add_argument("--frequency", default="daily")
+    p_spc_design.add_argument("--max-attempts", type=int, default=2)
+    p_spc_design.add_argument("--out")
+    p_spc_design.set_defaults(func=cmd_spc_design)
+
+    p_spc_submit = spc_sub.add_parser("submit", help="Submit one SPC prompt")
+    p_spc_submit.add_argument("--file", help="JSON spec file")
+    p_spc_submit.add_argument("--name")
+    p_spc_submit.add_argument("--prompt")
+    p_spc_submit.add_argument("--prompt-file")
+    p_spc_submit.add_argument("--sample")
+    p_spc_submit.add_argument("--sample-file")
+    p_spc_submit.add_argument("--model-family")
+    p_spc_submit.add_argument("--frequency", default="daily")
+    p_spc_submit.add_argument("--weight", type=float, default=0.0)
+    p_spc_submit.add_argument("--thesis")
+    p_spc_submit.add_argument("--dry-run", action="store_true")
+    p_spc_submit.set_defaults(func=cmd_spc_submit)
+
+    p_spc_weight = spc_sub.add_parser("weight", help="Set submission weight")
+    p_spc_weight.add_argument("submission_id")
+    p_spc_weight.add_argument("--weight", type=float, required=True)
+    p_spc_weight.set_defaults(func=cmd_spc_weight)
+
+    p_spc_disable = spc_sub.add_parser("disable", help="Set weight to 0")
+    p_spc_disable.add_argument("submission_id")
+    p_spc_disable.set_defaults(func=cmd_spc_disable)
+
+    p_spc_board = spc_sub.add_parser("board", help="Monthly SPC leaderboard")
+    p_spc_board.add_argument("--board", help="YYYYMM")
+    p_spc_board.add_argument("--limit", type=int, default=50)
+    p_spc_board.set_defaults(func=cmd_spc_board)
+
+    p_spc_me = spc_sub.add_parser("me", help="My SPC rank")
+    p_spc_me.add_argument("--board")
+    p_spc_me.set_defaults(func=cmd_spc_me)
 
     p_superalpha = sub.add_parser("superalpha", help="SuperAlpha commands")
     superalpha_sub = p_superalpha.add_subparsers(dest="superalpha_command", required=True)

@@ -45,6 +45,7 @@ from .jobs.research_worker import ResearchWorker
 from .jobs.sim_worker import SimWorker
 from .jobs.submit_worker import SubmitWorker
 from .jobs.superalpha_worker import SuperAlphaWorker
+from .spc.worker import SPCWorker
 from .llm.schedule import llm_allowed
 from .logging import get_logger
 from .notifications import alert
@@ -1579,6 +1580,8 @@ class Scheduler:
                 )
             if bool(self.config.get("superalpha.enabled", True)):
                 workers.append(("superalpha", SuperAlphaWorker(self.config)))
+            if bool(self.config.get("spc.enabled", False)):
+                workers.append(("spc", SPCWorker(self.config)))
             self._workers = [worker for _, worker in workers]
             if controller is not None:
                 self._workers.append(controller)

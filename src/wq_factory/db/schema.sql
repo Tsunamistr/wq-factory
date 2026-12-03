@@ -499,3 +499,33 @@ CREATE TRIGGER IF NOT EXISTS forum_posts_au AFTER UPDATE ON forum_posts BEGIN
   INSERT INTO forum_posts_fts(rowid, title, topic, content)
   VALUES (new.rowid, new.title, new.topic, new.content);
 END;
+
+CREATE TABLE IF NOT EXISTS spc_prompts (
+  id                TEXT PRIMARY KEY,
+  platform_id       TEXT,
+  name              TEXT NOT NULL,
+  prompt            TEXT NOT NULL,
+  sample_output     TEXT NOT NULL,
+  model_family      TEXT NOT NULL,
+  frequency         TEXT NOT NULL,
+  weight            REAL DEFAULT 0,
+  thesis            TEXT,
+  source            TEXT,
+  status            TEXT DEFAULT 'ACTIVE',
+  last_note         TEXT,
+  last_checked_at   TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spc_prompts_platform ON spc_prompts(platform_id);
+CREATE INDEX IF NOT EXISTS idx_spc_prompts_status ON spc_prompts(status);
+
+CREATE TABLE IF NOT EXISTS spc_board_snapshots (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  board         TEXT NOT NULL,
+  captured_at   TEXT NOT NULL,
+  payload_json  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spc_board_board ON spc_board_snapshots(board, captured_at);

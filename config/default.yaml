@@ -269,6 +269,23 @@ python:
   default_neutralization: INDUSTRY
   risky_neutralizations: [SLOW_AND_FAST, FAST, SLOW, CROWDING, STATISTICAL, REVERSION_AND_MOMENTUM]
 
+spc:
+  # Systematic Prediction Challenge. Off by default: it spends its own daily
+  # quota and needs human review of prompt quality and weights.
+  enabled: false
+  worker_interval_seconds: 3600
+  design_count: 2
+  max_new_per_day: 2
+  design_max_attempts: 2
+  # Full platform model id, not the family name.
+  model_family: us.anthropic.claude-sonnet-4-6
+  update_frequency: daily
+  # Every new prompt starts disabled until a human raises it.
+  initial_weight: 0.0
+  monitor_board: true
+  theme: null
+  universe_note: null
+
 research:
   active_direction_budget: 0.8
   exploration_budget: 0.2
