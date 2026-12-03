@@ -1794,6 +1794,77 @@ def cmd_spc_me(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spc_review(args: argparse.Namespace) -> int:
+    """Merge platform status with the local registry and rank ready prompts."""
+    config = _config()
+    remote = spc_client.list_submissions(config, limit=100)
+    local = {
+        str(row.get("platform_id")): row
+        for row in spc_registry.list_prompts(config, limit=200)
+    }
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "stable": [],
+        "unstable": [],
+        "failed": [],
+        "unknown": [],
+    }
+    for item in remote.get("results") or []:
+        platform_id = str(item.get("id"))
+        status = str(item.get("status") or "")
+        weight = float(item.get("weight") or 0)
+        row = local.get(platform_id) or {}
+        entry = {
+            "platform_id": platform_id,
+            "name": item.get("name"),
+            "model_family": item.get("modelFamily"),
+            "weight": weight,
+            "status": status,
+            "last_modified": item.get("lastModified"),
+            "local_id": row.get("id"),
+            "thesis": (row.get("thesis") or "")[:140],
+            "source": row.get("source"),
+        }
+        lowered = status.lower()
+        if "stable" in lowered and "un" not in lowered:
+            buckets["stable"].append(entry)
+        elif "unstable" in lowered:
+            buckets["unstable"].append(entry)
+        elif "fail" in lowered:
+            buckets["failed"].append(entry)
+        else:
+            buckets["unknown"].append(entry)
+    for key in buckets:
+        buckets[key].sort(key=lambda row: row["name"] or "")
+    suggestions = [
+        {
+            "platform_id": row["platform_id"],
+            "name": row["name"],
+            "suggested_weight": args.target_weight,
+            "thesis": row["thesis"],
+        }
+        for row in buckets["stable"]
+        if row["weight"] <= 0
+    ][: max(1, int(args.max_picks))]
+    print(
+        dumps(
+            {
+                "counts": {key: len(value) for key, value in buckets.items()},
+                "total": sum(len(value) for value in buckets.values()),
+                "stable": buckets["stable"],
+                "unstable": buckets["unstable"],
+                "failed": buckets["failed"],
+                "unknown": buckets["unknown"][:20],
+                "suggested_picks": suggestions,
+                "next_step": (
+                    "Raise weight only for stable prompts: "
+                    "wq spc weight <id> --weight 0.10"
+                ),
+            }
+        )
+    )
+    return 0
+
+
 def cmd_spc_status(args: argparse.Namespace) -> int:
     from .utils.time import utc_now_iso
 
@@ -2561,6 +2632,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_spc_list = spc_sub.add_parser("list", help="List my SPC submissions")
     p_spc_list.add_argument("--limit", type=int, default=50)
     p_spc_list.set_defaults(func=cmd_spc_list)
+
+    p_spc_review = spc_sub.add_parser(
+        "review", help="Rank prompts by platform status and suggest weights"
+    )
+    p_spc_review.add_argument("--target-weight", type=float, default=0.10)
+    p_spc_review.add_argument("--max-picks", type=int, default=5)
+    p_spc_review.set_defaults(func=cmd_spc_review)
 
     p_spc_status = spc_sub.add_parser("status", help="Local SPC registry and board")
     p_spc_status.add_argument("--board")
