@@ -1831,6 +1831,45 @@ def cmd_spc_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spc_reweight(args: argparse.Namespace) -> int:
+    """Bulk-set weights for local prompts, skipping test residue."""
+    config = _config()
+    remote = spc_client.list_submissions(config, limit=100)
+    changed = []
+    skipped = []
+    for item in remote.get("results") or []:
+        platform_id = str(item.get("id"))
+        name = str(item.get("name") or "")
+        weight = float(item.get("weight") or 0)
+        if name.startswith("probe-"):
+            skipped.append({"platform_id": platform_id, "name": name, "reason": "test residue"})
+            continue
+        if args.only_zero and weight > 0:
+            continue
+        if args.min_weight is not None and weight < args.min_weight:
+            continue
+        if abs(weight - args.weight) < 1e-9:
+            continue
+        try:
+            response = spc_client.set_weight(config, platform_id, args.weight)
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"platform_id": platform_id, "name": name, "reason": str(exc)[:120]})
+            continue
+        record = spc_registry.find_by_platform_id(config, platform_id)
+        if record:
+            spc_registry.update_weight(config, str(record.get("id")), args.weight)
+        changed.append(
+            {
+                "platform_id": platform_id,
+                "name": name,
+                "from": weight,
+                "to": response.get("weight"),
+            }
+        )
+    print(dumps({"changed": changed, "skipped": skipped, "count": len(changed)}))
+    return 0
+
+
 def cmd_spc_review(args: argparse.Namespace) -> int:
     """Merge platform status with the local registry and rank ready prompts."""
     config = _config()
@@ -2691,6 +2730,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_spc_list = spc_sub.add_parser("list", help="List my SPC submissions")
     p_spc_list.add_argument("--limit", type=int, default=50)
     p_spc_list.set_defaults(func=cmd_spc_list)
+
+    p_spc_reweight = spc_sub.add_parser(
+        "reweight", help="Bulk-set weights (skips probe- test residue)"
+    )
+    p_spc_reweight.add_argument("--weight", type=float, required=True)
+    p_spc_reweight.add_argument(
+        "--only-zero", action="store_true", help="Only touch prompts currently at weight 0"
+    )
+    p_spc_reweight.add_argument(
+        "--min-weight", type=float, default=None, help="Only touch prompts at or above this weight"
+    )
+    p_spc_reweight.set_defaults(func=cmd_spc_reweight)
 
     p_spc_probe = spc_sub.add_parser(
         "probe", help="Set a small weight on zero-weight prompts so they run"
