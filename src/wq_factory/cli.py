@@ -1794,10 +1794,57 @@ def cmd_spc_me(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spc_probe(args: argparse.Namespace) -> int:
+    """Give zero-weight prompts a small probe weight so they get evaluated."""
+    config = _config()
+    remote = spc_client.list_submissions(config, limit=100)
+    local = {str(row.get("platform_id")) for row in spc_registry.list_prompts(config, 200)}
+    changed = []
+    skipped = []
+    for item in remote.get("results") or []:
+        platform_id = str(item.get("id"))
+        name = str(item.get("name") or "")
+        weight = float(item.get("weight") or 0)
+        if weight > 0:
+            continue
+        if name.startswith("probe-") or platform_id not in local:
+            skipped.append({"platform_id": platform_id, "name": name, "reason": "test residue"})
+            continue
+        if len(changed) >= max(0, int(args.limit)):
+            break
+        try:
+            response = spc_client.set_weight(config, platform_id, args.weight)
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"platform_id": platform_id, "name": name, "reason": str(exc)[:120]})
+            continue
+        record = spc_registry.find_by_platform_id(config, platform_id)
+        if record:
+            spc_registry.update_weight(config, str(record.get("id")), args.weight)
+        changed.append(
+            {
+                "platform_id": platform_id,
+                "name": name,
+                "weight": response.get("weight"),
+            }
+        )
+    print(dumps({"changed": changed, "skipped": skipped, "count": len(changed)}))
+    return 0
+
+
 def cmd_spc_review(args: argparse.Namespace) -> int:
     """Merge platform status with the local registry and rank ready prompts."""
     config = _config()
     remote = spc_client.list_submissions(config, limit=100)
+    runs: dict[str, int] = {}
+    if not args.skip_runs:
+        for item in remote.get("results") or []:
+            platform_id = str(item.get("id"))
+            try:
+                runs[platform_id] = int(
+                    spc_client.run_count(config, platform_id)
+                )
+            except Exception:  # noqa: BLE001
+                runs[platform_id] = -1
     local = {
         str(row.get("platform_id")): row
         for row in spc_registry.list_prompts(config, limit=200)
@@ -1819,6 +1866,8 @@ def cmd_spc_review(args: argparse.Namespace) -> int:
             "model_family": item.get("modelFamily"),
             "weight": weight,
             "status": status,
+            "runs": runs.get(platform_id, -1),
+            "never_evaluated": weight <= 0 and runs.get(platform_id, 0) == 0,
             "last_modified": item.get("lastModified"),
             "local_id": row.get("id"),
             "thesis": (row.get("thesis") or "")[:140],
@@ -1854,10 +1903,20 @@ def cmd_spc_review(args: argparse.Namespace) -> int:
                 "unstable": buckets["unstable"],
                 "failed": buckets["failed"],
                 "unknown": buckets["unknown"][:20],
+                "never_evaluated": [
+                    {
+                        "platform_id": row["platform_id"],
+                        "name": row["name"],
+                        "weight": row["weight"],
+                    }
+                    for row in buckets["unknown"]
+                    if row["never_evaluated"]
+                ],
                 "suggested_picks": suggestions,
                 "next_step": (
-                    "Raise weight only for stable prompts: "
-                    "wq spc weight <id> --weight 0.10"
+                    "weight=0 prompts are never evaluated. Give them a small "
+                    "probe weight (wq spc probe --weight 0.02) so the platform "
+                    "runs them, then raise the stable ones."
                 ),
             }
         )
@@ -2633,11 +2692,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_spc_list.add_argument("--limit", type=int, default=50)
     p_spc_list.set_defaults(func=cmd_spc_list)
 
+    p_spc_probe = spc_sub.add_parser(
+        "probe", help="Set a small weight on zero-weight prompts so they run"
+    )
+    p_spc_probe.add_argument("--weight", type=float, default=0.02)
+    p_spc_probe.add_argument("--limit", type=int, default=12)
+    p_spc_probe.set_defaults(func=cmd_spc_probe)
+
     p_spc_review = spc_sub.add_parser(
         "review", help="Rank prompts by platform status and suggest weights"
     )
     p_spc_review.add_argument("--target-weight", type=float, default=0.10)
     p_spc_review.add_argument("--max-picks", type=int, default=5)
+    p_spc_review.add_argument(
+        "--skip-runs", action="store_true", help="Skip per-submission run counts"
+    )
     p_spc_review.set_defaults(func=cmd_spc_review)
 
     p_spc_status = spc_sub.add_parser("status", help="Local SPC registry and board")

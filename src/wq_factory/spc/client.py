@@ -248,6 +248,18 @@ def disable(config: Config, submission_id: str) -> dict[str, Any]:
     return set_weight(config, submission_id, 0.0)
 
 
+def run_count(config: Config, submission_id: str) -> int:
+    """How many daily evaluations the platform has recorded for a prompt.
+
+    The child records are the only observable proof that a prompt actually
+    ran. A prompt at weight 0 is never evaluated, so this stays 0 forever.
+    """
+    client = PlatformClient.from_config(config)
+    response = client.get(f"{MODELS_PATH}/{submission_id}", params={"limit": 1})
+    payload = response.json() or {}
+    return int(payload.get("count") or 0)
+
+
 def leaderboard(config: Config, board: str | None = None, limit: int = 100) -> dict[str, Any]:
     client = PlatformClient.from_config(config)
     params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
