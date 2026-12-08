@@ -16,6 +16,7 @@ from ..db.connection import connection
 from ..db.submissions import create_submission, has_submitted, update_submission
 from ..evaluation.precheck import (
     POWER_POOL_EXEMPT_CHECKS,
+    THEME_MATCH_CHECKS,
     blocking_checks,
     blocking_reason,
 )
@@ -361,10 +362,13 @@ class SubmitWorker:
             return
 
         exempt = POWER_POOL_EXEMPT_CHECKS if pool == POWER_POOL else set()
+        # A theme membership FAIL is a hard block even though it carries no
+        # numeric value: the post-Orthogonal-theme experience is that an Alpha
+        # can pass every Sharpe gate and still miss the campaign entirely.
         blocked = blocking_checks(
             platform_checks,
             exempt=exempt,
-            strict_names={"PURE_POWER_POOL_THEME"},
+            strict_names={"PURE_POWER_POOL_THEME"} | THEME_MATCH_CHECKS,
         )
         if blocked:
             reason = blocking_reason(blocked)

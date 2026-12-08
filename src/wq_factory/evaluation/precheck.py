@@ -75,6 +75,14 @@ def blocking_reason(blocked: list[dict[str, Any]]) -> str:
 
 # Power Pool submissions tolerate LOW_FITNESS and the regular SELF/PROD
 # correlation thresholds; POWER_POOL_CORRELATION is still enforced.
+# Checks that are purely about theme membership. A FAIL here means the Alpha
+# does not qualify for the active campaign, regardless of Sharpe.
+THEME_MATCH_CHECKS = {
+    "MATCHES_THEMES",
+    "MATCHES_THEME",
+    "THEME_MATCH",
+}
+
 POWER_POOL_EXEMPT_CHECKS = {
     "LOW_FITNESS",
     "LOW_SHARPE",
