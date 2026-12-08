@@ -112,7 +112,7 @@ def generate_variants(config: Config) -> list[dict[str, Any]]:
             delay=spec["delay"],
             universe=spec["universe"],
         )
-        if len(components) < int(config.get("superalpha.min_components", 8)):
+        if len(components) < int(config.get("superalpha.min_components", 10)):
             logger.info(
                 "SuperAlpha skip %s/D%s/%s: only %s components",
                 spec["region"],

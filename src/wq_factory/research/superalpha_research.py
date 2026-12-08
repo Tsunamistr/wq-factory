@@ -298,7 +298,7 @@ def _validate_variant(config: Config, raw: dict[str, Any], source: str) -> dict[
         return None
     delay = int(raw.get("delay") or 1)
     available = _selection_component_count(config, region, delay, universe, selection)
-    min_components = int(config.get("superalpha.min_components", 8))
+    min_components = int(config.get("superalpha.min_components", 10))
     if available < min_components:
         logger.info(
             "Rejecting SuperAlpha variant %s/%s: only %s components match filters",
@@ -492,7 +492,7 @@ def mutate_variants(config: Config) -> list[dict[str, Any]]:
                         universe=spec["universe"],
                     )
                 )
-                < int(config.get("superalpha.min_components", 8))
+                < int(config.get("superalpha.min_components", 10))
             ):
                 continue
             mutated = dict(settings)
