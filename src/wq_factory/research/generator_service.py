@@ -163,7 +163,20 @@ def build_generation_inputs(
         or configured
     )
     region_decay = config.get("research.region_decay") or {}
+    region_decay_ladder = config.get("research.region_decay_ladder") or {}
     region_max_trade = config.get("research.region_max_trade") or {}
+    # A single decay value for every candidate produces one holding horizon,
+    # which is exactly the concentration the orthogonal theme punishes. When a
+    # ladder is configured, rotate through it deterministically per dataset so
+    # fast and slow signals coexist in the same pipeline.
+    decay = int(region_decay.get(region_key) or 0)
+    ladder = region_decay_ladder.get(region_key)
+    if isinstance(ladder, (list, tuple)) and ladder:
+        choice = sum(ord(ch) for ch in str(dataset_id)) + int(delay)
+        try:
+            decay = int(ladder[choice % len(ladder)])
+        except (TypeError, ValueError):
+            pass
     settings = merge_settings(
         config,
         {
@@ -171,7 +184,7 @@ def build_generation_inputs(
             "delay": int(delay),
             "universe": universe,
             "neutralization": neutralization,
-            "decay": int(region_decay.get(region_key) or 0),
+            "decay": decay,
             "truncation": config.simulation_defaults.get("truncation", 0.08),
             "max_trade": str(
                 region_max_trade.get(region_key)
@@ -303,6 +316,13 @@ def generate_for_dataset(
             for theme in active_themes(config, region="GLB", delay=int(delay))
         )
     )
+    # The D1 Orthogonal theme rewards signal that is independent of the pool.
+    # It is the opposite construction to Cluster: strip shared factor variance
+    # instead of preserving industry structure.
+    orthogonal_theme = any(
+        str(theme.get("kind") or "") == "orthogonal"
+        for theme in active_themes(config, region=region, delay=int(delay))
+    )
     if cluster_theme:
         base_generators = list(generators or DEFAULT_GENERATORS)
         # group/group_compare/pair are within-industry constructions; they do
@@ -394,7 +414,6 @@ def generate_for_dataset(
     if cluster_theme and bool(config.get("research.cluster_templates", True)):
         try:
             from .cluster import build_cluster_items
-
             cluster_items = build_cluster_items(
                 fields=inputs["fields"],
                 settings=inputs["settings"],
@@ -415,6 +434,31 @@ def generate_for_dataset(
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Cluster templates failed for %s: %s", dataset_id, exc)
+
+    if orthogonal_theme and bool(config.get("research.orthogonal_templates", True)):
+        try:
+            from .orthogonal import build_orthogonal_items
+
+            orthogonal_items = build_orthogonal_items(
+                fields=inputs["fields"],
+                settings=inputs["settings"],
+                dataset_id=dataset_id,
+                region=str(region),
+                known_operators=inputs["known_operators"],
+                operator_specs=inputs["operator_specs"],
+                limit=int(config.get("research.orthogonal_template_limit", 10)),
+                max_operators=int(config.get("research.generator_max_operators", 8)),
+                max_fields=int(config.get("research.generator_max_fields", 3)),
+            )
+            if orthogonal_items:
+                items = orthogonal_items + items
+                logger.info(
+                    "Orthogonal templates dataset=%s items=%s",
+                    dataset_id,
+                    len(orthogonal_items),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Orthogonal templates failed for %s: %s", dataset_id, exc)
 
     if bool(config.get("research.zero_field_enabled", True)) and not cluster_theme:
         try:

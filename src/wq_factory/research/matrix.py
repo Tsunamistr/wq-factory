@@ -15,7 +15,7 @@ from ..db.knowledge import add_idea
 from ..logging import get_logger
 from ..platform.client import PlatformClient
 from .fields import scan_fields
-from .themes import active_themes
+from .themes import active_themes, theme_datasets
 
 logger = get_logger("research.matrix")
 
@@ -93,7 +93,7 @@ def scan(
     }
     preferred_boost = float(config.get("research.preferred_dataset_boost", 0.5))
     theme_boost = float(config.get("research.theme_dataset_boost", 0.5))
-    theme_datasets: dict[tuple[str, int], dict[str, float]] = {}
+    theme_boost_map: dict[tuple[str, int], dict[str, float]] = {}
     for pair in pairs:
         boosts: dict[str, float] = {}
         for theme in active_themes(config, region=pair["region"], delay=pair["delay"]):
@@ -101,10 +101,10 @@ def scan(
                 multiplier = max(1.0, float(theme.get("multiplier") or 1.0))
             except (TypeError, ValueError):
                 multiplier = 1.0
-            for dataset_id in theme.get("recommended_datasets") or []:
+            for dataset_id in theme_datasets(theme, pair["region"]):
                 key = str(dataset_id)
                 boosts[key] = max(boosts.get(key, 0.0), theme_boost * multiplier)
-        theme_datasets[(str(pair["region"]), int(pair["delay"]))] = boosts
+        theme_boost_map[(str(pair["region"]), int(pair["delay"]))] = boosts
     rows: list[dict[str, Any]] = []
     for pair in pairs:
         try:
@@ -143,7 +143,7 @@ def scan(
                 "value_score": _num(dataset.get("valueScore")),
                 "score": opportunity_score(dataset)
                 + (preferred_boost if str(dataset.get("id")) in preferred else 0.0)
-                + theme_datasets.get(
+                + theme_boost_map.get(
                     (str(pair["region"]), int(pair["delay"])), {}
                 ).get(str(dataset.get("id")), 0.0),
                 "research_papers": dataset.get("researchPapers") or [],

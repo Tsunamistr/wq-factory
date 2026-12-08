@@ -115,14 +115,38 @@ def active_themes(
     return themes
 
 
+def theme_datasets(
+    theme: dict[str, Any], region: str | None = None
+) -> list[str]:
+    """Recommended datasets for a theme, narrowed to one region when known.
+
+    A theme may ship a single flat ``recommended_datasets`` list or a per-region
+    ``region_datasets`` map. When both exist the region-specific list wins for
+    that region, so e.g. a USA alpha is never steered toward GLB datasets.
+    """
+    per_region = theme.get("region_datasets")
+    if isinstance(per_region, dict) and region:
+        for key, value in per_region.items():
+            if str(key).upper() == str(region).upper():
+                # An explicit empty list means "this region has no theme
+                # datasets", not "fall back to the flat list".
+                return _as_list(value)
+    return _as_list(theme.get("recommended_datasets"))
+
+
 def active_theme_datasets(
     config: Config, *, region: str | None = None, delay: int | None = None
 ) -> set[str]:
-    """Datasets recommended by the currently active theme(s)."""
+    """Datasets recommended by the currently active theme(s).
+
+    ``active_themes`` already filters by today's date, so an expired campaign
+    cannot leak its dataset list into the next theme. When a region is given,
+    per-region recommendations are used instead of the flat list.
+    """
     return {
         str(dataset)
         for theme in active_themes(config, region=region, delay=delay)
-        for dataset in theme.get("recommended_datasets") or []
+        for dataset in theme_datasets(theme, region)
         if dataset
     }
 
@@ -163,6 +187,18 @@ def theme_matches(
     if required_datasets and dataset_id:
         if str(dataset_id) not in required_datasets:
             return False
+
+    # Datasets the platform explicitly rules out of the theme.
+    excluded_datasets = _as_list(theme.get("excluded_datasets"))
+    if excluded_datasets and dataset_id:
+        # `excluded_regions` narrows the dataset exclusion to those regions
+        # only (e.g. GLB + techindi_model) instead of banning it everywhere.
+        excluded_regions = {
+            item.upper() for item in _as_list(theme.get("excluded_regions"))
+        }
+        if not excluded_regions or region in excluded_regions:
+            if str(dataset_id) in excluded_datasets:
+                return False
 
     return True
 

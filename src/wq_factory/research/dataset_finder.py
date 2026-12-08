@@ -18,7 +18,7 @@ from ..logging import get_logger
 from ..platform.client import PlatformClient
 from .forum_local import search_forum_local
 from .papers import search_local_papers
-from .themes import active_themes
+from .themes import active_themes, theme_datasets
 
 logger = get_logger("research.dataset_finder")
 
@@ -137,13 +137,13 @@ def rank_datasets(
     }
     preferred_boost = float(config.get("research.preferred_dataset_boost", 0.5))
     theme_boost = float(config.get("research.theme_dataset_boost", 0.5))
-    theme_datasets: dict[str, float] = {}
+    theme_boost_map: dict[str, float] = {}
     for theme in active_themes(config, region=region, delay=delay):
         multiplier = max(1.0, _num(theme.get("multiplier"), 1.0))
-        for dataset_id in theme.get("recommended_datasets") or []:
+        for dataset_id in theme_datasets(theme, region):
             key = str(dataset_id)
-            theme_datasets[key] = max(
-                theme_datasets.get(key, 0.0), theme_boost * multiplier
+            theme_boost_map[key] = max(
+                theme_boost_map.get(key, 0.0), theme_boost * multiplier
             )
 
     grouped: dict[str, dict[str, Any]] = {}
@@ -207,7 +207,7 @@ def rank_datasets(
         dataset_id = item["dataset_id"]
         if dataset_id in preferred:
             score += preferred_boost
-        score += theme_datasets.get(dataset_id, 0.0)
+        score += theme_boost_map.get(dataset_id, 0.0)
         rows.append(
             {
                 "region": region,
