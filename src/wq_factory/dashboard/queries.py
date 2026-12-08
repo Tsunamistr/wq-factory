@@ -1180,8 +1180,26 @@ def storage(config: Config) -> dict[str, Any]:
     return {"db_size": db_size, "cache_size": cache_size, "disk": disk}
 
 
-def journal(config: Config, lines: int = 100, filter_name: str = "all") -> dict[str, Any]:
-    lines = max(10, min(int(lines or 100), 500))
+def _user_unit_journal(lines: int) -> list[str] | None:
+    """Read the per-user wq-factory unit log, if that unit exists."""
+    try:
+        result = subprocess.run(
+            ["journalctl", "--user", "-u", "wq-factory", "-n", str(lines),
+             "--no-pager", "-o", "cat"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.splitlines()
+    return raw or None
+
+
+def _system_unit_journal(lines: int) -> list[str]:
+    """Read the system-wide wq-factory unit log (cloud deployment)."""
     try:
         result = subprocess.run(
             ["journalctl", "-u", "wq-factory", "-n", str(lines), "--no-pager", "-o", "cat"],
@@ -1189,11 +1207,45 @@ def journal(config: Config, lines: int = 100, filter_name: str = "all") -> dict[
             text=True,
             timeout=12,
         )
-        raw = result.stdout.splitlines()
-        error = result.stderr.strip() if result.returncode else ""
-    except Exception as exc:  # noqa: BLE001
-        raw = []
-        error = str(exc)
+        return result.stdout.splitlines()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _log_file_tail(config: Config, lines: int) -> list[str]:
+    """Tail data/logs/wq.log, used when no journald entry is available."""
+    candidates = [config.log_dir / "wq.log"] + sorted(
+        config.log_dir.glob("wq.log.*"), reverse=True
+    )
+    for path in candidates:
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                continue
+            with path.open("rb") as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                # Read a bounded tail rather than the whole (rotated) file.
+                span = min(size, 512 * 1024)
+                handle.seek(size - span)
+                data = handle.read().decode("utf-8", errors="replace")
+            tail = [line for line in data.splitlines() if line.strip()]
+            if tail:
+                return tail[-lines:]
+        except OSError:
+            continue
+    return []
+
+
+def journal(config: Config, lines: int = 100, filter_name: str = "all") -> dict[str, Any]:
+    lines = max(10, min(int(lines or 100), 500))
+    error = ""
+    # The project runs as a user unit on a laptop and as a system unit on the
+    # cloud VM. User unit first, then system unit, then the log file itself.
+    raw = _user_unit_journal(lines) or _system_unit_journal(lines)
+    if not raw:
+        raw = _log_file_tail(config, lines)
+        if not raw:
+            error = "no journald entries and no readable log file"
 
     key = str(filter_name or "all").lower()
     patterns = {
