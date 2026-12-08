@@ -338,7 +338,10 @@ class PlatformClient:
                     params=params,
                     json=json_body,
                     headers=headers,
-                    timeout=timeout,
+                    # (connect, read): a read timeout must exist explicitly,
+                    # otherwise a stalled proxy socket can block a worker
+                    # thread indefinitely.
+                    timeout=(min(10.0, float(timeout)), float(timeout)),
                 )
             except requests.RequestException as exc:
                 if attempt > self.max_retries:

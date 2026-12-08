@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from ..logging import get_logger
 
@@ -74,6 +76,25 @@ class Authenticator:
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "wq-factory/0.1"})
+        # A proxy or VPN can drop idle keep-alive sockets without the client
+        # noticing, leaving them stranded in CLOSE-WAIT. urllib3 would then
+        # hand a dead socket to the next request and the thread blocks forever
+        # (observed: sim_worker stalled for 3h with 5 CLOSE-WAIT sockets).
+        # An HTTPAdapter with retries plus a bounded pool ages connections out.
+        adapter = HTTPAdapter(
+            pool_connections=8,
+            pool_maxsize=8,
+            max_retries=Retry(
+                total=0,           # retries are handled in PlatformClient
+                connect=0,
+                read=0,
+                redirect=0,
+                status=0,
+            ),
+            pool_block=False,
+        )
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     def _basic_header(self) -> str:
         raw = f"{self.credentials.email}:{self.credentials.password}".encode("utf-8")

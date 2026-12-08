@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +25,7 @@ from ..platform.client import (
 from ..platform.settings import canonical_settings, python_settings
 from ..policies import quota_feedback, runtime_control
 from ..utils.json import loads
-from ..utils.time import parse_iso, utc_now
+from ..utils.time import parse_iso, utc_now, utc_now_iso
 from .queue import (
     JOB_SIMULATE_BATCH,
     JOB_SIMULATE_SINGLE,
@@ -34,6 +35,35 @@ from .queue import (
 )
 
 logger = get_logger("jobs.sim_worker")
+
+
+class _WorkerHeartbeat:
+    """Records that a simulation thread made progress.
+
+    The simulation loop can block inside a platform request when a proxy drops
+    a keep-alive socket. That leaves no log output and no queue progress while
+    the service still reports "active". The heartbeat lets the health check
+    notice the stall instead of requiring a manual diagnosis.
+    """
+
+    def __init__(self, config):
+        self.path = config.data_dir / "sim_worker_heartbeat.json"
+        self._last = 0.0
+        self.beat()
+
+    def beat(self) -> None:
+        now = time.time()
+        # Writing once a minute is enough for stall detection and keeps the
+        # hot loop cheap.
+        if now - self._last < 60.0:
+            return
+        self._last = now
+        try:
+            self.path.write_text(
+                json.dumps({"at": utc_now_iso(), "epoch": now}), encoding="utf-8"
+            )
+        except OSError:
+            pass
 
 
 class SimulationRejected(RuntimeError):
@@ -643,6 +673,7 @@ class SimWorker:
         return processed
 
     def _thread_loop(self) -> None:
+        heartbeat = _WorkerHeartbeat(self.config)
         while not self._stop.is_set():
             if quota_feedback.hold_active(self.config) or runtime_control.is_hold(
                 self.config
@@ -675,9 +706,11 @@ class SimWorker:
                 ),
             )
             if job is None:
+                heartbeat.beat()
                 time.sleep(2.0)
                 continue
             self.process(job)
+            heartbeat.beat()
 
     def run_forever(self) -> None:
         import signal

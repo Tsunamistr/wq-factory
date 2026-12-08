@@ -200,17 +200,38 @@ def _sim_cooldown(config: Config) -> dict[str, Any]:
     return {"active": True, **payload}
 
 
-def _service_active() -> bool:
+def _user_systemd_available() -> bool:
+    """True when a per-user systemd session is reachable."""
     try:
         result = subprocess.run(
-            ["systemctl", "is-active", "wq-factory"],
+            ["systemctl", "--user", "show-environment"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
         )
-        return result.stdout.strip() == "active"
+        return result.returncode == 0
     except Exception:
         return False
+
+
+def _service_active() -> bool:
+    """Check the wq-factory unit, preferring the per-user unit when present.
+
+    The project may run either as a system service (cloud VM) or as a user
+    service (laptop, no root). The system unit is checked first for backwards
+    compatibility, then the user unit.
+    """
+    for argv in (
+        ["systemctl", "is-active", "wq-factory"],
+        ["systemctl", "--user", "is-active", "wq-factory"],
+    ):
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            if result.stdout.strip() == "active":
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _tick_age_seconds(config: Config) -> float | None:
@@ -225,6 +246,28 @@ def _tick_age_seconds(config: Config) -> float | None:
     if last_tick is None:
         return None
     return (utc_now() - last_tick).total_seconds()
+
+
+def _sim_worker_age_seconds(config: Config) -> float | None:
+    """Seconds since the simulation worker last made progress.
+
+    Returns None when the heartbeat file does not exist yet (older deployments
+    or a worker that never started), so this never produces a false alarm.
+    """
+    path = config.data_dir / "sim_worker_heartbeat.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    epoch = payload.get("epoch")
+    if isinstance(epoch, (int, float)):
+        return max(0.0, utc_now().timestamp() - float(epoch))
+    last = parse_iso(payload.get("at"))
+    if last is None:
+        return None
+    return (utc_now() - last).total_seconds()
 
 
 def _disk_facts(config: Config) -> dict[str, Any]:
@@ -304,6 +347,7 @@ def collect_facts(config: Config) -> dict[str, Any]:
         "time": utc_now_iso(),
         "service_active": _service_active(),
         "tick_age_seconds": _tick_age_seconds(config),
+        "sim_worker_age_seconds": _sim_worker_age_seconds(config),
         "paused": (config.data_dir / "PAUSED").exists(),
         "quota_hold": quota_feedback.hold_active(config),
         "quota_state": quota_feedback.build_state(config),
@@ -353,6 +397,17 @@ def determine_issues(facts: dict[str, Any]) -> list[dict[str, Any]]:
     elif tick_age > 900:
         issues.append(
             {"severity": "critical", "code": "scheduler_stale", "message": f"scheduler tick is {int(tick_age)}s old"}
+        )
+    # The scheduler can keep ticking while the simulation worker is wedged on a
+    # dead socket, so a stale tick alone does not catch a stalled worker.
+    sim_age = facts.get("sim_worker_age_seconds")
+    if sim_age is not None and sim_age > 1200:
+        issues.append(
+            {
+                "severity": "critical",
+                "code": "sim_worker_stalled",
+                "message": f"simulation worker has not progressed for {int(sim_age)}s",
+            }
         )
     if not facts.get("opencode_exists"):
         issues.append(
@@ -628,9 +683,33 @@ def apply_fixes(config: Config, facts: dict[str, Any], issues: list[dict[str, An
         except Exception as exc:  # pragma: no cover - defensive
             actions.append(f"wal truncate failed: {exc}")
 
-    if "service_down" in codes or "scheduler_stale" in codes or "agent_run_stale" in codes:
+    if "service_down" in codes or "scheduler_stale" in codes or "agent_run_stale" in codes or "sim_worker_stalled" in codes:
         actions.append(_restart_service(config))
     return actions
+
+
+def _systemd_restart() -> subprocess.CompletedProcess[str]:
+    """Restart the unit, using sudo for system units and the user bus otherwise.
+
+    On a laptop there is no passwordless sudo, so the system-unit restart is
+    attempted first and falls back to the per-user unit when it fails.
+    """
+    attempts: list[list[str]] = []
+    if _user_systemd_available():
+        attempts.append(["systemctl", "--user", "restart", "wq-factory"])
+    attempts.append(["sudo", "-n", "systemctl", "restart", "wq-factory"])
+    last: subprocess.CompletedProcess[str] | None = None
+    for argv in attempts:
+        try:
+            last = subprocess.run(argv, capture_output=True, text=True, timeout=90)
+        except Exception as exc:  # noqa: BLE001
+            last = subprocess.CompletedProcess(argv, 1, "", str(exc))
+            continue
+        if last.returncode == 0:
+            return last
+    if last is None:
+        return subprocess.CompletedProcess([], 1, "", "no restart method available")
+    return last
 
 
 def _restart_service(config: Config) -> str:
@@ -644,12 +723,7 @@ def _restart_service(config: Config) -> str:
             last_restart = None
     if last_restart and (utc_now() - last_restart).total_seconds() < RESTART_COOLDOWN_SECONDS:
         return "restart skipped (cooldown)"
-    result = subprocess.run(
-        ["sudo", "systemctl", "restart", "wq-factory"],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
+    result = _systemd_restart()
     cooldown_path.write_text(dumps({"at": utc_now_iso()}), encoding="utf-8")
     if result.returncode == 0:
         return "restarted wq-factory"
