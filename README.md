@@ -2,6 +2,8 @@
 
 面向 WorldQuant BRAIN 的**监督自治 Alpha 研究工厂**。
 
+![WQ Alpha Factory dashboard](assets/dashboard.png)
+
 目标不是“让 LLM 随便生成公式”，而是建立一套可以长期运行、持续复盘、不断积累研究资产的生产系统：
 
 - 你设定目标、预算和边界；
@@ -189,6 +191,7 @@ wq-factory/
 ├── tests/                    # 单元测试
 ├── config/                   # default.yaml、themes.yaml 等配置
 ├── scripts/                  # 运维脚本
+├── assets/                   # README 用的截图
 ├── data/                     # 运行时数据：SQLite、缓存、日志（不提交）
 └── .gitignore
 ```
