@@ -37,3 +37,8 @@ papers/*
 
 # Ad-hoc tool wheels downloaded during debugging
 *.whl
+
+# Research output, internal docs and agent prompts stay private
+reports/
+docs/
+.opencode/
