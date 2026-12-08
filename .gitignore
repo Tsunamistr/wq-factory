@@ -30,3 +30,10 @@ reports/health/*.md
 
 # Local config overrides
 config/local.yaml
+
+# Local research corpus (264MB of PDFs / forum dumps); keep only the README
+papers/*
+!papers/README.md
+
+# Ad-hoc tool wheels downloaded during debugging
+*.whl
