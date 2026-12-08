@@ -166,11 +166,16 @@ checks:
   # Only enqueue a platform CHECK after the local PnL + correlation gate.
   local_gate_required: true
   local_pnl_max_per_cycle: 10
+  # Burst thresholds. The "sharpe without top 5% days" floor used to be 0.50,
+  # which rejected 346 consecutive alphas whose headline Sharpe was 1.4-1.6:
+  # a single good week dominated the curve. Loosening to 0.30 still blocks
+  # one-spike curves while letting genuine, if concentrated, signals get a real
+  # platform CHECK instead of dying locally.
   pnl_top5_share_max: 1.30
   pnl_best_month_share_max: 0.50
   pnl_best_20d_share_max: 0.50
   pnl_best_year_share_max: 0.60
-  pnl_sharpe_ex_top5_min: 0.50
+  pnl_sharpe_ex_top5_min: 0.30
   pnl_min_sharpe: 1.20
 
 scheduler:
@@ -291,10 +296,11 @@ research:
   exploration_budget: 0.2
   direction_min_days: 1
   direction_no_submittable_days: 1
-  # Keep the active direction on ASI while the ASI/D1 Power Pool theme is the
-  # top priority. Without this, one pyramid alpha graduates the direction and
-  # the director switches back to GLB/EUR after a few hours.
-  pinned_direction_region: ASI
+  # Region the director must stay on while a theme pins it. Empty means "follow
+  # region_priority". ASI used to be pinned for its Power Pool theme; the
+  # D1 Orthogonal theme now leads on EUR/JPN/AMR, so the pin is removed and ASI
+  # keeps only a single rotation slot.
+  pinned_direction_region: null
   daily_simulation_budget: 5000
   # 0 means unlimited (the 5000 budget is the real cap).
   daily_batch_limit: 0
@@ -303,27 +309,49 @@ research:
   explorer_enabled: true
   # ASI/D1 Power Pool is the top priority right now. GLB/D1 Cluster remains
   # second, then the regular USA/EUR flow.
-  region_priority: [ASI, GLB, USA, EUR, DEU, GBR]
-  # ASI and GLB are co-equal top priorities while both themes are active.
-  co_priority_regions: [ASI, GLB]
+  # Only regions the platform actually exposes for this account:
+  # ALL, AMR, ASI, CHN, DEU, EUR, GBR, GLB, IND, JPN, USA.
+  # KOR/TWN/HKG are not available, so a rotation entry for them only produced
+  # HTTP 400 "universe not available" failures.
+  region_priority: [EUR, JPN, AMR, IND, DEU, GBR, ASI]
+  # Only ASI has a live Power Pool theme. USA and GLB are deliberately last:
+  # their candidates were researched hard for months and the current
+  # D1 Orthogonal theme does not compute POOL_ORTHOGONAL for them.
+  # The platform only exposes theme datasets in EUR (133), JPN (179) and
+  # AMR (182); DEU/GBR/IND return 0, so they stay low weight.
+  co_priority_regions: []
   region_cycle_weights:
-    ASI: 5
-    GLB: 5
-    USA: 2
-    EUR: 2
+    EUR: 5
+    JPN: 4
+    AMR: 4
+    IND: 1
     DEU: 1
-    GBR: 0
-  # Subtracted from the candidate priority (lower runs first). This outweighs
-  # the GLB Cluster theme bonus (15), so ASI templates and ASI generators are
-  # claimed before GLB/USA/EUR work.
+    GBR: 1
+    ASI: 1
+    USA: 1
+    GLB: 1
+  # Subtracted from the candidate priority (lower runs first). EUR leads now;
+  # ASI keeps a single slot for its Power Pool theme, USA/GLB are effectively
+  # parked because POOL_ORTHOGONAL is not computed for them.
   region_priority_bonus:
-    ASI: 40
-    GLB: 40
+    EUR: 40
+    JPN: 30
+    AMR: 30
+    IND: 5
+    DEU: 5
+    GBR: 5
+    ASI: 10
+    USA: 0
+    GLB: 0
   # GLB candidates must be Power Pool shaped (<=3 fields, <=8 operators).
-  glb_power_pool_only: true
-  # The platform rejects a GLB Alpha that does not match the active theme
-  # (PURE_POWER_POOL_THEME), so only research datasets listed by the theme.
-  glb_theme_datasets_only: true
+  # Only applies while the GLB theme is a Power Pool campaign. Under the
+  # D1 Orthogonal theme (2026-12-07 onward) the gate is the Pool Orthogonal
+  # Sharpe test, not Power Pool structure, so this is disabled.
+  glb_power_pool_only: false
+  # GLB always needs a theme match (the platform rejects otherwise); ASI only
+  # when the ASI theme is active. Not a hard filter under the D1 Orthogonal
+  # theme, which rewards orthogonal signal rather than a fixed dataset list.
+  glb_theme_datasets_only: false
   # ASI/D1 Power Pool has the same structural limits, plus Robust Universe
   # (90%) and Japan Robustness (>=1.0) gates that are never relaxed.
   asi_power_pool_only: true
@@ -333,9 +361,18 @@ research:
   # country x industry neutralization).
   asi_templates: true
   asi_template_limit: 8
-  # GLB/D1 Cluster Alpha templates (industry-aggregated book).
-  cluster_templates: true
+  # GLB/D1 Cluster Alpha templates (industry-aggregated book). These only
+  # apply while a `kind: cluster` GLB theme is active; the D1 Orthogonal theme
+  # does not reward industry aggregation. Kept off so a cluster template can
+  # never be mistaken for orthogonal research.
+  cluster_templates: false
   cluster_template_limit: 12
+  # D1 Orthogonal theme: vector_neut based templates. An orthogonal Alpha is
+  # rewarded for signal that is independent of the pool, so candidates are
+  # built as `group_neutralize(vector_neut(a, b), subindustry)` instead of the
+  # linear rank subtraction that shares factor variance with production.
+  orthogonal_templates: true
+  orthogonal_template_limit: 10
   # ASI batches are heavier and the platform errors more often on eight-child
   # multi-simulations; the workshop also recommends 2-4 expressions per round.
   asi_batch_size: 4
@@ -343,13 +380,42 @@ research:
   # daily position-change control ON.
   region_neutralizations:
     ASI: SLOW
-    # The GLB theme is Cluster Alpha: industry structure must survive, so use
-    # MARKET (never INDUSTRY/SUBINDUSTRY) for GLB generation.
-    GLB: MARKET
+    # GLB / USA / EUR neutralization is driven by the active theme through
+    # `themed_neutralization` (see config/themes.yaml), so it changes
+    # automatically when a campaign starts or ends:
+    #   - Cluster theme (until 2026-12-06): MARKET (industry book must survive)
+    #   - D1 Orthogonal theme (2026-12-07 onward): SLOW (risk-handled)
+    # No hard-coded value here on purpose; a stale entry would override the
+    # theme and silently break generation right after a switch.
   region_decay:
     ASI: 4
+    # The D1 Orthogonal theme targets news/sentiment/event datasets, which are
+    # noisy at daily frequency; 4 keeps them from over-trading.
+    GLB: 4
+    USA: 4
+    EUR: 4
+  # Holding-horizon ladder. Rotating decay per dataset mixes fast tactical
+  # signals with slow structural ones in the same pipeline; two Alphas that
+  # only differ by horizon still fail together during short-liquidity stress,
+  # so the pool needs both speeds. Empty/absent means "use region_decay".
+  region_decay_ladder:
+    EUR: [2, 6, 12, 20]
+    DEU: [2, 6, 12, 20]
+    GBR: [2, 6, 12, 20]
+    JPN: [2, 6, 12, 20]
+    AMR: [2, 6, 12, 20]
+    GLB: [2, 6, 12, 20]
+    USA: [2, 6, 12, 20]
   region_max_trade:
+    # maxTrade=ON was present on every ASI alpha that passed POOL_ORTHOGONAL,
+    # so new theme regions start with it too.
     ASI: "ON"
+    EUR: "ON"
+    DEU: "ON"
+    GBR: "ON"
+    JPN: "ON"
+    AMR: "ON"
+    IND: "ON"
   # Prefer single-dataset Alphas that also use an unused datafield (the platform
   # rewards zero-usage fields and they are a cheap orthogonal signal).
   zero_field_enabled: true
@@ -379,6 +445,12 @@ research:
     GLB: TOP3000
     ASI: MINVOL1M
     USA: TOP3000
+    # Verified against /simulations OPTIONS: each region only accepts the
+    # universes listed there. Missing entries fell back to TOP3000 and every
+    # JPN request failed with "Universe TOP3000 is not available ... for JPN".
+    JPN: TOP1600
+    AMR: TOP600
+    IND: TOP500
   # Candidate priority penalty: higher = researched later. GLB still jumps
   # the queue when a theme-shaped candidate exists, but it no longer dominates
   # generation.
@@ -574,7 +646,10 @@ superalpha:
   # Regular backtests always win: run a SuperAlpha simulation only while at
   # most this many regular requests are in flight (the account ceiling is 4).
   regular_headroom: 3
-  min_components: 8
+  # The platform rejects a Super Alpha with fewer than 10 component alphas:
+  # "At least 10 component alphas are required for Super Alpha". The old value
+  # of 8 made every submission fail, so the floor is the platform minimum.
+  min_components: 10
   stale_queued_hours: 24
   # The platform counts SuperAlpha and regular requests against one ceiling of
   # 4 on this account: 4 regular + 1 SuperAlpha produced steady 429 bursts.

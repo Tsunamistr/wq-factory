@@ -190,6 +190,9 @@ themes:
       GLB, Delay 1, Cluster Alpha classification. 2X base; 3X for child Alphas of
       Region Agnostic Alphas; 3X for Single Dataset Alphas that also use at least
       one datafield not yet used in your Alphas. techindi_model is not eligible.
+    # Cluster Alpha is judged on the industry-aggregated book, so the
+    # cross-section must survive: MARKET, never INDUSTRY/SUBINDUSTRY.
+    neutralization: [MARKET]
     recommended_datasets:
       - stock_cluster_dl
       - model140
@@ -207,6 +210,93 @@ themes:
       - pv29
       - pv72
     source: platform announcement 2026-11-09 (Cluster Alpha research)
+
+  - id: D1-ORTHOGONAL-DEC26
+    name: D1 Orthogonal Theme
+    kind: orthogonal
+    # All-region theme: qualification is "Delay-1 Alphas in any region".
+    # `region` stays unset so every region matches; `region_datasets` below
+    # carries the per-region recommended lists from the announcement.
+    delay: 1
+    multiplier: 2.0
+    starts: 2026-12-07
+    ends: 2027-01-03
+    excluded_datasets:
+      - techindi_model
+    excluded_regions:
+      - GLB
+    # Pool Orthogonal Sharpe is the qualification, so use the risk-handled SLOW
+    # neutralization rather than a group neutralization.
+    neutralization: [SLOW]
+    requirements: >
+      Delay 1 Alphas in ANY region that pass the Pool Orthogonal Sharpe test
+      (qualify as Pool Orthogonal Neutralization). 2X base; 3X for child Alphas
+      of Region Agnostic Alphas; 3X for Single Dataset Alphas that also use at
+      least one underutilized datafield (Data page, Theme checkbox).
+      GLB alphas using techindi_model are not eligible.
+    region_datasets:
+      USA:
+        - cre_exposure_model
+        - equity_forum_data
+        - news_sentiment_nlp
+        - event_relation
+        - news_sentiment_dl
+      EUR:
+        - london_sentiment
+        - news_sentiment_dl
+        - news_sentiment_nlp
+        - pv149
+        - ai_news_scores
+      GLB:
+        - stock_cluster_dl
+        - model140
+        - pv149
+        - finnews_nlp_scores
+        - retail_sentiment_cn
+      ASI:
+        - ai_news_scores
+        - mmp_nlp_sentiment
+        - model207
+        - sentiment7
+        - behavioral_signals
+      # Not in the announcement, but the platform only exposes theme datasets
+      # in EUR/JPN/AMR. The announcement's EUR list is reused for JPN/AMR with
+      # the unavailable ids (london_sentiment in JPN/AMR) dropped, verified
+      # against /data-sets?theme=true.
+      JPN:
+        - news_sentiment_dl
+        - news_sentiment_nlp
+        - pv149
+        - ai_news_scores
+      AMR:
+        - news_sentiment_nlp
+        - pv149
+        - ai_news_scores
+      # Regions with zero theme datasets on the Data page. Listing them
+      # explicitly (instead of omitting them) stops the flat recommended list
+      # from leaking in and steering research at unavailable datasets.
+      DEU: []
+      GBR: []
+      IND: []
+      CHN: []
+    recommended_datasets:
+      - cre_exposure_model
+      - equity_forum_data
+      - news_sentiment_nlp
+      - news_sentiment_dl
+      - event_relation
+      - london_sentiment
+      - ai_news_scores
+      - pv149
+      - mmp_nlp_sentiment
+      - model207
+      - sentiment7
+      - behavioral_signals
+      - stock_cluster_dl
+      - model140
+      - finnews_nlp_scores
+      - retail_sentiment_cn
+    source: platform announcement 2026-12-06 (D1 Orthogonal Theme, Dec 7 - Jan 3)
 
   # Dynamic pyramid themes are not fixed campaigns. The platform publishes a
   # per-dataset `pyramidMultiplier`; the research matrix and field scan already
