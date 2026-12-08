@@ -15,9 +15,9 @@
 ## 当前状态
 
 - 阶段：**M3/M4 完成；M5 基础能力已接入，默认关闭**
-- 设计文档：`docs/`
-- 报告目录：`reports/`
 - 代码目录：`src/wq_factory/`
+- 配置目录：`config/`
+- 报告输出：`reports/`（运行时生成，不提交）
 - 数据目录：`data/`（SQLite、缓存、日志，运行时生成）
 
 已验证：
@@ -174,63 +174,54 @@ WorldQuant 平台连接已经可用：
 ```
 wq-factory/
 ├── README.md                 # 本文件：项目总览
-├── docs/                     # 设计文档，开发前先读
-│   ├── 00-overview.md        # 愿景、范围、术语、成功指标
-│   ├── 01-architecture.md    # 总体架构、运行时、组件
-│   ├── 02-agents.md          # 智能体团队、职责、输入输出契约
-│   ├── 03-workflows.md       # 日常流程、方向状态机、提交流程
-│   ├── 04-data-model.md      # 数据库表与字段
-│   ├── 05-execution-service.md # 异步任务服务、Worker、重试
-│   ├── 06-evaluation-and-submission.md # 检查、评分、Tier A/B/C
-│   ├── 07-reporting.md       # 报告体系、模板、知识沉淀
-│   ├── 08-roadmap.md         # 开发里程碑、验收标准
-│   ├── 09-decisions.md       # 已定决策与变更记录
-│   ├── 10-project-structure.md # 目标代码结构
-│   ├── 11-progress.md        # 实际开发进度与已知缺口
-│   ├── 12-deployment.md      # 手动/systemd 部署与安全开关
-│   ├── 13-pools.md           # 平台池子（Power Pool / ATOM / Pyramid）规则
-│   ├── 14-dashboard-handoff.md # 只读系统面板的需求、数据源与实现交接
-│   └── 15-dashboard-current-state.md # 面板当前现状、口径、运行状态与后续工具交接
-├── reports/                  # 自动生成的报告（打开文件夹即可阅读）
-│   ├── README.md             # 报告目录说明与索引
-│   ├── daily/                # 日报 YYYY-MM-DD.md
-│   ├── directions/           # 每个研究方向一份活文档
-│   ├── osmosis/              # Osmosis 分配记录 YYYY-MM-DD.md
-│   ├── weekly/               # 周报 YYYY-Www.md
-│   └── monthly/              # 月报 YYYY-MM.md
+├── src/wq_factory/           # 框架代码
+│   ├── agents/               # LLM 智能体运行时
+│   ├── dashboard/            # 只读监控面板
+│   ├── db/                   # SQLite 连接、队列、实体读写
+│   ├── evaluation/           # 检查、评分、相关性预筛
+│   ├── expressions/          # 表达式解析、lint、arity 校验
+│   ├── jobs/                 # Worker：模拟、检查、提交、研究
+│   ├── platform/             # BRAIN API 客户端、认证、设置规范化
+│   ├── policies/             # 池子规则、方向状态机、提交策略
+│   ├── reporting/            # 报告生成与事实聚合
+│   ├── research/             # 生成器、主题、论文/论坛检索
+│   └── scheduler.py          # 主调度循环
+├── tests/                    # 单元测试
+├── config/                   # default.yaml、themes.yaml 等配置
+├── scripts/                  # 运维脚本
 ├── data/                     # 运行时数据：SQLite、缓存、日志（不提交）
-├── src/wq_factory/           # 代码（待实现）
 └── .gitignore
 ```
+
+设计文档、研究报告和 agent 提示词属于内部资料，不包含在本仓库中。
+各模块的用途见 `src/wq_factory/` 下的模块 docstring。
+```
+
 
 ---
 
 ## 阅读顺序
 
-1. `docs/00-overview.md` — 先看目标和边界
-2. `docs/01-architecture.md` — 系统怎么分层
-3. `docs/03-workflows.md` — 每天怎么跑、方向怎么切
-4. `docs/06-evaluation-and-submission.md` — 什么算可提交、怎么自动提交
-5. `docs/04-data-model.md` + `docs/05-execution-service.md` — 开发时的数据结构与异步任务
-6. `docs/07-reporting.md` — 报告怎么生成
-7. `docs/08-roadmap.md` — 按里程碑开发
+建议从源码入手，每个模块顶部都有 docstring 说明职责：
+
+1. `src/wq_factory/scheduler.py` — 主调度循环，理解整体节奏
+2. `src/wq_factory/platform/client.py` — 平台 API 客户端与限流
+3. `src/wq_factory/jobs/` — 各类 Worker（模拟、检查、提交、研究）
+4. `src/wq_factory/research/` — 候选生成与主题匹配
+5. `src/wq_factory/policies/` — 池子规则、方向状态机、提交策略
+6. `src/wq_factory/evaluation/` — 提交前的门槛检查
+7. `config/default.yaml` — 所有可调参数与注释
 
 ---
 
-## 报告在哪里看
+## 运行产物
 
-所有报告都在：
+系统运行时会在本地生成以下内容（均不提交）：
 
-```
-wq-factory/reports/
-```
+- `data/` — SQLite 数据库、缓存、日志
+- 报告 — 日报、方向追踪、周报/月报，由 reporting 模块输出
 
-- 每天看：`reports/daily/YYYY-MM-DD.md`
-- 看某个方向：`reports/directions/<direction_id>.md`
-- 每周总结：`reports/weekly/YYYY-Www.md`
-- 每月复盘：`reports/monthly/YYYY-MM.md`
-
-不需要打开数据库或程序，直接用编辑器/文件管理器打开 Markdown 即可。
+不需要打开数据库，报告是纯 Markdown，用编辑器直接看即可。
 
 ---
 

@@ -24,7 +24,8 @@ def test_get_operators_uses_local_file_without_network(config, monkeypatch):
         [{"name": "rank", "definition": "rank(x)"}],
     )
     config.credentials_path.write_text(
-        '{"email": "test@example.com", "password": "test"}', encoding="utf-8"
+        '{"email": "test@example.com", "password": "not-a-real-credential"}',
+        encoding="utf-8",
     )
     client = PlatformClient.from_config(config)
     monkeypatch.setattr(
