@@ -319,4 +319,36 @@ def target_pyramids(direction: dict[str, Any]) -> list[str]:
 
 
 def target_themes(direction: dict[str, Any]) -> list[str]:
+    """Theme ids this direction was created against.
+
+    Returns local theme ids (``themes.yaml``) or platform theme names. Callers
+    use it as a guard: a candidate whose settings would not match any of these
+    themes is not worth a simulation slot when the direction is theme-driven.
+    """
     return loads(direction.get("target_themes"), []) or []
+
+
+def direction_themes_active(
+    config: Config, direction: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Target themes of ``direction`` that are active today and match its region.
+
+    An empty result means either the direction has no target theme, or every
+    target has expired. The caller decides whether that is a problem.
+    """
+    wanted = {str(item).strip().lower() for item in target_themes(direction) if str(item).strip()}
+    if not wanted:
+        return []
+    from ..research.themes import active_themes  # local import: avoid a cycle
+
+    region = str(direction.get("region") or "").upper() or None
+    delay = direction.get("delay")
+    matches = []
+    for theme in active_themes(config, region=region, delay=delay):
+        keys = {
+            str(theme.get("id") or "").strip().lower(),
+            str(theme.get("name") or "").strip().lower(),
+        }
+        if keys & wanted:
+            matches.append(theme)
+    return matches

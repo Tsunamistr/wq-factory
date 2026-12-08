@@ -15,7 +15,11 @@ from ..llm.schedule import llm_allowed
 from ..notifications import alert
 from ..platform.settings import merge_settings
 from ..research.batch import generate_batch
-from ..policies.direction import get_active_direction
+from ..policies.direction import (
+    direction_themes_active,
+    get_active_direction,
+    target_themes,
+)
 from ..policies import quota_feedback, runtime_control
 from ..research.brief import run_brief
 from ..research.dataset_finder import discover_for_direction
@@ -25,6 +29,7 @@ from ..research.repair import run_repair
 from ..research.themes import (
     active_theme_datasets,
     active_themes,
+    theme_datasets,
     theme_priority_bonus,
     themed_neutralization,
 )
@@ -522,6 +527,19 @@ class ResearchWorker:
         if runtime_control.is_hold(self.config):
             return {"director_hold": True, "added": 0}
         direction = direction or get_active_direction(self.config)
+        # A theme-driven direction whose target theme has expired would keep
+        # generating candidates that can never match a campaign. Report it
+        # once so the director can be repointed instead of burning quota.
+        if direction and target_themes(direction) and not direction_themes_active(
+            self.config, direction
+        ):
+            logger.warning(
+                "Direction %s targets theme(s) %s but none are active for region %s; "
+                "candidates cannot match a campaign",
+                direction.get("id"),
+                target_themes(direction),
+                direction.get("region"),
+            )
         current = count_new(self.config)
         template_buffer = int(
             self.config.get("research.template_low_watermark", 40)
@@ -689,7 +707,7 @@ class ResearchWorker:
                         region=row["region"],
                         delay=row["delay"],
                     )
-                    for dataset_id in theme.get("recommended_datasets") or []
+                    for dataset_id in theme_datasets(theme, row["region"])
                 }
             theme_preferred = theme_cache[theme_key]
             region_upper = str(row["region"]).upper()
